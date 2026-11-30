@@ -1,0 +1,113 @@
+/**
+ * JMC SIGNAL LIVE — HTTP Control & Realtime Block Bridge API (LIVE-03 + LIVE-04).
+ * Mounted in server/studio.mjs behind local-only Host/Origin/X-JMC-Studio protection.
+ */
+import { createSignalLiveEngine } from './signal-live-engine.mjs';
+import { isAuthorizedVstPath } from './vst-host-api.mjs';
+import { defaultScanRoots } from './vst-host.mjs';
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(data));
+}
+
+async function readJson(req, maxBytes = 4 * 1024 * 1024) {
+  let total = 0;
+  const chunks = [];
+  for await (const c of req) {
+    total += c.length;
+    if (total > maxBytes) throw Object.assign(new Error('Payload SIGNAL LIVE demasiado grande.'), { statusCode: 413 });
+    chunks.push(c);
+  }
+  return total ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
+}
+
+export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
+  const engine = createSignalLiveEngine();
+
+  async function handle(req, res, url) {
+    try {
+      const p = url.pathname;
+
+      if (p === '/api/live/status' && req.method === 'GET') {
+        return sendJson(res, 200, engine.getStatus());
+      }
+
+      if (p === '/api/live/monitor/global' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.setMonitorGlobal(body));
+      }
+
+      if (p === '/api/live/monitor/start' && req.method === 'POST') {
+        const body = await readJson(req, 64 * 1024);
+        if (body.pluginPath && !isAuthorizedVstPath(body.pluginPath, allowedVstRoots())) {
+          return sendJson(res, 403, { ok: false, message: 'Ruta de plugin .vst3 no autorizada.' });
+        }
+        const result = await engine.startMonitorSession(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (p === '/api/live/monitor/params' && req.method === 'POST') {
+        const body = await readJson(req, 64 * 1024);
+        return sendJson(res, 200, engine.updateMonitorParams(body.trackId, body));
+      }
+
+      if (p === '/api/live/monitor/stop' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, await engine.stopMonitorSession(body.trackId));
+      }
+
+      if (p === '/api/live/midi/ports' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, ports: engine.getStatus().midiPorts });
+      }
+
+      if (p === '/api/live/midi/ports' && req.method === 'POST') {
+        const body = await readJson(req, 64 * 1024);
+        const port = engine.registerMidiPort(body);
+        return sendJson(res, 200, { ok: true, port });
+      }
+
+      if (p === '/api/live/midi/route' && req.method === 'POST') {
+        const body = await readJson(req, 64 * 1024);
+        if (body.vstiPluginPath && !isAuthorizedVstPath(body.vstiPluginPath, allowedVstRoots())) {
+          return sendJson(res, 403, { ok: false, message: 'Ruta de instrumento .vst3 no autorizada.' });
+        }
+        const result = await engine.configureMidiRoute(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (p === '/api/live/midi/event' && req.method === 'POST') {
+        const body = await readJson(req, 256 * 1024);
+        const events = Array.isArray(body.events) ? body.events : [body];
+        const results = events.map((ev) => engine.ingestMidiEvent(ev));
+        return sendJson(res, 200, { ok: true, results });
+      }
+
+      if (p === '/api/live/midi/panic' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.panic(body.trackId ?? null));
+      }
+
+      if (p === '/api/live/midi/record/start' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.startMidiRecording(body.trackIds ?? null, Number(body.startOffsetSec) || 0));
+      }
+
+      if (p === '/api/live/midi/record/stop' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.stopMidiRecording(body.trackIds ?? null));
+      }
+
+      return false;
+    } catch (e) {
+      return sendJson(res, e.statusCode || 500, { ok: false, message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  return {
+    handle,
+    engine,
+    active: () => engine.active(),
+    shutdown: () => engine.shutdown(),
+  };
+}

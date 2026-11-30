@@ -3,9 +3,11 @@ import {nativeRenderApi,probeEncoders} from './native-render.mjs';
 import {traceProcess} from './render-telemetry.mjs';
 import { inventoryVst, standardVstRoots, validateVstFolder } from './vst-inventory.mjs';
 import { storageEngineApi } from './storage-engine.mjs';
+import { createStorageManager } from './storage-manager.mjs';
 import { smartEngineApi } from './smart-engine.mjs';
 import { vstHostApi } from './vst-host-api.mjs';
 import { signalCoreApi } from './signal-core-api.mjs';
+import { signalLiveApi } from './signal-live-api.mjs';
 import { hostVersion } from './vst-host.mjs';
 import { signalDevices, signalVersion } from './signal-core.mjs';
 import http from 'node:http';
@@ -28,6 +30,11 @@ const storageApi=storageEngineApi();
 const smartApi=smartEngineApi();
 const vstApi=vstHostApi();
 const signalApi=signalCoreApi();
+const liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots });
+const storageManager=createStorageManager({
+  appRoot: path.resolve(here, '..'),
+  isBusy: () => !!active || nativeRender.active() || signalApi.active() || liveApi.active(),
+});
 const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close(),signalApi.close()]).finally(()=>process.exit(0));
 process.on('SIGTERM',()=>{void shutdownAll();});
 process.on('SIGINT',()=>{void shutdownAll();});
@@ -121,11 +128,11 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.2.1',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.2.2',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
-  if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
-  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close()]);setTimeout(()=>process.exit(0),300).unref();return;
+  if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
+  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close(),liveApi.shutdown()]);setTimeout(()=>process.exit(0),300).unref();return;
  }
  if(url.pathname==='/api/system/wav'){
   if(req.method!=='POST'||req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
@@ -145,9 +152,17 @@ async function handle(req,res){
    return json(res,200,report);
   }finally{systemBusy=false;}
  }
+ if(url.pathname==='/api/storage/locations'||url.pathname.startsWith('/api/storage/locations/')||url.pathname==='/api/storage/cache/clean'){
+  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
+  return storageManager.handle(req,res,url);
+ }
  if(url.pathname==='/api/storage'||url.pathname.startsWith('/api/storage/')){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
   return storageApi.handle(req,res,url);
+ }
+ if(url.pathname.startsWith('/api/live/')){
+  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
+  return liveApi.handle(req,res,url);
  }
  if(url.pathname.startsWith('/api/smart/')||url.pathname==='/api/models'||url.pathname.startsWith('/api/models/')){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});

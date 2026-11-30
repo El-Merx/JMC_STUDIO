@@ -345,5 +345,5 @@ export function vstHostApi(opts = {}) {
     }
   }
 
-  return { handle, active: () => activeOps > 0, instances };
+  return { handle, active: () => activeOps > 0, instances, allowedRoots };
 }

@@ -2,6 +2,8 @@ import {readAudioPrecision,saveAudioPrecision,audioPrecisionDefaults,type AudioP
 import {saveHardware} from "../utils/desktopU1.mjs";
 import { useState } from 'react';
 import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
+import { MidiLivePanel } from './MidiLivePanel';
+import { StorageManagerPanel } from './StorageManagerPanel';
 import {
   Activity,
   AlertTriangle,
@@ -495,6 +497,8 @@ export function HardwareModal({
             )}
           </div>
           <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
+          <MidiLivePanel />
+          <StorageManagerPanel />
         </div>
 
         {/* Footer */}
