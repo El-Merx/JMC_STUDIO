@@ -6,19 +6,20 @@ import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {createAtlasJobDirectory,cleanAtlasJobs} from './atlas-jobs.mjs';
 import {traceProcess} from './render-telemetry.mjs';
-import {validateVelocity,roundedMask,velocityArgs} from './velocity-graph.mjs';
+import {validateVelocity,roundedMask,velocityArgs,velocityDecodeArgs,velocityEncodePipeArgs,MAX_VELOCITY_DIM,MAX_VELOCITY_SECONDS} from './velocity-graph.mjs';
 import {fileURLToPath} from 'node:url';
-const win=process.platform==='win32',MAX_SOURCE=1024*1024*1024,MAX_BATCH=32*1024*1024;
+const win=process.platform==='win32',MAX_SOURCE=2*1024*1024*1024,MAX_BATCH=64*1024*1024;
 const prefix=['-hide_banner','-nostdin','-loglevel','error','-y'];
+const childEnv=()=>({...process.env,JMC_DESKTOP_TOKEN:''});
 const int=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
 function requireValue(test,message){if(!test)throw Object.assign(Error(message),{statusCode:400});}
-export function validateRender(p){requireValue(p&&int(p.width,240,2560)&&int(p.height,240,2560)&&p.width%2===0&&p.height%2===0&&[24,30,60].includes(p.fps)&&int(p.count,1,p.fps*600)&&int(p.videoRate,100000,80000000)&&int(p.audioRate,64000,512000)&&['auto','nvenc','qsv','amf','cpu'].includes(p.encoder),'Configuración de render no válida.');return {width:p.width,height:p.height,fps:p.fps,count:p.count,videoRate:p.videoRate,audioRate:p.audioRate,encoder:p.encoder};}
-export function validateSource(p,config){requireValue(p&&int(p.width,2,2560)&&int(p.height,2,2560)&&p.width*p.height*4<=MAX_BATCH&&int(p.count,1,config.count)&&typeof p.offset==='number'&&Number.isFinite(p.offset)&&Math.abs(p.offset)<=3600,'Fuente de video inválida.');return {width:p.width,height:p.height,count:p.count,offset:p.offset};}
+export function validateRender(p){requireValue(p&&int(p.width,240,MAX_VELOCITY_DIM)&&int(p.height,240,MAX_VELOCITY_DIM)&&p.width%2===0&&p.height%2===0&&[24,30,60].includes(p.fps)&&int(p.count,1,p.fps*MAX_VELOCITY_SECONDS)&&int(p.videoRate,100000,120000000)&&int(p.audioRate,64000,512000)&&['auto','nvenc','qsv','amf','cpu'].includes(p.encoder),'Configuración de render no válida.');return {width:p.width,height:p.height,fps:p.fps,count:p.count,videoRate:p.videoRate,audioRate:p.audioRate,encoder:p.encoder};}
+export function validateSource(p,config){requireValue(p&&int(p.width,2,MAX_VELOCITY_DIM)&&int(p.height,2,MAX_VELOCITY_DIM)&&p.width*p.height*4<=MAX_BATCH&&int(p.count,1,config.count)&&typeof p.offset==='number'&&Number.isFinite(p.offset)&&Math.abs(p.offset)<=MAX_VELOCITY_SECONDS,'Fuente de video inválida.');return {width:p.width,height:p.height,count:p.count,offset:p.offset};}
 export function decoderArgs(file,p,fps){return [...prefix,'-threads','2','-protocol_whitelist','file,pipe','-format_whitelist','matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,flv,ogg','-i',file,'-map','0:v:0','-an','-sn','-dn','-filter_threads','1','-vf',`setpts=PTS-STARTPTS-(${p.offset.toFixed(9)})/TB,fps=fps=${fps}:start_time=0:round=up,tpad=stop_mode=clone:stop=-1,scale=${p.width}:${p.height}:flags=bicubic,format=rgba`,'-frames:v',String(p.count),'-c:v','rawvideo','-threads','1','-f','rawvideo','pipe:1'];}
 const encoders={nvenc:'h264_nvenc',qsv:'h264_qsv',amf:'h264_amf',cpu:'libx264'};
 function codecArgs(kind,p){return ['-c:v',encoders[kind],...(kind==='nvenc'?['-preset','p4','-rc','vbr']:kind==='qsv'?['-preset','veryfast']:kind==='amf'?[]:['-preset','veryfast','-threads','4']),'-b:v',String(p.videoRate),'-maxrate',String(p.videoRate*2),'-bufsize',String(p.videoRate*2),'-g',String(p.fps*2),'-pix_fmt',(kind==='qsv'||kind==='amf')?'nv12':'yuv420p'];}
 export function encoderArgs(p,kind,out){return [...prefix,'-f','rawvideo','-pixel_format','rgba','-video_size',`${p.width}x${p.height}`,'-framerate',String(p.fps),'-i','pipe:0','-an','-filter_threads','2',...codecArgs(kind,p),'-frames:v',String(p.count),'-movflags','+faststart',out];}
-function execute(exe,args,{timeout=30000,job}={}){return new Promise((resolve,reject)=>{if(job?.cancelled){reject(Error('Render cancelado.'));return;}const trace=traceProcess(exe,args,{jobId:job?.id});const c=spawn(exe,args,{windowsHide:true,stdio:['ignore','pipe','pipe']});job?.children.add(c);let out='',err='',timed=false,spawnError=null;const timer=setTimeout(()=>{timed=true;c.kill('SIGKILL');},timeout);c.stdout.on('data',x=>{trace.write('stdout',x);out=(out+x).slice(-256000);});c.stderr.on('data',x=>{trace.write('stderr',x);err=(err+x).slice(-4000);});c.once('error',e=>{spawnError=e;});c.once('close',async(code,signal)=>{clearTimeout(timer);job?.children.delete(c);try{await trace.finish(code,signal,spawnError?.message|| (timed?'timeout':null));if(code===0&&!timed&&!job?.cancelled&&!spawnError)resolve(out);else reject(Error((spawnError?.message||(timed?'Tiempo de espera FFmpeg agotado.':job?.cancelled?'Render cancelado.':err.trim()||`FFmpeg código ${code}`))+' | Log: '+trace.file));}catch(e){reject(e);}});});}
+function execute(exe,args,{timeout=30000,job}={}){return new Promise((resolve,reject)=>{if(job?.cancelled){reject(Error('Render cancelado.'));return;}const trace=traceProcess(exe,args,{jobId:job?.id});const c=spawn(exe,args,{windowsHide:true,stdio:['ignore','pipe','pipe'],env:childEnv()});job?.children.add(c);let out='',err='',timed=false,spawnError=null;const timer=setTimeout(()=>{timed=true;c.kill('SIGKILL');},timeout);c.stdout.on('data',x=>{trace.write('stdout',x);out=(out+x).slice(-256000);});c.stderr.on('data',x=>{trace.write('stderr',x);err=(err+x).slice(-4000);});c.once('error',e=>{spawnError=e;});c.once('close',async(code,signal)=>{clearTimeout(timer);job?.children.delete(c);try{await trace.finish(code,signal,spawnError?.message|| (timed?'timeout':null));if(code===0&&!timed&&!job?.cancelled&&!spawnError)resolve(out);else reject(Error((spawnError?.message||(timed?'Tiempo de espera FFmpeg agotado.':job?.cancelled?'Render cancelado.':err.trim()||`FFmpeg código ${code}`))+' | Log: '+trace.file));}catch(e){reject(e);}});});}
 async function binaries(){const ext=win?'.exe':'';let config={};if(win){try{config=JSON.parse((await readFile(path.join(process.env.LOCALAPPDATA||'','JMCStudioAtlas','ffmpeg-config.json'),'utf8')).replace(/^\uFEFF/,''));}catch{}}const ff=process.env.JMC_FFMPEG||config.ffmpeg||'ffmpeg',fp=process.env.JMC_FFPROBE||config.ffprobe||(path.isAbsolute(ff)?path.join(path.dirname(ff),'ffprobe'+ext):'ffprobe');try{const v=await execute(ff,['-version'],{timeout:5000});await execute(fp,['-version'],{timeout:5000});return {ff,fp,version:v.split('\n')[0]};}catch{return null;}}
 // Alternate binary is used only to encode locally generated raw frames, never to decode uploaded media.
 async function nvencCompatibilityBinary(){if(!win)return null;let exe;try{const config=JSON.parse((await readFile(path.join(process.env.LOCALAPPDATA||'','JMCStudioAtlas','nvenc-compat.json'),'utf8')).replace(/^\uFEFF/,''));exe=config.ffmpeg;}catch{}for(const candidate of [exe,process.env.JMC_FFMPEG_COMPAT]){try{if(typeof candidate==='string'&&path.isAbsolute(candidate)&&path.basename(candidate).toLowerCase()==='ffmpeg.exe'&&(await stat(candidate)).isFile())return candidate;}catch{}}return null;}
@@ -28,7 +29,7 @@ export function encoderFailure(kind,message){const text=String(message);const ap
 function trialArgs(p,kind){return [...prefix,'-f','lavfi','-i',`color=c=black:s=${p.width}x${p.height}:r=${p.fps},format=rgba`,'-filter_threads','2','-frames:v','3','-an',...codecArgs(kind,p),'-f','null','-'];}
 export async function chooseEncoder(bin,p,job,{run=execute,compat}={}){const alternate=compat===undefined?await nvencCompatibilityBinary():compat;const attempts=[];for(const kind of encoderOptions(p.encoder)){if(job?.cancelled)throw Error('Render cancelado.');const candidates=encoderCandidates(bin,kind,alternate);for(const ff of candidates){try{await run(ff,trialArgs(p,kind),{timeout:15000,job});return {kind,attempts,ff,compatibility:ff!==bin.ff};}catch(e){if(job?.cancelled)throw Error('Render cancelado.');attempts.push(encoderFailure(kind,e.message)+(ff!==bin.ff?' (FFmpeg compatible)':''));}}}throw Error('No hay codificador H.264 operativo. '+attempts.join(' | '));}
 export async function probeEncoders(){const bin=await binaries();if(!bin)return {available:false,version:null,results:[]};const p={width:320,height:240,fps:30,count:3,videoRate:1500000,audioRate:192000};const results=[];const compat=await nvencCompatibilityBinary();for(const kind of ['nvenc','qsv','amf','cpu']){const candidates=encoderCandidates(bin,kind,compat);let operational=false,detail='';for(const ff of candidates){try{await execute(ff,trialArgs(p,kind),{timeout:10000});operational=true;detail=ff!==bin.ff?'NVENC operativo con FFmpeg de compatibilidad.':'';break;}catch(e){detail=encoderFailure(kind,e.message);}}results.push({kind,operational,...(detail?{detail}:{})});}return {available:true,version:bin.version,test:{width:p.width,height:p.height,fps:p.fps,frames:3},results};}
-function child(job,exe,args,stdio){if(job.cancelled)throw Error('Render cancelado.');const trace=traceProcess(exe,args,{jobId:job.id,binaryStdout:stdio[1]==='pipe'});const c=spawn(exe,args,{windowsHide:true,stdio});job.children.add(c);let err='',spawnError=null;c.stderr.on('data',x=>{trace.write('stderr',x);err=(err+x).slice(-4000);});c.stdin?.on('error',()=>{});const done=new Promise((resolve,reject)=>{c.once('error',e=>{spawnError=e;});c.once('close',async(code,signal)=>{job.children.delete(c);try{await trace.finish(code,signal,spawnError?.message);if(code===0&&!job.cancelled&&!spawnError)resolve();else reject(Error((spawnError?.message||(job.cancelled?'Render cancelado.':err.trim()||`FFmpeg código ${code}`))+' | Log: '+trace.file));}catch(e){reject(e);}});});done.catch(()=>{});return {c,done,trace};}
+function child(job,exe,args,stdio){if(job.cancelled)throw Error('Render cancelado.');const trace=traceProcess(exe,args,{jobId:job.id,binaryStdout:stdio[1]==='pipe'});const c=spawn(exe,args,{windowsHide:true,stdio,env:childEnv()});job.children.add(c);let err='',spawnError=null;c.stderr.on('data',x=>{trace.write('stderr',x);err=(err+x).slice(-4000);});c.stdin?.on('error',()=>{});const done=new Promise((resolve,reject)=>{c.once('error',e=>{spawnError=e;});c.once('close',async(code,signal)=>{job.children.delete(c);try{await trace.finish(code,signal,spawnError?.message);if(code===0&&!job.cancelled&&!spawnError)resolve();else reject(Error((spawnError?.message||(job.cancelled?'Render cancelado.':err.trim()||`FFmpeg código ${code}`))+' | Log: '+trace.file));}catch(e){reject(e);}});});done.catch(()=>{});return {c,done,trace};}
 /** One bounded reader; stdout backpressure stops the decoder until the next request. */
 export class ExactReader{constructor(stream){this.it=stream[Symbol.asyncIterator]();this.rest=Buffer.alloc(0);}async take(bytes){const out=Buffer.allocUnsafe(bytes);let n=0;while(n<bytes){if(!this.rest.length){const r=await this.it.next();if(r.done)throw Error('Fuente terminó antes del fotograma solicitado.');this.rest=Buffer.from(r.value);}const size=Math.min(bytes-n,this.rest.length);this.rest.copy(out,n,0,size);this.rest=this.rest.subarray(size);n+=size;}return out;}}
 async function readLimited(req,max){let n=0,parts=[];for await(const b of req){n+=b.length;if(n>max)throw Object.assign(Error('Solicitud demasiado grande.'),{statusCode:413});parts.push(b);}return Buffer.concat(parts,n);}
@@ -38,18 +39,25 @@ function sendBytes(res,b){res.writeHead(200,{'Content-Type':'application/octet-s
 function writeFrames(stream,b){return new Promise((resolve,reject)=>{stream.write(b,e=>e?reject(e):resolve());});}
 async function inspect(bin,file,job){const raw=await execute(bin.fp,['-v','error','-show_entries','stream=codec_type,width,height,avg_frame_rate,nb_frames,duration,bit_rate:format=duration','-of','json',file],{job,timeout:20000});return JSON.parse(raw);}
 export function verifyOutput(info,p){const v=info.streams.find(s=>s.codec_type==='video'),a=info.streams.find(s=>s.codec_type==='audio');const [n,d]=String(v?.avg_frame_rate).split('/').map(Number),duration=p.count/p.fps;requireValue(v&&a&&v.width===p.width&&v.height===p.height&&Number(v.nb_frames)===p.count&&Math.abs(n/d-p.fps)<.001&&Math.abs(Number(v.duration)-duration)<.002&&Math.abs(Number(a.duration)-duration)<.06,'FFprobe no confirmó fotogramas, duración o audio del MP4.');return {frames:p.count,fps:p.fps,duration,videoDuration:Number(v.duration),audioDuration:Number(a.duration),videoRate:Number(v.bit_rate)||0,audioRate:Number(a.bit_rate)||0};}
+function sanitizeTileFx(fx){if(!fx||typeof fx!=='object')return null;const {lutPath:_ignored,...rest}=fx;return rest;}
 /** Resolve uploaded source IDs only. No client-supplied paths or codec arguments. */
 export function velocitySpec(job,body){
- requireValue(body&&typeof body.logo==='boolean'&&Array.isArray(body.tiles)&&body.tiles.length===job.sources.size&&['nvenc','qsv','cpu'].includes(job.kind),'Composición VELOCITY no compatible.');
+ requireValue(body&&typeof body.logo==='boolean'&&Array.isArray(body.tiles)&&body.tiles.length===job.sources.size&&['nvenc','qsv','amf','cpu'].includes(job.kind),'Composición VELOCITY no compatible.');
  const seen=new Set();
  const tiles=body.tiles.map(t=>{
   requireValue(t&&int(t.id,0,7)&&!seen.has(t.id),'Fuente VELOCITY inválida o duplicada.');
   seen.add(t.id);const source=job.sources.get(String(t.id));
   requireValue(source&&source.count===job.p.count&&!source.decoder&&source.read===0,'Fuente VELOCITY incompleta o ya utilizada.');
-  return {file:source.file,offset:source.offset,x:t.x,y:t.y,width:t.width,height:t.height,fit:t.fit,zoom:t.zoom,mirrored:t.mirrored};
+  return {file:source.file,offset:source.offset,x:t.x,y:t.y,width:t.width,height:t.height,fit:t.fit,zoom:t.zoom,mirrored:t.mirrored,...(t.visualFx?{visualFx:sanitizeTileFx(t.visualFx)}:{})};
  });
  const s={...job.p,encoder:job.kind,background:body.background,radius:body.radius,audio:job.audio,logo:body.logo?fileURLToPath(new URL('../public/jmc-watermark.png',import.meta.url)):null,tiles};
  try{return validateVelocity(s);}catch(e){throw Object.assign(Error(e.message),{statusCode:400});}
+}
+async function runIsolatedVelocityPipe(job,s,output,mask){
+ const dec=child(job,job.bin.ff,velocityDecodeArgs(s,mask),['ignore','pipe','pipe']);
+ const enc=child(job,job.encoderExe,velocityEncodePipeArgs(s,output),['pipe','ignore','pipe']);
+ const piped=pipeline(dec.c.stdout,enc.c.stdin).catch(err=>{try{dec.c.kill('SIGKILL');}catch{}try{enc.c.kill('SIGKILL');}catch{}throw err;});
+ await Promise.all([piped,dec.done,enc.done]);
 }
 export function nativeRenderApi(root){let current=null;let busyRequest=false;const jobs=new Map();
  async function remove(j){if(j.removing)return j.removing;j.cancelled=true;j.removing=(async()=>{const waits=[...j.pending];for(const c of j.children){waits.push(new Promise(r=>c.once('close',r)));try{c.kill('SIGKILL');}catch{}c.stdin?.destroy();c.stdout?.destroy();}await Promise.race([Promise.allSettled(waits),new Promise(r=>setTimeout(r,3000).unref())]);if(j.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150}).catch(()=>{});jobs.delete(j.id);if(current===j)current=null;})();return j.removing;}
@@ -57,6 +65,19 @@ export function nativeRenderApi(root){let current=null;let busyRequest=false;con
  const timer=setInterval(expire,60000);timer.unref();void cleanAtlasJobs(root).catch(()=>{});
  const run=async(req,res,url)=>{
   if(url.pathname==='/api/native-render/status'&&req.method==='GET'){const bin=await binaries();return send(res,200,{available:!!bin,version:bin?.version||''});}
+  if(url.pathname==='/api/native-render/flac'&&req.method==='POST'){
+   const bin=await binaries();if(!bin)return send(res,503,{message:'FFmpeg no disponible para codificar FLAC.'});
+   const dir=await createAtlasJobDirectory(root,'flac-');
+   try{
+    const wavPath=path.join(dir,'in.wav'),flacPath=path.join(dir,'out.flac');
+    await upload(req,wavPath,512*1024*1024);
+    await execute(bin.ff,[...prefix,'-protocol_whitelist','file,pipe','-f','wav','-i',wavPath,'-c:a','flac','-compression_level','5',flacPath],{timeout:300000});
+    const st=await stat(flacPath);
+    res.writeHead(200,{'Content-Type':'audio/flac','Content-Length':st.size,'Cache-Control':'no-store'});
+    await pipeline(createReadStream(flacPath),res);
+    return;
+   }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
+  }
   if(url.pathname==='/api/native-render'&&req.method==='POST'){
    if(current||busyRequest)return send(res,409,{message:'Ya hay una exportación nativa en curso.'});busyRequest=true;
    let j;let disconnected=false;res.once('close',()=>{if(!res.writableEnded){disconnected=true;if(j)void remove(j);}});try{const p=validateRender(JSON.parse((await readLimited(req,4096)).toString()));const bin=await binaries();if(disconnected)return;if(!bin)return send(res,503,{message:'FFmpeg/FFprobe no disponibles. Verifica la instalación precompilada o elige Motor preciso anterior.'});j={id:randomUUID(),p,bin,children:new Set(),pending:new Set(),sources:new Map(),cancelled:false,touched:Date.now(),written:0,dir:await createAtlasJobDirectory(root,'job-')};if(disconnected){await remove(j);return;}current=j;jobs.set(j.id,j);const selected=await chooseEncoder(bin,p,j);j.kind=selected.kind;j.encoderExe=selected.ff;return send(res,201,{id:j.id,encoder:j.kind,attempts:selected.attempts,version:bin.version,compatibility:selected.compatibility});}catch(e){if(j)await remove(j);throw e;}finally{busyRequest=false;}
@@ -66,18 +87,20 @@ export function nativeRenderApi(root){let current=null;let busyRequest=false;con
   if(action==='velocity'&&req.method==='GET')return send(res,200,j.velocity||{state:'idle'});
   if(action==='velocity'&&req.method==='POST'){
    requireValue(!j.velocity&&!j.encoder&&!j.finalized&&!j.writing&&j.audio&&j.written===0,'Render VELOCITY no está listo.');
-   const body=JSON.parse((await readLimited(req,8192)).toString());
+   const body=JSON.parse((await readLimited(req,65536)).toString());
    requireValue(!j.velocity&&!j.encoder&&!j.finalized&&!j.writing&&j.written===0&&!j.cancelled,'Render VELOCITY ocupado.');
    const s=velocitySpec(j,body);j.velocity={state:'running'};
    const task=(async()=>{try{
     const mask=s.radius?path.join(j.dir,'velocity-mask.png'):null;
     if(mask)await writeFile(mask,roundedMask(s));
     const output=path.join(j.dir,'velocity.mp4'),start=performance.now();
-    await execute(j.encoderExe||j.bin.ff,velocityArgs(s,output,mask),{timeout:1800000,job:j});
+    const isolated=Boolean(j.encoderExe&&j.encoderExe!==j.bin.ff);
+    if(isolated)await runIsolatedVelocityPipe(j,s,output,mask);
+    else await execute(j.bin.ff,velocityArgs(s,output,mask),{timeout:1800000,job:j});
     const seconds=(performance.now()-start)/1000;
     const result=verifyOutput(await inspect(j.bin,output,j),j.p);
     if(j.cancelled)return;
-    j.output=output;j.result={...result,encoder:j.kind,route:'velocity',wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds)};
+    j.output=output;j.result={...result,encoder:j.kind,route:isolated?'velocity-isolated':'velocity',wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds)};
     j.finalized=true;j.velocity={state:'done',result:j.result};
    }catch(e){if(!j.cancelled)j.velocity={state:'failed',message:String(e.message||e)};}})();
    j.pending.add(task);task.finally(()=>j.pending.delete(task)).catch(()=>{});
