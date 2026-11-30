@@ -4,7 +4,7 @@ import {compositionTiles,outputAspect,paintComposition,loadCompositionLogo} from
 import {getExportDimensions,computeExportBitrates} from './gridLayout';
 import {sessionChannels} from './backingTracks';
 import {playbackClipTrack,hasMovedClips,clipRegions,regionStart,regionEnd} from './clipEditing';
-import {effectiveVisualFx} from './visualFx';
+import {effectiveVisualFx,hasVisualFx} from './visualFx';
 import {frameClock} from './frameMux';
 const api='/api/native-render';
 const cap=32*1024*1024;
@@ -19,14 +19,68 @@ async function dimensions(url:string,signal?:AbortSignal){const v=document.creat
 export function decodeDimensions(w:number,h:number,tileW:number,tileH:number,zoom:number,scale:number,fit:string){const ratio=(fit==='contain'?Math.min(tileW/w,tileH/h):Math.max(tileW/w,tileH/h))*Math.max(1,zoom*scale);const f=Math.min(1,Math.max(ratio,.1)*1.10,2560/Math.max(w,h));return {width:Math.max(2,Math.round(w*f)),height:Math.max(2,Math.round(h*f))};}
 type Source={id:number;trackId:number;first:number;end:number;width:number;height:number;next:number;batch:Uint8Array|null;batchStart:number;batchCount:number};
 async function nextFrame(s:Source,i:number,base:string,fps:number,signal?:AbortSignal){const local=i-s.first;if(local!==s.next)throw Error('Reloj de fuente fuera de orden.');const size=s.width*s.height*4;if(!s.batch||local>=s.batchStart+s.batchCount){const n=Math.min(4,s.end-i,Math.floor(cap/size));const r=await request(`${base}/frames/${s.id}?start=${local}&count=${n}`,{},signal);const b=new Uint8Array(await r.arrayBuffer());if(b.byteLength!==n*size)throw Error('Lote de fuente incompleto.');s.batch=b;s.batchStart=local;s.batchCount=n;}const off=(local-s.batchStart)*size;s.next++;return new VideoFrame(s.batch.subarray(off,off+size),{format:'RGBA',codedWidth:s.width,codedHeight:s.height,timestamp:frameClock(i,fps)});}
-export async function exportNativeVideo(o:ExportOptions):Promise<ExportCompositeResult>{const {config,signal,onProgress,audioEngine}=o;const timing=o.onTiming??(()=>{}),scope=o.rangeStartSec??0,fps=config.fps,count=Math.max(1,Math.ceil(o.durationSec*fps)),duration=count/fps;
+export type VelocityTile={id:number;x:number;y:number;width:number;height:number;fit:'cover'|'contain';zoom:number;mirrored:boolean};
+export type VelocityPlan={background:string;radius:number;logo:boolean;tiles:VelocityTile[]};
+/** Conservative eligibility. Preserve Canvas for gaps, edited clips, active FX and text/decorations. */
+export function velocityPlan(tiles:ReturnType<typeof compositionTiles>,visual:ExportOptions['config']['visual'],width:number,height:number,scope:number,fps:number,count:number):VelocityPlan|null{
+ if(![1,2,3,4,5,6,8].includes(tiles.length)||visual.frameStyle!=='clean'||visual.showTrackNames||(visual.watermarkTitle??'').trim())return null;
+ const background=visual.borderColor||'#090A0C';
+ if(!/^#[0-9a-f]{6}$/i.test(background))return null;
+ const scale=Math.max(.65,Math.min(2.2,Math.min(width,height)/720)),radius=Math.max(0,Math.min(40,(visual.borderRadiusPx??8)*scale));
+ if(!Number.isFinite(radius))return null;
+ const result:VelocityTile[]=[];
+ for(const tile of tiles){
+  const t=tile.track;
+  if(!t?.videoUrl||t.audioOnly||hasVisualFx(t.visualFx)||result.some(v=>v.id===t.id))return null;
+  if(t.clipRegions!==undefined){
+   const rs=t.clipRegions;
+   if(rs.length!==1||Math.abs(rs[0].start)>1e-8||Math.abs(regionStart(rs[0]))>1e-8||Math.abs(rs[0].end-t.durationSec)>1e-8)return null;
+  }
+  const p=sourceFramePlans(t,scope,fps,count);
+  if(p.length!==1||p[0].first!==0||p[0].end!==count||!Number.isFinite(p[0].offset)||p[0].offset<0||p[0].offset>3600)return null;
+  const fit=visual.fit&&visual.fit!=='track'?visual.fit:t.fitMode,zoom=t.zoom??1;
+  if(!['cover','contain'].includes(fit)||!Number.isFinite(zoom)||zoom<1||zoom>3||typeof t.mirrored!=='boolean')return null;
+  const {x,y,width:w,height:h}=tile;
+  if(![x,y,w,h].every(Number.isInteger)||x<0||y<0||w<2||h<2||x+w>width||y+h>height||result.some(q=>q.x<x+w&&x<q.x+q.width&&q.y<y+h&&y<q.y+q.height))return null;
+  result.push({id:t.id,x,y,width:w,height:h,fit,zoom,mirrored:t.mirrored});
+ }
+ return {background,radius,logo:!!visual.showLogo,tiles:result};
+}
+type NativeResult={frames:number;fps:number;duration:number;videoDuration:number;audioDuration:number;videoRate:number;audioRate:number;encoder:string};
+type VelocityStatus={state:'running'|'done'|'failed';result?:NativeResult&{route:string;wallSeconds:number;processFps:number};message?:string};
+async function waitVelocity(base:string,plan:VelocityPlan,signal?:AbortSignal):Promise<VelocityStatus>{
+ await request(base+'/velocity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(plan)},signal);
+ for(;;){
+  signal?.throwIfAborted();
+  const status=await (await request(base+'/velocity',{},signal)).json() as VelocityStatus;
+  if(status.state==='done'||status.state==='failed')return status;
+  if(status.state!=='running')throw Error('Estado VELOCITY inesperado.');
+  await new Promise<void>(r=>setTimeout(r,500));
+ }
+}
+export async function exportNativeVideo(o:ExportOptions,route:'auto'|'canvas'='auto'):Promise<ExportCompositeResult>{const {config,signal,onProgress,audioEngine}=o;const timing=o.onTiming??(()=>{}),scope=o.rangeStartSec??0,fps=config.fps,count=Math.max(1,Math.ceil(o.durationSec*fps)),duration=count/fps;
  if(!Number.isFinite(duration)||duration>600)throw Error('Render nativo: máximo 10 minutos por fragmento.');if(typeof VideoFrame==='undefined')throw Error('Este entorno no admite fotogramas de video. Selecciona Preciso anterior.');
  const tracks=sessionChannels(o.tracks,o.template).map(playbackClipTrack),{width,height}=getExportDimensions(outputAspect(o.aspectRatio,config.visual),config.resolution),rates=computeExportBitrates(config.resolution,config.quality,fps),tiles=compositionTiles(tracks,o.template,outputAspect(o.aspectRatio,config.visual),width,height,config.visual);
  timing('prepare',0,count);const selected=await (await request('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({width,height,fps,count,videoRate:rates.videoBitsPerSecond,audioRate:rates.audioBitsPerSecond,encoder:config.renderEngine==='precise'?'cpu':config.renderEngine??'auto'})},signal)).json() as {id:string;encoder:string;attempts:string[];version:string;compatibility?:boolean};const base='/'+selected.id;const sources:Source[]=[];const profile={sources:0,paint:0,upload:0,prepare:0};
  try{const prep=performance.now();for(const tile of tiles){const tr=tile.track;if(!tr?.videoUrl||tr.audioOnly||sources.some(s=>s.trackId===tr.id))continue;const plans=sourceFramePlans(tr,scope,fps,count).filter(p=>p.end>p.first);if(!plans.length)continue;signal?.throwIfAborted();const original=await dimensions(tr.videoUrl,signal),fx=effectiveVisualFx(tr.visualFx),fit=config.visual.fit&&config.visual.fit!=='track'?config.visual.fit:tr.fitMode;const {width:w,height:h}=decodeDimensions(original.width,original.height,tile.width,tile.height,tr.zoom??1,fx.enabled?fx.scale/100:1,fit);const blob=tr.blob??await (await fetch(tr.videoUrl,{signal})).blob();for(const [index,plan] of plans.entries()){const id=index===0?tr.id:8+tr.id*128+index;const query=`w=${w}&h=${h}&count=${plan.end-plan.first}&offset=${plan.offset}`;if(index===0)await request(`${base}/source/${id}?${query}`,{method:'PUT',body:blob},signal);else await request(`${base}/source/${id}?${query}&reuse=${tr.id}`,{method:'POST'},signal);sources.push({id,trackId:tr.id,first:plan.first,end:plan.end,width:w,height:h,next:0,batch:null,batchStart:0,batchCount:0});}}profile.prepare=performance.now()-prep;
  timing('audio',0,duration);const pcm=await audioEngine.captureMasterPcm(tracks,scope,duration,signal,n=>{onProgress(Math.round(n*.25));timing('audio',n/100*duration,duration);});signal?.throwIfAborted();o.onMasterPcm?.(pcm);timing('encodeAudio',0,1);await request(base+'/audio',{method:'PUT',body:floatMasterWav(pcm)},signal);onProgress(27);
+ let velocityFallback:string|undefined;
+ const direct=route==='auto'&&['nvenc','qsv','cpu'].includes(selected.encoder)?velocityPlan(tiles,config.visual,width,height,scope,fps,count):null;
+ if(direct){
+  timing('video',0,count);
+  const status=await waitVelocity(base,direct,signal);
+  if(status.state==='done'&&status.result){
+   const r=status.result;timing('video',count,count);timing('finalize',0,1);
+   const blob=await (await request(base+'/download',{},signal)).blob();
+   if(!blob.size)throw Error('VELOCITY devolvió un video vacío.');
+   onProgress(100);
+   return {blob,extension:'mp4',warnings:[...(selected.compatibility?['NVENC: FFmpeg de compatibilidad activo.']:[]),'Ruta VELOCITY: composición FFmpeg sin transferencia de fotogramas RGBA.',`Native Render: ${r.encoder.toUpperCase()}, ${r.frames} fotogramas a ${r.fps} FPS verificados por FFprobe; video ${r.videoDuration.toFixed(3)} s, audio ${r.audioDuration.toFixed(3)} s.`,`${r.processFps.toFixed(2)} FPS de proceso VELOCITY; ${r.wallSeconds.toFixed(2)} s de composición/codificación.`,...(selected.attempts.length?['Fallback de codificador informativo; consultar logs/render.']:[])],actualVideoBitsPerSecond:r.videoRate,actualAudioBitsPerSecond:r.audioRate};
+  }
+  if(status.state!=='failed')throw Error('Resultado VELOCITY incompleto.');
+  velocityFallback='VELOCITY no completó el render; se utilizó Canvas. Consultar logs/render.';
+ }
  const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const g=canvas.getContext('2d');if(!g)throw Error('No se pudo iniciar lienzo.');const logo=config.visual.showLogo?await loadCompositionLogo():null;if(config.visual.showLogo&&!logo)throw Error('No se pudo cargar la marca de agua ORIGIN.');const size=width*height*4,batchSize=Math.min(4,Math.floor(cap/size));const frames=new Map<number,VideoFrame>();let batch=new Uint8Array(size*batchSize),used=0;timing('video',0,count);const started=performance.now();
  for(let i=0;i<count;i++){signal?.throwIfAborted();const t=scope+i/fps,decodeStart=performance.now();try{const done=await Promise.allSettled(sources.filter(s=>i>=s.first&&i<s.end).map(async s=>{const f=await nextFrame(s,i,base,fps,signal);frames.set(s.trackId,f);}));const error=done.find(x=>x.status==='rejected');if(error?.status==='rejected')throw error.reason;profile.sources+=performance.now()-decodeStart;const paintStart=performance.now();paintComposition(g,width,height,tiles,config.visual,frames,logo,t);batch.set(g.getImageData(0,0,width,height).data,used*size);used++;profile.paint+=performance.now()-paintStart;}finally{for(const f of frames.values())f.close();frames.clear();}
  if(used===batchSize||i===count-1){const before=performance.now();await request(`${base}/video?start=${i-used+1}&count=${used}`,{method:'POST',body:new Blob([batch.subarray(0,used*size)])},signal);profile.upload+=performance.now()-before;used=0;onProgress(27+Math.floor(71*(i+1)/count));timing('video',i+1,count);await wait();}}
- const elapsed=(performance.now()-started)/1000;timing('finalize',0,1);const result=await (await request(base+'/finish',{method:'POST'},signal)).json() as {frames:number;fps:number;duration:number;videoDuration:number;audioDuration:number;videoRate:number;audioRate:number;encoder:string};const blob=await (await request(base+'/download',{},signal)).blob();if(!blob.size)throw Error('FFmpeg devolvió un video vacío.');onProgress(100);return {blob,extension:'mp4',warnings:[...(selected.compatibility?['NVENC: FFmpeg de compatibilidad activo.']:[]),`Native Render: ${result.encoder.toUpperCase()}, ${result.frames} fotogramas a ${result.fps} FPS verificados por FFprobe; video ${result.videoDuration.toFixed(3)} s, audio ${result.audioDuration.toFixed(3)} s.`,`${(count/Math.max(.001,elapsed)).toFixed(2)} FPS de proceso; ${sources.length} fuentes nativas; preparación ${(profile.prepare/1000).toFixed(1)} s, decodificación/transferencia ${(profile.sources/1000).toFixed(1)} s, composición/lectura ${(profile.paint/1000).toFixed(1)} s, envío/codificación ${(profile.upload/1000).toFixed(1)} s.`,...(selected.attempts.length?[`Fallback informativo: ${result.encoder.toUpperCase()} completó el render; ${selected.attempts.length} intento(s) previo(s) registrados en logs/render.`]:[])],actualVideoBitsPerSecond:result.videoRate,actualAudioBitsPerSecond:result.audioRate};
+ const elapsed=(performance.now()-started)/1000;timing('finalize',0,1);const result=await (await request(base+'/finish',{method:'POST'},signal)).json() as {frames:number;fps:number;duration:number;videoDuration:number;audioDuration:number;videoRate:number;audioRate:number;encoder:string};const blob=await (await request(base+'/download',{},signal)).blob();if(!blob.size)throw Error('FFmpeg devolvió un video vacío.');onProgress(100);return {blob,extension:'mp4',warnings:[...(selected.compatibility?['NVENC: FFmpeg de compatibilidad activo.']:[]),...(velocityFallback?[velocityFallback]:[]),'Ruta Canvas: composición compatible original.',`Native Render: ${result.encoder.toUpperCase()}, ${result.frames} fotogramas a ${result.fps} FPS verificados por FFprobe; video ${result.videoDuration.toFixed(3)} s, audio ${result.audioDuration.toFixed(3)} s.`,`${(count/Math.max(.001,elapsed)).toFixed(2)} FPS de proceso; ${sources.length} fuentes nativas; preparación ${(profile.prepare/1000).toFixed(1)} s, decodificación/transferencia ${(profile.sources/1000).toFixed(1)} s, composición/lectura ${(profile.paint/1000).toFixed(1)} s, envío/codificación ${(profile.upload/1000).toFixed(1)} s.`,...(selected.attempts.length?[`Fallback informativo: ${result.encoder.toUpperCase()} completó el render; ${selected.attempts.length} intento(s) previo(s) registrados en logs/render.`]:[])],actualVideoBitsPerSecond:result.videoRate,actualAudioBitsPerSecond:result.audioRate};
  }finally{await request(base,{method:'DELETE'}).catch(()=>{});}}

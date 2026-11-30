@@ -1,11 +1,13 @@
 import {spawn} from 'node:child_process';
-import {readFile,stat,rm,open} from 'node:fs/promises';
+import {readFile,stat,rm,open,writeFile} from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {pipeline} from 'node:stream/promises';
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {createAtlasJobDirectory,cleanAtlasJobs} from './atlas-jobs.mjs';
 import {traceProcess} from './render-telemetry.mjs';
+import {validateVelocity,roundedMask,velocityArgs} from './velocity-graph.mjs';
+import {fileURLToPath} from 'node:url';
 const win=process.platform==='win32',MAX_SOURCE=1024*1024*1024,MAX_BATCH=32*1024*1024;
 const prefix=['-hide_banner','-nostdin','-loglevel','error','-y'];
 const int=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
@@ -36,6 +38,19 @@ function sendBytes(res,b){res.writeHead(200,{'Content-Type':'application/octet-s
 function writeFrames(stream,b){return new Promise((resolve,reject)=>{stream.write(b,e=>e?reject(e):resolve());});}
 async function inspect(bin,file,job){const raw=await execute(bin.fp,['-v','error','-show_entries','stream=codec_type,width,height,avg_frame_rate,nb_frames,duration,bit_rate:format=duration','-of','json',file],{job,timeout:20000});return JSON.parse(raw);}
 export function verifyOutput(info,p){const v=info.streams.find(s=>s.codec_type==='video'),a=info.streams.find(s=>s.codec_type==='audio');const [n,d]=String(v?.avg_frame_rate).split('/').map(Number),duration=p.count/p.fps;requireValue(v&&a&&v.width===p.width&&v.height===p.height&&Number(v.nb_frames)===p.count&&Math.abs(n/d-p.fps)<.001&&Math.abs(Number(v.duration)-duration)<.002&&Math.abs(Number(a.duration)-duration)<.06,'FFprobe no confirmó fotogramas, duración o audio del MP4.');return {frames:p.count,fps:p.fps,duration,videoDuration:Number(v.duration),audioDuration:Number(a.duration),videoRate:Number(v.bit_rate)||0,audioRate:Number(a.bit_rate)||0};}
+/** Resolve uploaded source IDs only. No client-supplied paths or codec arguments. */
+export function velocitySpec(job,body){
+ requireValue(body&&typeof body.logo==='boolean'&&Array.isArray(body.tiles)&&body.tiles.length===job.sources.size&&['nvenc','qsv','cpu'].includes(job.kind),'Composición VELOCITY no compatible.');
+ const seen=new Set();
+ const tiles=body.tiles.map(t=>{
+  requireValue(t&&int(t.id,0,7)&&!seen.has(t.id),'Fuente VELOCITY inválida o duplicada.');
+  seen.add(t.id);const source=job.sources.get(String(t.id));
+  requireValue(source&&source.count===job.p.count&&!source.decoder&&source.read===0,'Fuente VELOCITY incompleta o ya utilizada.');
+  return {file:source.file,offset:source.offset,x:t.x,y:t.y,width:t.width,height:t.height,fit:t.fit,zoom:t.zoom,mirrored:t.mirrored};
+ });
+ const s={...job.p,encoder:job.kind,background:body.background,radius:body.radius,audio:job.audio,logo:body.logo?fileURLToPath(new URL('../public/jmc-watermark.png',import.meta.url)):null,tiles};
+ try{return validateVelocity(s);}catch(e){throw Object.assign(Error(e.message),{statusCode:400});}
+}
 export function nativeRenderApi(root){let current=null;let busyRequest=false;const jobs=new Map();
  async function remove(j){if(j.removing)return j.removing;j.cancelled=true;j.removing=(async()=>{const waits=[...j.pending];for(const c of j.children){waits.push(new Promise(r=>c.once('close',r)));try{c.kill('SIGKILL');}catch{}c.stdin?.destroy();c.stdout?.destroy();}await Promise.race([Promise.allSettled(waits),new Promise(r=>setTimeout(r,3000).unref())]);if(j.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150}).catch(()=>{});jobs.delete(j.id);if(current===j)current=null;})();return j.removing;}
  function expire(){const j=current;if(j&&Date.now()-j.touched>10*60*1000)void remove(j);}
@@ -48,6 +63,29 @@ export function nativeRenderApi(root){let current=null;let busyRequest=false;con
   }
   const parts=url.pathname.split('/'),id=parts[3],action=parts[4],sourceId=parts[5];const j=jobs.get(id);if(!j||j.cancelled)return send(res,404,{message:'Render no disponible.'});j.touched=Date.now();
   if(req.method==='DELETE'&&!action){await remove(j);return send(res,200,{});}
+  if(action==='velocity'&&req.method==='GET')return send(res,200,j.velocity||{state:'idle'});
+  if(action==='velocity'&&req.method==='POST'){
+   requireValue(!j.velocity&&!j.encoder&&!j.finalized&&!j.writing&&j.audio&&j.written===0,'Render VELOCITY no está listo.');
+   const body=JSON.parse((await readLimited(req,8192)).toString());
+   requireValue(!j.velocity&&!j.encoder&&!j.finalized&&!j.writing&&j.written===0&&!j.cancelled,'Render VELOCITY ocupado.');
+   const s=velocitySpec(j,body);j.velocity={state:'running'};
+   const task=(async()=>{try{
+    const mask=s.radius?path.join(j.dir,'velocity-mask.png'):null;
+    if(mask)await writeFile(mask,roundedMask(s));
+    const output=path.join(j.dir,'velocity.mp4'),start=performance.now();
+    await execute(j.encoderExe||j.bin.ff,velocityArgs(s,output,mask),{timeout:1800000,job:j});
+    const seconds=(performance.now()-start)/1000;
+    const result=verifyOutput(await inspect(j.bin,output,j),j.p);
+    if(j.cancelled)return;
+    j.output=output;j.result={...result,encoder:j.kind,route:'velocity',wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds)};
+    j.finalized=true;j.velocity={state:'done',result:j.result};
+   }catch(e){if(!j.cancelled)j.velocity={state:'failed',message:String(e.message||e)};}})();
+   j.pending.add(task);task.finally(()=>j.pending.delete(task)).catch(()=>{});
+   return send(res,202,{state:'running'});
+  }
+  if(j.velocity?.state==='running'||j.velocity?.state==='done'){
+   if(!(req.method==='GET'&&action==='download'&&j.result))return send(res,409,{message:'Render VELOCITY activo o completado.'});
+  }
   if(req.method==='PUT'&&action==='source'&&/^[0-7]$/.test(sourceId||'')){requireValue(!j.encoder&&!j.sources.has(sourceId),'Fuente ya registrada.');const p=validateSource({width:Number(url.searchParams.get('w')),height:Number(url.searchParams.get('h')),count:Number(url.searchParams.get('count')),offset:Number(url.searchParams.get('offset'))},j.p);const file=path.join(j.dir,`source-${sourceId}.media`);await upload(req,file,MAX_SOURCE);const s={...p,file,read:0,busy:false};j.sources.set(sourceId,s);return send(res,200,{});}
   if(req.method==='POST'&&action==='source'&&/^[0-9]{1,4}$/.test(sourceId||'')){const n=Number(sourceId),reuse=url.searchParams.get('reuse');requireValue(int(n,8,1031)&&String(n)===sourceId&&!j.encoder&&!j.sources.has(sourceId)&&/^[0-7]$/.test(reuse||'')&&j.sources.has(reuse)&&Math.floor((n-8)/128)===Number(reuse),'Segmento de fuente inválido.');const original=j.sources.get(reuse);const p=validateSource({width:Number(url.searchParams.get('w')),height:Number(url.searchParams.get('h')),count:Number(url.searchParams.get('count')),offset:Number(url.searchParams.get('offset'))},j.p);requireValue(p.width===original.width&&p.height===original.height,'Geometría del segmento inválida.');j.sources.set(sourceId,{...p,file:original.file,read:0,busy:false});return send(res,200,{});}
   if(req.method==='GET'&&action==='frames'&&j.sources.has(sourceId)){const s=j.sources.get(sourceId),count=Number(url.searchParams.get('count')),start=Number(url.searchParams.get('start'));const bytes=s.width*s.height*4*count;requireValue(!s.busy&&int(count,1,8)&&start===s.read&&s.read+count<=s.count&&bytes<=MAX_BATCH,'Solicitud de fotogramas fuera de orden.');s.busy=true;try{if(!s.decoder){s.decoder=child(j,j.bin.ff,decoderArgs(s.file,s,j.p.fps),['ignore','pipe','pipe']);s.reader=new ExactReader(s.decoder.c.stdout);j.pending.add(s.decoder.done);s.decoder.done.finally(()=>j.pending.delete(s.decoder.done)).catch(()=>{});}const watchdog=setTimeout(()=>{s.decoder.c.kill('SIGKILL');s.decoder.c.stdout.destroy(Error('Decodificador sin respuesta.'));},90000);let b;try{b=await s.reader.take(bytes);}finally{clearTimeout(watchdog);}s.decoder.trace.write('stdout',b);s.read+=count;if(s.read===s.count){const end=await s.reader.it.next();if(!end.done||s.reader.rest.length)throw Error('El decodificador produjo fotogramas adicionales.');await s.decoder.done;}return sendBytes(res,b);}finally{s.busy=false;}}
