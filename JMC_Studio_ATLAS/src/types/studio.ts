@@ -311,10 +311,12 @@ export interface HardwareSettings {
   videoWidthIdeal?: number;
   videoHeightIdeal?: number;
   videoFpsIdeal?: number;
-  audioDriverBackend?: 'webaudio' | 'wasapi_shared' | 'wasapi_exclusive' | 'asio';
+  audioDriverBackend?: 'webaudio' | 'wasapi_shared' | 'wasapi_exclusive' | 'asio' | 'synthetic';
   nativeAudioDeviceId?: string;
   sampleRatePreferred?: number;
   bufferSizeSamples?: number;
+  nativeArmedChannels?: number[];
+  nativeFormat?: 'float32' | 'pcm24';
   audioInputDeviceId: string;
   audioOutputDeviceId: string;
   channelMode: InputChannelMode;

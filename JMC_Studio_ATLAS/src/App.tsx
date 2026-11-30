@@ -20,6 +20,7 @@ import { exportMasterWav } from './utils/wavExport';
 import { VisualInspector } from './components/VisualInspector';
 import { ReferencePanel } from './components/ReferencePanel';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
+import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import { AlertCircle, X, Video, SlidersHorizontal, AudioLines, Palette } from 'lucide-react';
@@ -249,6 +250,7 @@ export default function App() {
   const playbackBaseOffsetRef = useRef<number>(0);
   const scheduledPlayTimersRef = useRef<number[]>([]);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const nativeRecordingSessionIdRef = useRef<string | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordDownbeatAudioRef = useRef<number>(0);
   const pendingPcmBufferRef = useRef<AudioBuffer | null>(null);
@@ -908,6 +910,107 @@ export default function App() {
       return;
     }
 
+    // Native SIGNAL CORE (ASIO / WASAPI / Multichannel) stop & per-channel WAV commit
+    if (nativeRecordingSessionIdRef.current) {
+      const sessionId = nativeRecordingSessionIdRef.current;
+      nativeRecordingSessionIdRef.current = null;
+      try {
+        const stopped = await stopNativeRecording(sessionId);
+        const channels = stopped.result?.files ?? [];
+        const recordedAt = Date.now();
+        const startOffsetSec = recordFromRef.current;
+        const decodedEntries: {
+          channel: number;
+          blob: Blob;
+          audioBuffer: AudioBuffer;
+          durationSec: number;
+        }[] = [];
+
+        for (const ch of channels) {
+          const wavAb = await fetchNativeChannelWav(sessionId, ch.channel);
+          const wavBlobObj = new Blob([wavAb], { type: 'audio/wav' });
+          const audioBuffer = await studioAudioEngine.decodeAudioBlob(wavBlobObj);
+          if (!audioBuffer) {
+            throw new Error(`No se pudo decodificar el canal nativo ${ch.channel}.`);
+          }
+          decodedEntries.push({
+            channel: ch.channel,
+            blob: wavBlobObj,
+            audioBuffer,
+            durationSec: audioBuffer.duration,
+          });
+        }
+
+        if (decodedEntries.length > 0) {
+          setTracks((prev) => {
+            const next = [...prev];
+            let maxId = next.reduce((m, t) => Math.max(m, t.id), 7);
+            const palette = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#f97316', '#22d3ee', '#c084fc'];
+            for (const entry of decodedEntries) {
+              const existingIdx = next.findIndex(
+                (t) => t.audioOnly && t.inputRoute?.leftChannel === entry.channel
+              );
+              const url = URL.createObjectURL(entry.blob);
+              if (existingIdx >= 0) {
+                const prevTrack = next[existingIdx];
+                if (prevTrack.videoUrl) try { URL.revokeObjectURL(prevTrack.videoUrl); } catch {}
+                next[existingIdx] = {
+                  ...prevTrack,
+                  blob: entry.blob,
+                  videoUrl: url,
+                  audioBuffer: entry.audioBuffer,
+                  durationSec: entry.durationSec,
+                  startSec: startOffsetSec,
+                  recordedAtMs: recordedAt,
+                  source: 'recorded',
+                };
+              } else {
+                maxId += 1;
+                next.push({
+                  id: maxId,
+                  name: `In ${entry.channel} (${hardware.settings.audioDriverBackend?.toUpperCase() || 'SIGNAL'})`,
+                  accentColor: palette[(entry.channel - 1) % palette.length],
+                  mirrored: false,
+                  fitMode: 'cover',
+                  zoom: 1,
+                  blob: entry.blob,
+                  videoUrl: url,
+                  audioBuffer: entry.audioBuffer,
+                  durationSec: entry.durationSec,
+                  trimStartSec: 0,
+                  startSec: startOffsetSec,
+                  recordedAtMs: recordedAt,
+                  source: 'recorded',
+                  audioOnly: true,
+                  inputRoute: {
+                    deviceId: hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native',
+                    leftChannel: entry.channel,
+                    rightChannel: entry.channel,
+                    mono: true,
+                  },
+                  mix: createDefaultMixSettings(),
+                });
+              }
+            }
+            return next;
+          });
+          setBannerNotice(
+            `Captura nativa finalizada (${decodedEntries.length} canales · ${decodedEntries[0].durationSec.toFixed(2)} s).`
+          );
+        } else {
+          setBannerNotice('Captura nativa detenida sin muestras grabadas.');
+        }
+      } catch (e) {
+        setBannerNotice(
+          `Error finalizando captura nativa SIGNAL CORE: ${e instanceof Error ? e.message : String(e)}`
+        );
+      } finally {
+        stopRecordingInFlightRef.current = false;
+        stopAll();
+      }
+      return;
+    }
+
     // Flush the final AudioWorklet quantum before stopping the video recorder.
     const roundTripCompSec =
       studioAudioEngine.getHardwareOutputLatencySec() +
@@ -926,7 +1029,7 @@ export default function App() {
       stopRecordingInFlightRef.current = false;
       stopAll();
     }
-  }, [hardware.settings.recordingLatencyCompMs, pauseAllVideos, stopAll]);
+  }, [hardware.settings.audioDriverBackend, hardware.settings.nativeAudioDeviceId, hardware.settings.recordingLatencyCompMs, pauseAllVideos, stopAll]);
 
   // Pre-roll stage (~300ms BEFORE downbeat):
   // Starts raw Web Audio PCM capture slightly early so sample 0 is ready with zero startup gap.
@@ -1208,6 +1311,104 @@ export default function App() {
       syncMetronomeToGuide(targetId, recordFromRef.current);
       if (overrideTrackId !== undefined) {
         setArmedTrackId(targetId);
+      }
+
+      // Native SIGNAL CORE (ASIO / WASAPI Shared / WASAPI Exclusive / QA Synthetic) multichannel capture path
+      const nativeBackend = hardware.settings.audioDriverBackend;
+      if (nativeBackend && nativeBackend !== 'webaudio') {
+        const armedChannels =
+          hardware.settings.nativeArmedChannels?.length
+            ? hardware.settings.nativeArmedChannels
+            : [1, 2];
+        const sampleRate = hardware.settings.sampleRatePreferred ?? 48000;
+        const bufferFrames = hardware.settings.bufferSizeSamples ?? 128;
+        const format = hardware.settings.nativeFormat ?? 'float32';
+
+        statusRef.current = 'counting_in';
+        setStatus('counting_in');
+        setBannerNotice(
+          `Preparando captura nativa ${nativeBackend.toUpperCase()} (${armedChannels.length} canales @ ${sampleRate} Hz)…`
+        );
+
+        await studioAudioEngine
+          .startCountIn({
+            preRollLeadSec: 0.15,
+            projectPositionSec: recordFromRef.current,
+            beatGrid: referenceBeatGridRef.current,
+            continueMetronomeAfter: metronomeRef.current.enabled,
+            onVisualTick: (ci) => {
+              setCountInState(ci);
+              setMetroBeat(ci.currentBeat);
+            },
+            onOngoingBeat: (beat) => {
+              setMetroBeat(beat);
+            },
+            onPreRoll: () => {},
+            onDownbeat: (downbeatAudioTime) => {
+              if (statusRef.current !== 'counting_in') return;
+              void (async () => {
+                try {
+                  const apiBackend = nativeBackend.replace('_', '-') as
+                    | 'wasapi-shared'
+                    | 'wasapi-exclusive'
+                    | 'asio'
+                    | 'synthetic';
+                  const res = await startNativeRecording({
+                    backend: apiBackend,
+                    device: hardware.settings.nativeAudioDeviceId || undefined,
+                    arm: armedChannels,
+                    sampleRate,
+                    format,
+                    realtime: true,
+                  });
+                  if (statusRef.current !== 'counting_in') {
+                    // User cancelled right as recording started: stop without overwriting prior takes
+                    await stopNativeRecording(res.sessionId).catch(() => {});
+                    return;
+                  }
+                  nativeRecordingSessionIdRef.current = res.sessionId;
+                  const actualStart = studioAudioEngine.getAudioCurrentTime();
+                  recordDownbeatAudioRef.current = Math.max(downbeatAudioTime, actualStart);
+                  statusRef.current = 'recording';
+                  setStatus('recording');
+                  setCountInState(EMPTY_COUNT_IN);
+                  setBannerNotice(
+                    `Grabando ${nativeBackend.toUpperCase()} · Canales [${armedChannels.join(', ')}] · ${sampleRate} Hz`
+                  );
+                  scheduleAllTrackAudio(recordFromRef.current, actualStart, null);
+                  launchTrackVisuals(recordFromRef.current, actualStart, null);
+                  if (metronomeRef.current.enabled) {
+                    studioAudioEngine.startMetronome(
+                      (beat) => setMetroBeat(beat),
+                      0.02,
+                      actualStart,
+                      recordFromRef.current,
+                      referenceBeatGridRef.current
+                    );
+                  }
+                  const recTick = () => {
+                    if (statusRef.current !== 'recording') return;
+                    const elapsed = Math.max(0, studioAudioEngine.getAudioCurrentTime() - actualStart);
+                    setCurrentTimeSec(recordFromRef.current + elapsed);
+                    playbackRafRef.current = requestAnimationFrame(recTick);
+                  };
+                  playbackRafRef.current = requestAnimationFrame(recTick);
+                } catch (e) {
+                  setBannerNotice(
+                    `Fallo al abrir captura nativa (${nativeBackend.toUpperCase()}): ${
+                      e instanceof Error ? e.message : String(e)
+                    }. No se aplicó fallback silencioso.`
+                  );
+                  stopAll();
+                }
+              })();
+            },
+          })
+          .catch((error) => {
+            setBannerNotice(`No se pudo iniciar el conteo: ${error instanceof Error ? error.message : String(error)}`);
+            stopAll();
+          });
+        return;
       }
 
       // Ensure camera & microphone stream is active

@@ -494,7 +494,7 @@ export function HardwareModal({
               </div>
             )}
           </div>
-          <NativeSignalDevicesPanel />
+          <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
         </div>
 
         {/* Footer */}
