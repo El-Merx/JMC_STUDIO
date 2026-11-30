@@ -62,6 +62,9 @@ interface ChannelInsertRackProps {
   };
   scannedVst: ScannedVstPlugin[];
   locked?: boolean;
+  selectedInsertId?: string | null;
+  onSelectInsert?: (scopeKey: string, item: ChannelInsertItem) => void;
+  onFocusBrowser?: (scopeKey: string) => void;
   onChange: (patch: Partial<ChannelMixSettings>) => void;
 }
 
@@ -73,12 +76,17 @@ export function ChannelInsertRack({
   mix,
   scannedVst,
   locked,
+  selectedInsertId,
+  onSelectInsert,
+  onFocusBrowser,
   onChange,
 }: ChannelInsertRackProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
+  const [guiBusyId, setGuiBusyId] = useState<string | null>(null);
   const [err, setErr] = useState('');
+  const [notice, setNotice] = useState('');
 
   const items = resolveOrderedInserts(mix);
 
@@ -88,13 +96,16 @@ export function ChannelInsertRack({
 
   function addDsp(type: SignalDspProcessorType) {
     const slot = createDefaultDspSlot(type);
-    commit([...items, { id: slot.id, kind: 'dsp', dsp: slot }]);
+    const item: ChannelInsertItem = { id: slot.id, kind: 'dsp', dsp: slot };
+    commit([...items, item]);
+    onSelectInsert?.(scopeKey, item);
     setPickerOpen(false);
   }
 
   async function addVst(pluginPath: string, classIndex: number) {
     setBusy(true);
     setErr('');
+    setNotice('');
     try {
       const res = await createVst3Instance({ pluginPath, classIndex, trackId: scopeKey });
       const i = res.instance;
@@ -112,12 +123,39 @@ export function ChannelInsertRack({
         parameters: i.params,
         stateChunkBase64: i.stateBase64 ?? undefined,
       };
-      commit([...items, { id: slot.instanceId, kind: 'vst3', vst: slot }]);
+      const item: ChannelInsertItem = { id: slot.instanceId, kind: 'vst3', vst: slot };
+      commit([...items, item]);
+      onSelectInsert?.(scopeKey, item);
       setPickerOpen(false);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Error insertando VST3.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleOpenGui(item: ChannelInsertItem) {
+    if (item.kind !== 'vst3') {
+      onSelectInsert?.(scopeKey, item);
+      return;
+    }
+    setGuiBusyId(item.vst.instanceId);
+    setErr('');
+    setNotice('');
+    try {
+      const res = await openVst3NativeGui(item.vst.instanceId);
+      setNotice(
+        res.focused
+          ? `Editor enfocado (${item.vst.pluginName})`
+          : `Editor abierto (${item.vst.pluginName}${res.hwnd ? ` · ${res.hwnd}` : ''})`
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'No se pudo abrir la interfaz nativa VST3.';
+      setErr(msg);
+      // Honest fallback: open contextual inspector so user can still adjust generic parameters
+      onSelectInsert?.(scopeKey, item);
+    } finally {
+      setGuiBusyId(null);
     }
   }
 
@@ -133,7 +171,9 @@ export function ChannelInsertRack({
       const nextByp = !target.vst.bypassed;
       try {
         await updateVst3Instance(target.vst.instanceId, { bypassed: nextByp });
-      } catch { /* sync on next render */ }
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : 'No se pudo sincronizar bypass VST3.');
+      }
       const next = items.map((it, i) =>
         i === idx && it.kind === 'vst3' ? { ...it, vst: { ...it.vst, bypassed: nextByp } } : it
       );
@@ -182,25 +222,33 @@ export function ChannelInsertRack({
           type="button"
           disabled={locked || busy}
           aria-label={`Añadir inserto en ${scopeLabel}`}
-          title="Añadir efecto JMC DSP o VST3 / VSTi"
-          onClick={() => setPickerOpen((v) => !v)}
+          title="Añadir efecto JMC DSP o VST3 / VSTi en este canal"
+          onClick={() => {
+            if (onFocusBrowser) onFocusBrowser(scopeKey);
+            else setPickerOpen((v) => !v);
+          }}
           className="px-1.5 h-4 text-[10px] font-bold rounded bg-[#1E222B] hover:bg-jmc-accent hover:text-[#090A0C] text-[#E4E4E7] border border-[#303540]"
         >
           +
         </button>
       </div>
 
-      {err && <p className="text-[9px] text-[#F87171] mb-1 truncate" title={err}>{err}</p>}
+      {err && <p role="alert" className="text-[9px] text-[#F87171] mb-1 leading-tight break-words" title={err}>{err}</p>}
+      {!err && notice && <p role="status" className="text-[9px] text-[#38BDF8] mb-1 truncate" title={notice}>{notice}</p>}
 
       {items.length > 0 && (
         <ul className="space-y-0.5 mb-1">
           {items.map((it, idx) => {
             const active = it.kind === 'dsp' ? it.dsp.enabled : it.vst.enabled && !it.vst.bypassed;
             const label = it.kind === 'dsp' ? SIGNAL_DSP_CATALOG[it.dsp.type]?.label || it.dsp.type : it.vst.pluginName;
+            const selected = selectedInsertId === it.id;
+            const isGuiBusy = it.kind === 'vst3' && guiBusyId === it.vst.instanceId;
             return (
               <li
                 key={it.id}
                 className={`flex items-center justify-between gap-0.5 px-1 py-0.5 rounded text-[9px] border ${
+                  selected ? 'ring-1 ring-jmc-accent ' : ''
+                }${
                   active
                     ? it.kind === 'vst3'
                       ? 'bg-[#1D162C] border-[#7C3AED]/50 text-[#EDE9FE]'
@@ -211,22 +259,41 @@ export function ChannelInsertRack({
                 <button
                   type="button"
                   disabled={locked}
-                  onClick={() => void toggleBypass(idx)}
-                  title={`${label} (${it.kind.toUpperCase()}) · Clic para bypass`}
+                  onClick={() => onSelectInsert?.(scopeKey, it)}
+                  onDoubleClick={() => void handleOpenGui(it)}
+                  title={
+                    it.kind === 'vst3'
+                      ? `${label} (VST3) · Clic: inspector · Doble clic: abrir editor original`
+                      : `${label} (JMC DSP) · Clic: abrir controles en inspector`
+                  }
                   className="truncate text-left flex-1 min-w-0"
                 >
                   {label}
                 </button>
                 <div className="flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={locked}
+                    aria-pressed={!active}
+                    aria-label={`Bypass ${label}`}
+                    title={active ? `Desactivar (Bypass) ${label}` : `Activar ${label}`}
+                    onClick={() => void toggleBypass(idx)}
+                    className={`px-0.5 text-[8px] font-bold rounded ${
+                      active ? 'text-[#84CC16] hover:text-white' : 'text-[#F59E0B] bg-[#292110]'
+                    }`}
+                  >
+                    B
+                  </button>
                   {it.kind === 'vst3' && (
                     <button
                       type="button"
-                      disabled={locked}
-                      title="Abrir interfaz nativa VST3 (IPlugView)"
-                      onClick={() => void openVst3NativeGui(it.vst.instanceId).catch(() => {})}
+                      disabled={locked || isGuiBusy}
+                      aria-label={`Abrir editor nativo ${label}`}
+                      title="Abrir/enfocar interfaz original del fabricante (IPlugView)"
+                      onClick={() => void handleOpenGui(it)}
                       className="px-0.5 text-[8px] text-[#C4B5FD] hover:text-white"
                     >
-                      UI
+                      {isGuiBusy ? '…' : 'UI'}
                     </button>
                   )}
                   <button type="button" disabled={locked || idx === 0} onClick={() => moveItem(idx, -1)} title="Subir orden" className="text-[8px] opacity-75 hover:opacity-100">▲</button>

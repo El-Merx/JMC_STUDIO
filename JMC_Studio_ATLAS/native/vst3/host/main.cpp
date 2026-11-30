@@ -380,7 +380,7 @@ static int cmdStream() {
             if (!readExact(rec, sizeof(rec))) return fail("truncated_events");
             float vel;
             std::memcpy(&vel, &rec[3], 4);
-            evs.push_back({rec[0], rec[1] != 0, static_cast<int>(static_cast<int32_t>(rec[2])), vel});
+            evs.push_back(ScheduledEvent(rec[0], rec[1] == 1, static_cast<int>(static_cast<int32_t>(rec[2])), vel, rec[1]));
         }
         for (uint32_t i = 0; i < nPar; ++i) {
             uint32_t id;
@@ -404,7 +404,63 @@ static int cmdStream() {
 
 #if defined(_WIN32)
 #include <shellapi.h>
-int cmdGui(Hosted& h);  // host_gui_win32.cpp
+int cmdGui(Hosted& h, const std::string& stateOutPath);  // host_gui_win32.cpp
+#else
+#include <iostream>
+static int cmdGuiHeadlessQa(Hosted& h, const std::string& stateOutPath) {
+    if (!h.ctrl) return fail("no_edit_controller");
+    h.handler.printEdits = true;
+    IPlugView* view = h.ctrl->createView(ViewType::kEditor);
+    if (!view) return fail("no_editor_view");
+    ViewRect vr = {0, 0, 420, 180};
+    view->getSize(&vr);
+    int w = std::max<int>(240, vr.right - vr.left);
+    int hgt = std::max<int>(160, vr.bottom - vr.top);
+    std::printf("{\"ok\":true,\"event\":\"gui_open\",\"name\":\"%s\",\"hwnd\":\"qa-headless\",\"headlessQa\":true,\"width\":%d,\"height\":%d}\n",
+                h.name().c_str(), w, hgt);
+    std::fflush(stdout);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        JsonValue v;
+        try { v = jmc::parseJson(line); } catch (...) { continue; }
+        const auto* c = v.get("cmd");
+        if (!c || !c->isString()) continue;
+        if (c->strVal == "focus") {
+            std::printf("{\"ok\":true,\"event\":\"gui_focused\"}\n");
+            std::fflush(stdout);
+        } else if (c->strVal == "set_param") {
+            ParamID id = (v.get("id") && v.get("id")->isNumber()) ? static_cast<ParamID>(v.get("id")->numVal) : 0;
+            double plain = (v.get("plain") && v.get("plain")->isNumber()) ? v.get("plain")->numVal : 0.0;
+            h.setParamPlain(id, plain);
+            double norm = h.ctrl->getParamNormalized(id);
+            std::printf("{\"ok\":true,\"event\":\"param_synced\",\"id\":%u,\"plain\":%.9f,\"normalized\":%.9f}\n",
+                        static_cast<unsigned>(id), plain, norm);
+            std::fflush(stdout);
+        } else if (c->strVal == "simulate_gui_edit") {
+            ParamID id = (v.get("id") && v.get("id")->isNumber()) ? static_cast<ParamID>(v.get("id")->numVal) : 0;
+            double plain = (v.get("plain") && v.get("plain")->isNumber()) ? v.get("plain")->numVal : 0.0;
+            double norm = h.ctrl->plainParamToNormalized(id, plain);
+            h.ctrl->setParamNormalized(id, norm);
+            h.handler.beginEdit(id);
+            h.handler.performEdit(id, norm);
+            h.handler.endEdit(id);
+            if (!stateOutPath.empty()) writeFileBytes(stateOutPath, h.getState());
+        } else if (c->strVal == "save_state") {
+            std::string p = (v.get("path") && v.get("path")->isString()) ? v.get("path")->strVal : stateOutPath;
+            bool ok = !p.empty() && writeFileBytes(p, h.getState());
+            std::printf("{\"ok\":%s,\"event\":\"state_saved\"}\n", ok ? "true" : "false");
+            std::fflush(stdout);
+        } else if (c->strVal == "close") {
+            break;
+        }
+    }
+    if (!stateOutPath.empty()) writeFileBytes(stateOutPath, h.getState());
+    view->release();
+    std::printf("{\"ok\":true,\"event\":\"gui_closed\"}\n");
+    std::fflush(stdout);
+    return 0;
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -436,8 +492,14 @@ int main(int argc, char** argv) {
         Hosted h;
         std::string err;
         if (!loadHosted(h, err)) return fail(err);
-        return cmdGui(h);
+        return cmdGui(h, arg("state-out"));
 #else
+        if (arg("qa-headless-gui") == "1") {
+            Hosted h;
+            std::string err;
+            if (!loadHosted(h, err)) return fail(err);
+            return cmdGuiHeadlessQa(h, arg("state-out"));
+        }
         return fail("gui_requires_windows");
 #endif
     }

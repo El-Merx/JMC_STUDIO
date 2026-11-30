@@ -222,9 +222,42 @@ export async function renderVst3Midi(
   return { wav: await res.arrayBuffer(), peak: Number(res.headers.get('X-JMC-VST3-Peak') || 0) };
 }
 
+export interface VstGuiResponse {
+  ok: boolean;
+  status?: 'open' | 'closed' | 'error' | 'opening';
+  launched?: boolean;
+  focused?: boolean;
+  pid?: number | null;
+  hwnd?: string | null;
+  width?: number;
+  height?: number;
+  error?: string;
+  message?: string;
+  logs?: string[];
+}
+
 export function openVst3NativeGui(instanceId: string) {
-  return jsonFetch<{ ok: boolean; launched?: boolean; pid?: number }>(
+  return jsonFetch<VstGuiResponse>(
     `/api/vst3/instances/${encodeURIComponent(instanceId)}/gui`,
     { method: 'POST' }
+  );
+}
+
+export function getVst3GuiStatus(instanceId: string) {
+  return jsonFetch<VstGuiResponse>(
+    `/api/vst3/instances/${encodeURIComponent(instanceId)}/gui`
+  );
+}
+
+export function closeVst3NativeGui(instanceId: string) {
+  return jsonFetch<{ ok: boolean; closed: boolean; stateSaved?: boolean }>(
+    `/api/vst3/instances/${encodeURIComponent(instanceId)}/gui`,
+    { method: 'DELETE' }
+  );
+}
+
+export function getVst3Instance(instanceId: string) {
+  return jsonFetch<{ ok: boolean; instance: HostedVstInstance }>(
+    `/api/vst3/instances/${encodeURIComponent(instanceId)}`
   );
 }

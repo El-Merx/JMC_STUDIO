@@ -192,8 +192,11 @@ export function openPluginStream({ pluginPath, classIndex = 0, sampleRate = 4800
         head.writeUInt32LE(frames, 0); head.writeUInt32LE(events.length, 4); head.writeUInt32LE(pEntries.length, 8);
         let o = 12;
         for (const e of events) {
-          head.writeUInt32LE(e.offset >>> 0, o); head.writeUInt32LE(e.on ? 1 : 0, o + 4);
-          head.writeInt32LE(e.pitch | 0, o + 8); head.writeFloatLE(e.velocity ?? 0.8, o + 12); o += 16;
+          head.writeUInt32LE(e.offset >>> 0, o);
+          head.writeUInt32LE(e.kind != null ? (e.kind >>> 0) : (e.on ? 1 : 0), o + 4);
+          head.writeInt32LE(e.pitch | 0, o + 8);
+          head.writeFloatLE(e.velocity ?? 0.8, o + 12);
+          o += 16;
         }
         for (const [id, v] of pEntries) { head.writeUInt32LE(Number(id) >>> 0, o); head.writeDoubleLE(Number(v), o + 4); o += 12; }
         const audio = Buffer.alloc(frames * 8);

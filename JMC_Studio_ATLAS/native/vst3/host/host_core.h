@@ -9,6 +9,7 @@
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/ivstunits.h"
@@ -23,6 +24,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -71,10 +75,10 @@ struct Module {
             return false;
         }
 #if defined(_WIN32)
-        int wl = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(wl), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &w[0], wl);
-        handle = reinterpret_cast<void*>(LoadLibraryW(w.c_str()));
+        std::wstring w = utf8ToWide(path);
+        // LOAD_WITH_ALTERED_SEARCH_PATH resolves companion DLLs inside Contents\x86_64-win\ first
+        handle = reinterpret_cast<void*>(LoadLibraryExW(w.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH));
+        if (!handle) handle = reinterpret_cast<void*>(LoadLibraryW(w.c_str()));
         if (!handle) {
             err = "LoadLibrary fallo (" + std::to_string(GetLastError()) + "): " + path;
             return false;
@@ -266,6 +270,121 @@ inline std::vector<std::string> findVst3Modules(const std::string& root) {
 }
 
 // ------------------------------------------------------------------ host-side COM objects
+class HostAttributeList : public IAttributeList {
+public:
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
+        if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IAttributeList::iid)) {
+            addRef();
+            *obj = static_cast<IAttributeList*>(this);
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return ++ref_; }
+    uint32 PLUGIN_API release() override {
+        uint32 r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    tresult PLUGIN_API setInt(AttrID id, int64 v) override {
+        if (!id) return kInvalidArgument;
+        ints_[id] = v;
+        return kResultOk;
+    }
+    tresult PLUGIN_API getInt(AttrID id, int64& v) override {
+        if (!id) return kInvalidArgument;
+        auto it = ints_.find(id);
+        if (it == ints_.end()) return kResultFalse;
+        v = it->second;
+        return kResultOk;
+    }
+    tresult PLUGIN_API setFloat(AttrID id, double v) override {
+        if (!id) return kInvalidArgument;
+        floats_[id] = v;
+        return kResultOk;
+    }
+    tresult PLUGIN_API getFloat(AttrID id, double& v) override {
+        if (!id) return kInvalidArgument;
+        auto it = floats_.find(id);
+        if (it == floats_.end()) return kResultFalse;
+        v = it->second;
+        return kResultOk;
+    }
+    tresult PLUGIN_API setString(AttrID id, const TChar* s) override {
+        if (!id || !s) return kInvalidArgument;
+        std::vector<TChar> buf;
+        for (size_t i = 0; i < 65536 && s[i] != 0; ++i) buf.push_back(s[i]);
+        buf.push_back(0);
+        strs_[id] = std::move(buf);
+        return kResultOk;
+    }
+    tresult PLUGIN_API getString(AttrID id, TChar* s, uint32 sizeInBytes) override {
+        if (!id || !s || sizeInBytes < sizeof(TChar)) return kInvalidArgument;
+        auto it = strs_.find(id);
+        if (it == strs_.end()) return kResultFalse;
+        size_t maxChars = sizeInBytes / sizeof(TChar);
+        size_t copyChars = std::min(maxChars - 1, it->second.size() - 1);
+        std::memcpy(s, it->second.data(), copyChars * sizeof(TChar));
+        s[copyChars] = 0;
+        return kResultOk;
+    }
+    tresult PLUGIN_API setBinary(AttrID id, const void* data, uint32 sizeInBytes) override {
+        if (!id || (!data && sizeInBytes > 0)) return kInvalidArgument;
+        const auto* b = static_cast<const uint8_t*>(data);
+        bins_[id] = std::vector<uint8_t>(b, b + sizeInBytes);
+        return kResultOk;
+    }
+    tresult PLUGIN_API getBinary(AttrID id, const void*& data, uint32& sizeInBytes) override {
+        if (!id) return kInvalidArgument;
+        auto it = bins_.find(id);
+        if (it == bins_.end()) return kResultFalse;
+        data = it->second.empty() ? nullptr : it->second.data();
+        sizeInBytes = static_cast<uint32>(it->second.size());
+        return kResultOk;
+    }
+
+private:
+    std::atomic<uint32> ref_{1};
+    std::map<std::string, int64> ints_;
+    std::map<std::string, double> floats_;
+    std::map<std::string, std::vector<TChar>> strs_;
+    std::map<std::string, std::vector<uint8_t>> bins_;
+};
+
+class HostMessage : public IMessage {
+public:
+    HostMessage() : attrs_(new HostAttributeList()) {}
+    virtual ~HostMessage() {
+        if (attrs_) attrs_->release();
+    }
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
+        if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IMessage::iid)) {
+            addRef();
+            *obj = static_cast<IMessage*>(this);
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return ++ref_; }
+    uint32 PLUGIN_API release() override {
+        uint32 r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    FIDString PLUGIN_API getMessageID() override { return id_.c_str(); }
+    void PLUGIN_API setMessageID(FIDString id) override { id_ = id ? id : ""; }
+    IAttributeList* PLUGIN_API getAttributes() override { return attrs_; }
+
+private:
+    std::atomic<uint32> ref_{1};
+    std::string id_;
+    HostAttributeList* attrs_ = nullptr;
+};
+
 class HostApp : public IHostApplication {
 public:
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -285,9 +404,22 @@ public:
         name[i] = 0;
         return kResultOk;
     }
-    tresult PLUGIN_API createInstance(TUID, TUID, void** obj) override {
+    tresult PLUGIN_API createInstance(TUID cid, TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
         *obj = nullptr;
-        return kResultFalse;
+        if (FUnknownPrivate::iidEqual(cid, IMessage::iid) || FUnknownPrivate::iidEqual(iid, IMessage::iid)) {
+            auto* m = new HostMessage();
+            tresult r = m->queryInterface(iid, obj);
+            m->release();
+            return r;
+        }
+        if (FUnknownPrivate::iidEqual(cid, IAttributeList::iid) || FUnknownPrivate::iidEqual(iid, IAttributeList::iid)) {
+            auto* a = new HostAttributeList();
+            tresult r = a->queryInterface(iid, obj);
+            a->release();
+            return r;
+        }
+        return kNoInterface;
     }
 };
 
@@ -296,6 +428,9 @@ public:
     std::atomic<bool> restartRequested{false};
     std::atomic<int> editCount{0};
     bool printEdits = false;
+    IEditController* ctrl = nullptr;
+    std::function<void(ParamID, ParamValue)> onPerformEdit;
+
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IComponentHandler::iid)) {
             *obj = static_cast<IComponentHandler*>(this);
@@ -306,18 +441,37 @@ public:
     }
     uint32 PLUGIN_API addRef() override { return 2; }
     uint32 PLUGIN_API release() override { return 1; }
-    tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
-    tresult PLUGIN_API performEdit(ParamID id, ParamValue v) override {
-        ++editCount;
+    tresult PLUGIN_API beginEdit(ParamID id) override {
         if (printEdits) {
-            std::printf("{\"event\":\"param\",\"id\":%u,\"normalized\":%.9f}\n", static_cast<unsigned>(id), v);
+            std::printf("{\"event\":\"begin_edit\",\"id\":%u}\n", static_cast<unsigned>(id));
             std::fflush(stdout);
         }
         return kResultOk;
     }
-    tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
-    tresult PLUGIN_API restartComponent(int32) override {
+    tresult PLUGIN_API performEdit(ParamID id, ParamValue v) override {
+        ++editCount;
+        if (onPerformEdit) onPerformEdit(id, v);
+        if (printEdits) {
+            double plain = ctrl ? ctrl->normalizedParamToPlain(id, v) : v;
+            std::printf("{\"event\":\"param\",\"id\":%u,\"normalized\":%.9f,\"plain\":%.9f}\n",
+                        static_cast<unsigned>(id), v, plain);
+            std::fflush(stdout);
+        }
+        return kResultOk;
+    }
+    tresult PLUGIN_API endEdit(ParamID id) override {
+        if (printEdits) {
+            std::printf("{\"event\":\"end_edit\",\"id\":%u}\n", static_cast<unsigned>(id));
+            std::fflush(stdout);
+        }
+        return kResultOk;
+    }
+    tresult PLUGIN_API restartComponent(int32 flags) override {
         restartRequested = true;
+        if (printEdits) {
+            std::printf("{\"event\":\"restart_component\",\"flags\":%d}\n", static_cast<int>(flags));
+            std::fflush(stdout);
+        }
         return kResultOk;
     }
 };
@@ -369,10 +523,15 @@ public:
 };
 
 struct ScheduledEvent {
-    size_t frame;  // offset within the block when passed to processBlock
-    bool on;
-    int pitch;
-    float velocity;
+    size_t frame = 0;  // offset within the block when passed to processBlock
+    bool on = false;
+    int pitch = 0;
+    float velocity = 0.0f;
+    uint32_t kind = 0; // 0 = noteOff, 1 = noteOn, 2 = midiCC/PitchBend/Aftertouch via IMidiMapping, 3 = polyPressure
+
+    ScheduledEvent() = default;
+    ScheduledEvent(size_t f, bool isOn, int p, float v, uint32_t k = 0xFFFFFFFFu)
+        : frame(f), on(isOn), pitch(p), velocity(v), kind(k == 0xFFFFFFFFu ? (isOn ? 1u : 0u) : k) {}
 };
 
 // ------------------------------------------------------------------ hosted plugin
@@ -384,6 +543,9 @@ public:
     IComponent* comp = nullptr;
     IAudioProcessor* proc = nullptr;
     IEditController* ctrl = nullptr;
+    IConnectionPoint* cpA_ = nullptr;
+    IConnectionPoint* cpB_ = nullptr;
+    IMidiMapping* midiMap_ = nullptr;
     bool ctrlOwned = false;  // separate controller instance created by us
     std::string name_;
     bool instrument_ = false;
@@ -391,6 +553,7 @@ public:
     int maxBlock_ = 512;
 
     struct ParamChangeLite { ParamID id; double norm; };
+    std::mutex pendingMtx_;
     std::vector<ParamChangeLite> pending_;
 
     double sampleRate() const { return sr_; }
@@ -430,18 +593,24 @@ public:
                 if (mod.factory->createInstance(cc, IEditController::iid, reinterpret_cast<void**>(&ctrl)) == kResultOk && ctrl) {
                     ctrlOwned = true;
                     ctrl->initialize(&hostApp);
-                    IConnectionPoint *cpA = nullptr, *cpB = nullptr;
-                    comp->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&cpA));
-                    ctrl->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&cpB));
-                    if (cpA && cpB) {
-                        cpA->connect(cpB);
-                        cpB->connect(cpA);
+                    comp->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&cpA_));
+                    ctrl->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&cpB_));
+                    if (cpA_ && cpB_) {
+                        cpA_->connect(cpB_);
+                        cpB_->connect(cpA_);
                     }
                 }
             }
         }
         if (ctrl) {
+            handler.ctrl = ctrl;
+            handler.onPerformEdit = [this](ParamID id, ParamValue norm) {
+                if (this->ctrl) this->ctrl->setParamNormalized(id, norm);
+                std::lock_guard<std::mutex> lk(this->pendingMtx_);
+                this->pending_.push_back({id, norm});
+            };
             ctrl->setComponentHandler(&handler);
+            ctrl->queryInterface(IMidiMapping::iid, reinterpret_cast<void**>(&midiMap_));
             jmc::MemoryStream* ms = new jmc::MemoryStream();
             if (comp->getState(ms) == kResultOk) {
                 ms->rewind();
@@ -455,7 +624,6 @@ public:
         std::vector<SpeakerArrangement> ins(static_cast<size_t>(std::max(nIn, 0)), SpeakerArr::kStereo);
         std::vector<SpeakerArrangement> outs(static_cast<size_t>(std::max(nOut, 0)), SpeakerArr::kStereo);
         if (proc->setBusArrangements(ins.data(), nIn, outs.data(), nOut) != kResultTrue) {
-            // accept plugin's own arrangement; we only feed stereo so reject non-stereo
             for (int32 i = 0; i < nIn; ++i) proc->getBusArrangement(kInput, i, ins[static_cast<size_t>(i)]);
             for (int32 i = 0; i < nOut; ++i) proc->getBusArrangement(kOutput, i, outs[static_cast<size_t>(i)]);
         }
@@ -505,6 +673,7 @@ public:
         o.set("audioOutputs", JsonValue::makeInt(busOut_));
         o.set("eventInputs", JsonValue::makeInt(comp->getBusCount(kEvent, kInput)));
         o.set("hasEditor", JsonValue::makeBool(hasEditor()));
+        o.set("hasMidiMapping", JsonValue::makeBool(midiMap_ != nullptr));
         JsonValue ps = JsonValue::makeArray();
         if (ctrl) {
             int32 n = ctrl->getParameterCount();
@@ -539,7 +708,15 @@ public:
         if (!ctrl) return;
         double n = ctrl->plainParamToNormalized(id, plain);
         ctrl->setParamNormalized(id, n);
+        std::lock_guard<std::mutex> lk(pendingMtx_);
         pending_.push_back({id, n});
+    }
+
+    void setParamNormalizedLive(ParamID id, double norm) {
+        norm = std::max(0.0, std::min(1.0, norm));
+        if (ctrl) ctrl->setParamNormalized(id, norm);
+        std::lock_guard<std::mutex> lk(pendingMtx_);
+        pending_.push_back({id, norm});
     }
 
     std::vector<uint8_t> getState() {
@@ -601,6 +778,14 @@ public:
     ~Hosted() {
         if (proc) proc->setProcessing(false);
         if (comp) comp->setActive(false);
+        if (midiMap_) { midiMap_->release(); midiMap_ = nullptr; }
+        if (cpA_ && cpB_) {
+            cpA_->disconnect(cpB_);
+            cpB_->disconnect(cpA_);
+        }
+        if (cpA_) { cpA_->release(); cpA_ = nullptr; }
+        if (cpB_) { cpB_->release(); cpB_ = nullptr; }
+        if (ctrl) ctrl->setComponentHandler(nullptr);
         if (ctrl && ctrlOwned) { ctrl->terminate(); ctrl->release(); }
         else if (ctrl) ctrl->release();
         if (proc) proc->release();
@@ -615,9 +800,7 @@ private:
 
     bool processSlice(const float* inL, const float* inR, float* outL, float* outR, int n, const std::vector<ScheduledEvent>& evs,
                       size_t absPos, std::string& err) {
-        // copy inputs: the plugin may process in place
         std::vector<float> ibufL(inL, inL + n), ibufR(inR, inR + n);
-        std::vector<std::vector<float>> scratchOut;
         std::vector<AudioBusBuffers> inBus(static_cast<size_t>(busIn_)), outBus(static_cast<size_t>(busOut_));
         std::vector<std::vector<float*>> inPtrs(inBus.size()), outPtrs(outBus.size());
         for (size_t b = 0; b < inBus.size(); ++b) {
@@ -639,34 +822,62 @@ private:
         }
 
         ParamChanges pc;
-        for (const auto& p : pending_) {
-            ParamQueue q;
-            q.id = p.id;
-            q.value = p.norm;
-            pc.queues.push_back(q);
+        {
+            std::lock_guard<std::mutex> lk(pendingMtx_);
+            for (const auto& p : pending_) {
+                ParamQueue q;
+                q.id = p.id;
+                q.value = p.norm;
+                pc.queues.push_back(q);
+            }
+            pending_.clear();
         }
-        pending_.clear();
 
         EventListImpl el;
         for (const ScheduledEvent& e : evs) {
+            if (e.kind == 2) {
+                // MIDI Controller / PitchBend / Aftertouch mapped via IMidiMapping -> IParameterChanges
+                if (midiMap_) {
+                    auto ctrlNum = static_cast<CtrlNumber>(e.pitch & 0xFFFF);
+                    auto ch = static_cast<int16>((e.pitch >> 16) & 0x0F);
+                    ParamID pid = 0;
+                    if (midiMap_->getMidiControllerAssignment(0, ch, ctrlNum, pid) == kResultOk) {
+                        double normVal = std::max(0.0, std::min(1.0, static_cast<double>(e.velocity)));
+                        if (ctrl) ctrl->setParamNormalized(pid, normVal);
+                        ParamQueue q;
+                        q.id = pid;
+                        q.value = normVal;
+                        pc.queues.push_back(q);
+                    }
+                }
+                continue;
+            }
             Event ev;
             std::memset(&ev, 0, sizeof(ev));
             ev.busIndex = 0;
             ev.sampleOffset = static_cast<int32>(e.frame);
             ev.flags = Event::kIsLive;
-            if (e.on) {
+            int16 ch = static_cast<int16>((e.pitch >> 8) & 0x0F);
+            int16 notePitch = static_cast<int16>(e.pitch & 0xFF);
+            if (e.kind == 3) {
+                ev.type = Event::kPolyPressureEvent;
+                ev.polyPressure.channel = ch;
+                ev.polyPressure.pitch = notePitch;
+                ev.polyPressure.pressure = e.velocity;
+                ev.polyPressure.noteId = notePitch;
+            } else if (e.kind == 1 || e.on) {
                 ev.type = Event::kNoteOnEvent;
-                ev.noteOn.channel = 0;
-                ev.noteOn.pitch = static_cast<int16>(e.pitch);
+                ev.noteOn.channel = ch;
+                ev.noteOn.pitch = notePitch;
                 ev.noteOn.velocity = e.velocity;
                 ev.noteOn.length = 0;
-                ev.noteOn.noteId = e.pitch;
+                ev.noteOn.noteId = notePitch;
             } else {
                 ev.type = Event::kNoteOffEvent;
-                ev.noteOff.channel = 0;
-                ev.noteOff.pitch = static_cast<int16>(e.pitch);
+                ev.noteOff.channel = ch;
+                ev.noteOff.pitch = notePitch;
                 ev.noteOff.velocity = 0.0f;
-                ev.noteOff.noteId = e.pitch;
+                ev.noteOff.noteId = notePitch;
             }
             el.events.push_back(ev);
         }

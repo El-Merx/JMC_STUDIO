@@ -15,7 +15,7 @@ public:
                       {kCutoff, "Cutoff", "Hz", 100.0, 20000.0, 20000.0, 0, true},
                       {kMix, "Mix", "%", 0.0, 100.0, 100.0, 0, false},
                       {kBypass, "Bypass", "", 0.0, 1.0, 0.0, 1, false}},
-                     false, kLatency) {
+                     false, kLatency, true) {
         reset();
     }
 

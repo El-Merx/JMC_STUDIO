@@ -60,6 +60,7 @@ function isQaFaultPlugin(pluginPath) {
 
 export function vstHostApi(opts = {}) {
   const instances = new Map(); // instanceId -> { instanceId, pluginPath, classIndex, info, params, bypassed, dryWet, stateBase64, trackId, createdAt }
+  const guiSessions = new Map(); // instanceId -> { child, status, hwnd, pid, width, height, stateDir, stateOutPath, lastError, logs }
   const catalogDir =
     opts.catalogDir ||
     process.env.JMC_LIBRARY_DIR ||
@@ -70,6 +71,250 @@ export function vstHostApi(opts = {}) {
 
   function allowedRoots() {
     return catalog.allRoots();
+  }
+
+  function appendGuiLog(sess, line) {
+    if (!sess) return;
+    sess.logs.push(String(line).slice(0, 400));
+    if (sess.logs.length > 50) sess.logs.shift();
+  }
+
+  async function syncGuiStateFromDisk(inst, sess) {
+    if (!sess?.stateOutPath) return;
+    try {
+      if (fs.existsSync(sess.stateOutPath)) {
+        const b = await readFile(sess.stateOutPath);
+        if (b.length > 0) inst.stateBase64 = b.toString('base64');
+      }
+    } catch { /* non-fatal */ }
+  }
+
+  async function closeGuiSession(instanceId) {
+    const sess = guiSessions.get(instanceId);
+    if (!sess) return { ok: true, closed: false };
+    const inst = instances.get(instanceId);
+    try {
+      if (sess.child && !sess.child.killed && sess.child.exitCode === null) {
+        try {
+          sess.child.stdin.write(JSON.stringify({ cmd: 'close' }) + '\n');
+        } catch { /* ignore */ }
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => { if (!done) { done = true; resolve(); } };
+          sess.child.once('close', finish);
+          setTimeout(() => {
+            if (sess.child.exitCode === null) {
+              try { sess.child.kill('SIGKILL'); } catch { /* ignore */ }
+            }
+            finish();
+          }, 1500).unref();
+        });
+      }
+    } finally {
+      if (inst) await syncGuiStateFromDisk(inst, sess);
+      guiSessions.delete(instanceId);
+      if (sess.stateDir) {
+        await rm(sess.stateDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    return { ok: true, closed: true, stateSaved: Boolean(inst?.stateBase64) };
+  }
+
+  async function openGuiSession(inst) {
+    const existing = guiSessions.get(inst.instanceId);
+    if (existing && existing.child && existing.child.exitCode === null && existing.status === 'open') {
+      try {
+        existing.child.stdin.write(JSON.stringify({ cmd: 'focus' }) + '\n');
+      } catch { /* ignore */ }
+      return {
+        ok: true,
+        status: 'open',
+        focused: true,
+        pid: existing.pid,
+        hwnd: existing.hwnd,
+        width: existing.width,
+        height: existing.height,
+        headlessQa: existing.headlessQa,
+      };
+    }
+    if (existing) await closeGuiSession(inst.instanceId);
+
+    const qaHeadless = process.platform !== 'win32' && process.env.JMC_QA_HEADLESS_GUI === '1';
+    if (process.platform !== 'win32' && !qaHeadless) {
+      return {
+        ok: false,
+        statusCode: 501,
+        status: 'error',
+        error: 'gui_requires_windows',
+        message: 'La ventana nativa Win32 IPlugView requiere Windows interactivo.',
+      };
+    }
+
+    const bin = hostBinaryPath();
+    if (!bin) {
+      return { ok: false, statusCode: 503, status: 'error', error: 'host_unavailable', message: 'jmc-vst3-host no está disponible.' };
+    }
+
+    const stateDir = await mkdtemp(path.join(os.tmpdir(), 'jmc-vst-gui-'));
+    const stateInPath = path.join(stateDir, 'in.state');
+    const stateOutPath = path.join(stateDir, 'out.state');
+    const args = ['gui', '--plugin', inst.pluginPath, '--class', String(inst.classIndex), '--state-out', stateOutPath];
+    if (inst.stateBase64) {
+      await writeFile(stateInPath, Buffer.from(inst.stateBase64, 'base64'));
+      args.push('--state-in', stateInPath);
+    }
+    if (inst.params && Object.keys(inst.params).length > 0) {
+      args.push('--params', Object.entries(inst.params).map(([k, v]) => `${k}=${v}`).join(','));
+    }
+    if (qaHeadless) args.push('--qa-headless-gui', '1');
+
+    const child = spawn(bin, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: false,
+      env: { ...process.env, JMC_DESKTOP_TOKEN: '' },
+    });
+
+    const sess = {
+      instanceId: inst.instanceId,
+      child,
+      pid: child.pid,
+      status: 'opening',
+      hwnd: null,
+      width: 0,
+      height: 0,
+      headlessQa: qaHeadless,
+      stateDir,
+      stateOutPath,
+      lastError: null,
+      logs: [],
+    };
+    guiSessions.set(inst.instanceId, sess);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let stdoutBuf = '';
+      const settle = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        resolve(payload);
+      };
+
+      const handshakeTimer = setTimeout(() => {
+        sess.status = 'error';
+        sess.lastError = 'gui_open_timeout';
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        guiSessions.delete(inst.instanceId);
+        void rm(stateDir, { recursive: true, force: true }).catch(() => {});
+        settle({
+          ok: false,
+          statusCode: 504,
+          status: 'error',
+          error: 'gui_open_timeout',
+          message: 'Tiempo agotado (10 s) esperando apertura de la ventana nativa del plugin VST3.',
+          logs: sess.logs,
+        });
+      }, 10000);
+
+      child.stderr.on('data', (chunk) => {
+        for (const l of chunk.toString('utf8').split(/\r?\n/)) {
+          if (l.trim()) appendGuiLog(sess, `[stderr] ${l.trim()}`);
+        }
+      });
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let nl;
+        while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          appendGuiLog(sess, line);
+          let ev;
+          try { ev = JSON.parse(line); } catch { continue; }
+
+          if (ev.event === 'gui_open' && ev.ok) {
+            sess.status = 'open';
+            sess.hwnd = ev.hwnd || null;
+            sess.width = Number(ev.width) || 0;
+            sess.height = Number(ev.height) || 0;
+            settle({
+              ok: true,
+              status: 'open',
+              launched: true,
+              pid: sess.pid,
+              hwnd: sess.hwnd,
+              width: sess.width,
+              height: sess.height,
+              headlessQa: Boolean(ev.headlessQa),
+            });
+          } else if (ev.ok === false && ev.error && !settled) {
+            sess.status = 'error';
+            sess.lastError = ev.error;
+            settle({
+              ok: false,
+              statusCode: ev.error === 'no_editor_view' || ev.error === 'no_edit_controller' ? 422 : 502,
+              status: 'error',
+              error: ev.error,
+              message: ev.message || `No se pudo abrir el editor nativo (${ev.error}).`,
+              logs: sess.logs,
+            });
+          } else if (ev.event === 'param' && Number.isFinite(Number(ev.id))) {
+            const pid = String(ev.id);
+            const plainVal = Number.isFinite(Number(ev.plain)) ? Number(ev.plain) : Number(ev.normalized);
+            inst.params[pid] = plainVal;
+            const desc = (inst.parameters || []).find((d) => String(d.id) === pid);
+            if (desc) {
+              if (Number.isFinite(Number(ev.normalized))) desc.normalized = Number(ev.normalized);
+              desc.plain = plainVal;
+            }
+            void syncGuiStateFromDisk(inst, sess);
+            if (typeof opts.onGuiParamChange === 'function') {
+              try { opts.onGuiParamChange(inst, pid, plainVal); } catch { /* ignore */ }
+            }
+          } else if (ev.event === 'gui_closed') {
+            sess.status = 'closed';
+            void syncGuiStateFromDisk(inst, sess);
+          }
+        }
+      });
+
+      child.on('error', (e) => {
+        sess.status = 'error';
+        sess.lastError = e.message;
+        appendGuiLog(sess, `[spawn_error] ${e.message}`);
+        guiSessions.delete(inst.instanceId);
+        void rm(stateDir, { recursive: true, force: true }).catch(() => {});
+        settle({ ok: false, statusCode: 500, status: 'error', error: 'spawn_failed', message: e.message, logs: sess.logs });
+      });
+
+      child.on('close', (code, signal) => {
+        void syncGuiStateFromDisk(inst, sess).finally(() => {
+          if (guiSessions.get(inst.instanceId) === sess) guiSessions.delete(inst.instanceId);
+          void rm(stateDir, { recursive: true, force: true }).catch(() => {});
+        });
+        if (!settled) {
+          sess.status = 'error';
+          sess.lastError = signal ? `crashed:${signal}` : `exit:${code}`;
+          settle({
+            ok: false,
+            statusCode: 502,
+            status: 'error',
+            error: signal ? 'gui_crashed' : 'gui_exited_early',
+            message: `El editor nativo VST3 terminó inesperadamente (${sess.lastError}).`,
+            exitCode: code,
+            signal,
+            logs: sess.logs,
+          });
+        }
+      });
+    });
+  }
+
+  async function shutdown() {
+    for (const id of [...guiSessions.keys()]) {
+      await closeGuiSession(id).catch(() => {});
+    }
   }
 
   async function handle(req, res, url) {
@@ -221,14 +466,26 @@ export function vstHostApi(opts = {}) {
           return sendJson(res, 200, { ok: true, instance: inst });
         }
         if (!action && req.method === 'DELETE') {
+          await closeGuiSession(id);
           instances.delete(id);
           return sendJson(res, 200, { ok: true, deleted: id });
         }
         if (action === 'params' && req.method === 'POST') {
           const body = JSON.parse((await readBody(req, 256 * 1024)).toString('utf8'));
+          const sess = guiSessions.get(id);
           if (body.params && typeof body.params === 'object') {
             for (const [k, v] of Object.entries(body.params)) {
-              if (Number.isFinite(Number(v))) inst.params[String(k)] = Number(v);
+              if (Number.isFinite(Number(v))) {
+                const num = Number(v);
+                inst.params[String(k)] = num;
+                const desc = (inst.parameters || []).find((d) => String(d.id) === String(k));
+                if (desc) desc.plain = num;
+                if (sess && sess.status === 'open' && sess.child?.exitCode === null) {
+                  try {
+                    sess.child.stdin.write(JSON.stringify({ cmd: 'set_param', id: Number(k), plain: num }) + '\n');
+                  } catch { /* ignore */ }
+                }
+              }
             }
           }
           if (typeof body.bypassed === 'boolean') inst.bypassed = body.bypassed;
@@ -321,19 +578,46 @@ export function vstHostApi(opts = {}) {
             await rm(dir, { recursive: true, force: true }).catch(() => {});
           }
         }
-        if (action === 'gui' && req.method === 'POST') {
-          if (process.platform !== 'win32') {
-            return sendJson(res, 501, { ok: false, error: 'gui_requires_windows', message: 'La ventana nativa Win32 IPlugView requiere Windows interactivo.' });
+        if (action === 'gui') {
+          const sub = rest[2] || '';
+          if (!sub && req.method === 'GET') {
+            const sess = guiSessions.get(id);
+            return sendJson(res, 200, {
+              ok: true,
+              status: sess?.status || 'closed',
+              pid: sess?.pid || null,
+              hwnd: sess?.hwnd || null,
+              width: sess?.width || 0,
+              height: sess?.height || 0,
+              lastError: sess?.lastError || null,
+              logs: sess?.logs || [],
+            });
           }
-          const bin = hostBinaryPath();
-          if (!bin) return sendJson(res, 503, { ok: false, error: 'host_unavailable' });
-          const child = spawn(bin, ['gui', '--plugin', inst.pluginPath, '--class', String(inst.classIndex)], {
-            detached: true,
-            stdio: 'ignore',
-            env: { ...process.env, JMC_DESKTOP_TOKEN: '' },
-          });
-          child.unref();
-          return sendJson(res, 202, { ok: true, launched: true, pid: child.pid });
+          if (!sub && req.method === 'POST') {
+            const result = await openGuiSession(inst);
+            const code = result.ok ? 200 : (result.statusCode || 502);
+            return sendJson(res, code, result);
+          }
+          if (!sub && req.method === 'DELETE') {
+            const result = await closeGuiSession(id);
+            return sendJson(res, 200, result);
+          }
+          if (sub === 'command' && req.method === 'POST') {
+            const sess = guiSessions.get(id);
+            if (!sess || sess.status !== 'open' || sess.child?.exitCode !== null) {
+              return sendJson(res, 409, { ok: false, error: 'gui_not_open', message: 'La ventana GUI no está abierta.' });
+            }
+            const body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
+            const cmd = String(body.cmd || '');
+            const allowQa = process.env.JMC_QA_HEADLESS_GUI === '1' || process.env.JMC_QA_GUI_COMMANDS === '1';
+            if (!['focus', 'save_state', 'set_param', 'close'].includes(cmd) && !(allowQa && cmd === 'simulate_gui_edit')) {
+              return sendJson(res, 403, { ok: false, error: 'cmd_not_allowed' });
+            }
+            sess.child.stdin.write(JSON.stringify(body) + '\n');
+            await new Promise((r) => setTimeout(r, 120));
+            await syncGuiStateFromDisk(inst, sess);
+            return sendJson(res, 200, { ok: true, instance: inst });
+          }
         }
       }
 
@@ -345,5 +629,5 @@ export function vstHostApi(opts = {}) {
     }
   }
 
-  return { handle, active: () => activeOps > 0, instances, allowedRoots };
+  return { handle, active: () => activeOps > 0, instances, guiSessions, allowedRoots, shutdown };
 }

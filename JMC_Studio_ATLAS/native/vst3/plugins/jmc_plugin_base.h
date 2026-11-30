@@ -12,8 +12,18 @@
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/vstspeaker.h"
 
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -40,10 +50,10 @@ struct ParamDef {
     bool logScale;
 };
 
-class PluginBase : public IComponent, public IAudioProcessor, public IEditController {
+class PluginBase : public IComponent, public IAudioProcessor, public IEditController, public IMidiMapping {
 public:
-    PluginBase(std::vector<ParamDef> defs, bool instrument, uint32 latency)
-        : defs_(std::move(defs)), instrument_(instrument), latency_(latency) {
+    PluginBase(std::vector<ParamDef> defs, bool instrument, uint32 latency, bool enableGui = false)
+        : defs_(std::move(defs)), instrument_(instrument), latency_(latency), enableGui_(enableGui) {
         values_.resize(defs_.size());
         for (size_t i = 0; i < defs_.size(); ++i) values_[i] = plainToNorm(i, defs_[i].defaultPlain);
     }
@@ -60,6 +70,8 @@ public:
             *obj = static_cast<IAudioProcessor*>(this);
         } else if (FUnknownPrivate::iidEqual(iid, IEditController::iid)) {
             *obj = static_cast<IEditController*>(this);
+        } else if (FUnknownPrivate::iidEqual(iid, IMidiMapping::iid) && hasMidiMapping()) {
+            *obj = static_cast<IMidiMapping*>(this);
         } else {
             return kNoInterface;
         }
@@ -204,13 +216,175 @@ public:
         return i < 0 ? 0.0 : values_[static_cast<size_t>(i)];
     }
     tresult PLUGIN_API setParamNormalized(ParamID id, ParamValue v) override { return setNormalizedById(id, v) ? kResultOk : kInvalidArgument; }
-    tresult PLUGIN_API setComponentHandler(IComponentHandler*) override { return kResultOk; }
-    IPlugView* PLUGIN_API createView(FIDString) override { return nullptr; }  // headless reference plugin: host draws generic UI
+    tresult PLUGIN_API setComponentHandler(IComponentHandler* h) override {
+        handler_ = h;
+        return kResultOk;
+    }
+
+    // ---- IMidiMapping
+    tresult PLUGIN_API getMidiControllerAssignment(int32, int16, CtrlNumber, ParamID&) override { return kResultFalse; }
+
+    void editParamFromGui(ParamID id, double plainVal) {
+        int i = indexOf(id);
+        if (i < 0) return;
+        double norm = plainToNorm(static_cast<size_t>(i), plainVal);
+        setNormalizedById(id, norm);
+        if (handler_) {
+            handler_->beginEdit(id);
+            handler_->performEdit(id, norm);
+            handler_->endEdit(id);
+        }
+    }
+
+    double currentPlain(ParamID id) const { return plain(id); }
+    const std::vector<ParamDef>& paramDefs() const { return defs_; }
+
+    class RefEditorView : public IPlugView {
+    public:
+        explicit RefEditorView(PluginBase* owner) : owner_(owner) { owner_->addRef(); }
+        virtual ~RefEditorView() {
+#if defined(_WIN32)
+            if (childHwnd_) { DestroyWindow(childHwnd_); childHwnd_ = nullptr; }
+#endif
+            if (owner_) owner_->release();
+        }
+        tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+            if (!obj) return kInvalidArgument;
+            if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IPlugView::iid)) {
+                addRef();
+                *obj = static_cast<IPlugView*>(this);
+                return kResultOk;
+            }
+            *obj = nullptr;
+            return kNoInterface;
+        }
+        uint32 PLUGIN_API addRef() override { return ++ref_; }
+        uint32 PLUGIN_API release() override {
+            uint32 r = --ref_;
+            if (r == 0) delete this;
+            return r;
+        }
+        tresult PLUGIN_API isPlatformTypeSupported(FIDString type) override {
+            if (!type) return kResultFalse;
+#if defined(_WIN32)
+            return std::strcmp(type, kPlatformTypeHWND) == 0 ? kResultTrue : kResultFalse;
+#else
+            return std::strcmp(type, kPlatformTypeX11EmbedWindowID) == 0 ? kResultTrue : kResultFalse;
+#endif
+        }
+        tresult PLUGIN_API attached(void* parent, FIDString type) override {
+            if (isPlatformTypeSupported(type) != kResultTrue || !parent) return kInvalidArgument;
+#if defined(_WIN32)
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            static bool reg = false;
+            if (!reg) {
+                WNDCLASSW wc = {};
+                wc.lpfnWndProc = &RefEditorView::ViewWndProc;
+                wc.hInstance = inst;
+                wc.lpszClassName = L"JMCRefPluginChildView";
+                wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+                wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+                RegisterClassW(&wc);
+                reg = true;
+            }
+            HWND pHwnd = reinterpret_cast<HWND>(parent);
+            childHwnd_ = CreateWindowExW(0, L"JMCRefPluginChildView", L"JMC VST3 Native View",
+                                         WS_CHILD | WS_VISIBLE, 0, 0, width_, height_, pHwnd, nullptr, inst, this);
+            if (!childHwnd_) return kResultFalse;
+            labelHwnd_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 16, 16, 388, 48, childHwnd_, nullptr, inst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"-6.02 dB", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 84, 110, 36, childHwnd_, reinterpret_cast<HMENU>(101), inst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"0.00 dB", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 146, 84, 110, 36, childHwnd_, reinterpret_cast<HMENU>(102), inst, nullptr);
+            CreateWindowExW(0, L"BUTTON", L"+6.02 dB", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 276, 84, 110, 36, childHwnd_, reinterpret_cast<HMENU>(103), inst, nullptr);
+            refreshReadout();
+#endif
+            return kResultOk;
+        }
+        tresult PLUGIN_API removed() override {
+#if defined(_WIN32)
+            if (childHwnd_) {
+                DestroyWindow(childHwnd_);
+                childHwnd_ = nullptr;
+                labelHwnd_ = nullptr;
+            }
+#endif
+            return kResultOk;
+        }
+        tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyDown(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyUp(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API getSize(ViewRect* size) override {
+            if (!size) return kInvalidArgument;
+            size->left = 0;
+            size->top = 0;
+            size->right = width_;
+            size->bottom = height_;
+            return kResultOk;
+        }
+        tresult PLUGIN_API onSize(ViewRect* newSize) override {
+            if (!newSize) return kInvalidArgument;
+            width_ = std::max<int32>(240, newSize->right - newSize->left);
+            height_ = std::max<int32>(160, newSize->bottom - newSize->top);
+#if defined(_WIN32)
+            if (childHwnd_) SetWindowPos(childHwnd_, nullptr, 0, 0, width_, height_, SWP_NOZORDER | SWP_NOACTIVATE);
+#endif
+            return kResultOk;
+        }
+        tresult PLUGIN_API onFocus(TBool) override { return kResultOk; }
+        tresult PLUGIN_API setFrame(IPlugFrame* f) override { frame_ = f; return kResultOk; }
+        tresult PLUGIN_API canResize() override { return kResultTrue; }
+        tresult PLUGIN_API checkSizeConstraint(ViewRect* r) override {
+            if (!r) return kInvalidArgument;
+            if (r->right - r->left < 240) r->right = r->left + 240;
+            if (r->bottom - r->top < 160) r->bottom = r->top + 160;
+            return kResultOk;
+        }
+#if defined(_WIN32)
+        void refreshReadout() {
+            if (!labelHwnd_ || !owner_ || owner_->paramDefs().empty()) return;
+            const auto& d = owner_->paramDefs()[0];
+            wchar_t buf[160];
+            std::swprintf(buf, 160, L"JMC Native VST3 IPlugView  |  %hs: %.2f %hs", d.title, owner_->currentPlain(d.id), d.units);
+            SetWindowTextW(labelHwnd_, buf);
+        }
+        static LRESULT CALLBACK ViewWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+            if (m == WM_NCCREATE) {
+                auto* cs = reinterpret_cast<CREATESTRUCTW*>(l);
+                SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            }
+            auto* self = reinterpret_cast<RefEditorView*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+            if (m == WM_COMMAND && self && self->owner_ && !self->owner_->paramDefs().empty()) {
+                ParamID pid = self->owner_->paramDefs()[0].id;
+                int id = LOWORD(w);
+                if (id == 101) self->owner_->editParamFromGui(pid, -6.0206);
+                else if (id == 102) self->owner_->editParamFromGui(pid, 0.0);
+                else if (id == 103) self->owner_->editParamFromGui(pid, 6.0206);
+                self->refreshReadout();
+                return 0;
+            }
+            return DefWindowProcW(h, m, w, l);
+        }
+        HWND childHwnd_ = nullptr;
+        HWND labelHwnd_ = nullptr;
+#endif
+    private:
+        PluginBase* owner_ = nullptr;
+        IPlugFrame* frame_ = nullptr;
+        int32 width_ = 420;
+        int32 height_ = 180;
+        std::atomic<uint32> ref_{1};
+    };
+
+    IPlugView* PLUGIN_API createView(FIDString name) override {
+        if (!enableGui_) return nullptr;
+        if (name && std::strcmp(name, ViewType::kEditor) != 0) return nullptr;
+        return new RefEditorView(this);
+    }
 
 protected:
     virtual tresult processAudio(ProcessData& data) = 0;
     virtual void onActivate() {}
     virtual void onSetup() {}
+    virtual bool hasMidiMapping() const { return false; }
 
     double plain(ParamID id) const {
         int i = indexOf(id);
@@ -270,6 +444,8 @@ protected:
     std::vector<double> values_;
     bool instrument_;
     uint32 latency_;
+    bool enableGui_ = false;
+    IComponentHandler* handler_ = nullptr;
     uint32 tail_ = 0;
     double sampleRate_ = 48000.0;
     int32 maxBlock_ = 4096;

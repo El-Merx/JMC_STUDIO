@@ -2398,6 +2398,36 @@ export default function App() {
             setMaster((prev) => ({ ...prev, ...patch }))
           }
           onUpdateMetronome={updateMetronomeFromControl}
+          onCreateInstrumentTrack={() => {
+            setTracks((prev) => {
+              const nextId = prev.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+              const vstiCount = prev.filter((t) => t.isInstrumentTrack).length + 1;
+              const name = `Instrumento ${vstiCount}`;
+              return [
+                ...prev,
+                {
+                  id: nextId,
+                  name,
+                  accentColor: '#c084fc',
+                  mirrored: false,
+                  fitMode: 'cover',
+                  zoom: 1,
+                  blob: null,
+                  videoUrl: null,
+                  audioBuffer: null,
+                  durationSec: 4,
+                  trimStartSec: 0,
+                  startSec: 0,
+                  source: 'recorded',
+                  audioOnly: true,
+                  isInstrumentTrack: true,
+                  midiClip: { name, ppq: 480, notes: [], controls: [] },
+                  mix: { ...createDefaultMixSettings(), monitorMode: 'auto', inputMonitorEnabled: true, midiInputDeviceId: 'all', midiInputChannel: 0 },
+                },
+              ];
+            });
+            setBannerNotice('Pista de instrumento VSTi/MIDI creada. Inserta un VSTi desde el navegador de plugins.');
+          }}
         />
       )}
 

@@ -416,6 +416,19 @@ export function createSignalLiveEngine() {
         if (ev.type === 'cc' && Number(ev.controller) === 64) {
           route.sustainDown = Number(ev.value) >= 64;
         }
+        // Forward expressive controllers to VSTi via IMidiMapping (wire kind = 2)
+        if (ev.type === 'cc' && ev.controller != null) {
+          const ctrlNum = Math.max(0, Math.min(127, Math.round(Number(ev.controller))));
+          const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
+          route.pendingEvents.push({ type: 'cc', kind: 2, pitch: ((ch & 0x0f) << 16) | ctrlNum, velocity: normVal, sampleOffset });
+        } else if (ev.type === 'pitch_bend') {
+          const raw = Number(ev.value) || 0;
+          const normVal = Math.max(0, Math.min(1, (raw + 8192) / 16383));
+          route.pendingEvents.push({ type: 'pitch_bend', kind: 2, pitch: ((ch & 0x0f) << 16) | 129, velocity: normVal, sampleOffset });
+        } else if (ev.type === 'channel_pressure') {
+          const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
+          route.pendingEvents.push({ type: 'channel_pressure', kind: 2, pitch: ((ch & 0x0f) << 16) | 128, velocity: normVal, sampleOffset });
+        }
         if (route.recording) {
           route.recordedControls.push({
             id: `mc-${route.trackId}-${route.recordedControls.length + 1}`,
@@ -441,6 +454,7 @@ export function createSignalLiveEngine() {
     const rawEvents = route.pendingEvents.splice(0, route.pendingEvents.length);
     const events = rawEvents.map((e) => ({
       offset: e.sampleOffset ?? 0,
+      kind: e.kind ?? (e.type === 'noteOn' ? 1 : 0),
       on: e.type === 'noteOn',
       pitch: e.pitch,
       velocity: e.velocity ?? 0.8,
