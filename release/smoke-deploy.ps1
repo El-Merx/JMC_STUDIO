@@ -14,8 +14,8 @@ $env:Path="$env:WINDIR\System32;$env:WINDIR;$env:WINDIR\System32\WindowsPowerShe
 
 function InstallSmoke([string]$mode='complete',[string]$customTarget='',[string]$customStaging=''){
  $argList=@('--silent',"--mode=$mode")
- if($customTarget){$argList+=("--target=$customTarget")}
- if($customStaging){$argList+=("--staging=$customStaging")}
+ if($customTarget){$argList+=('"--target='+$customTarget+'"')}
+ if($customStaging){$argList+=('"--staging='+$customStaging+'"')}
  $p=Start-Process -FilePath $setup -ArgumentList $argList -PassThru -Wait -NoNewWindow
  if($p.ExitCode -ne 0){throw "Setup ($mode target=$customTarget) exit $($p.ExitCode)"}
 }
