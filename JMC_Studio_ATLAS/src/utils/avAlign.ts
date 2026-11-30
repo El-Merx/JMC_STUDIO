@@ -1,0 +1,42 @@
+// Match the same microphone signal in the PCM and the recorder's encoded audio.
+// A positive result means video time must advance relative to PCM time.
+export function matchRecordedAudio(pcm:AudioBuffer, encoded:AudioBuffer):{offsetSec:number;score:number}|null {
+ const rate=500;
+ function envelope(b:AudioBuffer){
+  const n=Math.min(Math.floor(b.duration*rate),rate*60),out=new Float32Array(n),a=b.getChannelData(0),r=b.numberOfChannels>1?b.getChannelData(1):a;
+  for(let i=0;i<n;i++){let sum=0;const lo=Math.floor(i*b.sampleRate/rate),hi=Math.min(a.length,Math.floor((i+1)*b.sampleRate/rate));for(let j=lo;j<hi;j+=2)sum+=a[j]*a[j]+r[j]*r[j];out[i]=Math.log1p(100*Math.sqrt(sum/Math.max(1,hi-lo)));}
+  // Local changes are more discriminative than steady tones or silence.
+  for(let i=n-1;i>0;i--)out[i]=out[i]-out[i-1];out[0]=0;return out;
+ }
+ const a=envelope(pcm),b=envelope(encoded),maxLag=rate*2,minLag=-rate;
+ const scores:{lag:number;score:number}[]=[];
+ // At most 12 seconds of informative audio; bounded cost on long sessions.
+ const limit=Math.min(a.length,rate*12);
+ if(limit<rate*.35)return null;
+ for(let lag=minLag;lag<=maxLag;lag++){
+  let xy=0,xx=0,yy=0,count=0;
+  for(let i=Math.max(2,-lag+2);i<Math.min(limit,b.length-lag);i++){const x=a[i],y=b[i+lag];xy+=x*y;xx+=x*x;yy+=y*y;count++;}
+  if(count<rate*.3||xx<.02||yy<.02)continue;
+  scores.push({lag,score:xy/Math.sqrt(xx*yy)});
+ }
+ scores.sort((x,y)=>y.score-x.score);const best=scores[0];if(!best)return null;
+ const rival=scores.find(s=>Math.abs(s.lag-best.lag)>rate*.035);
+ if(best.score<.43||best.score-(rival?.score??0)<.065)return null;
+ return {offsetSec:best.lag/rate,score:best.score};
+}
+
+// Time from the chosen project cursor to the next beat. The pre-count finishes
+// on the cursor but follows the same rhythmic phase as the ongoing click.
+export function countInPhase(position:number,interval:number,beats?:readonly number[]|null):number {
+ if(!Number.isFinite(position)||!Number.isFinite(interval)||interval<=0)return 0;
+ const next=beats?.find(b=>b>=position-.006);
+ if(beats?.length&&next===undefined)return 0;
+ const delta=next===undefined?(interval-(position%interval))%interval:Math.max(0,next-position);
+ return delta<.006||interval-delta<.006?0:Math.max(0,Math.min(interval-.006,delta));
+}
+
+// Reject an implausible automatic shift relative to the recorder's start estimate.
+// This is a conservative guard, not a measurement of physical camera latency.
+export function plausibleAvMatch<T extends {offsetSec:number;score:number}>(match:T|null,expectedSec:number):T|null {
+ return match&&Number.isFinite(expectedSec)&&Math.abs(match.offsetSec-expectedSec)<=.35?match:null;
+}

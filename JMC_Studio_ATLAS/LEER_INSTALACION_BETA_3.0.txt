@@ -1,0 +1,27 @@
+# Beta 3.0.1 — Compatibilidad NVENC
+
+- El controlador reportado soporta API 13.0 y FFmpeg principal exige 13.1. No es una falla del audio.
+- FFmpeg principal, decodificación, QSV, composición, captura de audio y multiplexado permanecen intactos.
+- NVENC prueba el binario principal y luego, si está configurado, el alternativo; si fallan, prueba QSV, AMF y CPU. QSV explícito conserva su ruta original.
+- Reparar_NVENC.cmd descarga opcionalmente FFmpeg 8.0.1 full de Gyan (224 MB, hash SHA-256 publicado y contrastado con WinGet), y comprueba codificación real antes de registrar el binario. Solo se usa para codificar fotogramas locales crudos. No cambia drivers ni FFmpeg global. La descarga requiere Internet; si no funciona, no se registra el candidato.
+- Fuente: https://github.com/GyanD/codexffmpeg/releases/expanded_assets/8.0.1 ; https://github.com/microsoft/winget-pkgs/blob/master/manifests/g/Gyan/FFmpeg/8.0.1/Gyan.FFmpeg.installer.yaml
+- Para revertir la alternativa, cerrar JMC y renombrar nvenc-compat.json en %LOCALAPPDATA%\JMCStudioAtlas. Para revertir el programa, usar Restaurar_Beta_Anterior.cmd.
+- Validación: 6 pruebas del exportador aprobadas en Linux (incluido render real CPU con audio, dos pruebas simuladas de elección NVENC). No se ejecutó PowerShell ni codificación NVENC/QSV en Windows. El setup compila automáticamente la interfaz en Windows.
+- Checklist: instalar sin desinstalar; comprobar respaldo; aceptar o posponer descarga; comprobar resultado de Reparar_NVENC.cmd; reiniciar; probar Auto, NVIDIA NVENC y QSV manual; comprobar audio y video; comprobar sincronización; confirmar fluidez en Grabación. Si la alternativa no funciona, mantener QSV y enviar registro.
+
+---
+JMC STUDIO ATLAS Beta 3.0 - NATIVE ENGINE
+Beta para validacion fisica, no certificada. No es una Preview ni usa perfil aislado.
+
+1. Cierra JMC Studio y cualquier render o grabacion activa. Guarda/exporta una copia de tus proyectos importantes por separado.
+2. Ejecuta JMC_Studio_ATLAS_Beta_3.0_Native_Engine_Setup.exe. Si utilizas el ZIP alternativo, extrae todo en una carpeta nueva y ejecuta Instalar_ATLAS.cmd.
+3. Si se detecta una instalacion registrada con marcador valido, se reutiliza su ubicacion. Si no, se ofrece instalacion limpia.
+4. El asistente prepara Node/npm automaticamente si no hay una version compatible, reutiliza el arbol de dependencias si el lockfile es identico, y de lo contrario descarga las dependencias bloqueadas. Necesita Internet si faltan recursos. No requiere instalar manualmente Visual Studio, CMake ni ejecutar npm.
+5. Pruebas, comprobacion de tipos, dos builds Vite y activos de audio se verifican ANTES de reemplazar el programa. Si fallan, la instalacion previa no se reemplaza. El asistente no esta probado en Windows en nuestro entorno.
+6. Abre desde el acceso directo de siempre. Ve a System Center, Analizar mi equipo, Probar codificadores y Guardar JSON. Tambien puedes abrir Diagnostico_JMC.cmd desde la carpeta de instalacion para obtener un informe independiente.
+
+RESTAURACION: el actualizador guarda el programa anterior completo, el perfil y archivos JSON en una carpeta .atlas-backup-* al lado del programa. No borres esa carpeta. El archivo %LOCALAPPDATA%\JMCStudioAtlas\ultimo-respaldo.txt indica su ubicacion. Cierra JMC, abre esa carpeta y ejecuta Restaurar_Beta_Anterior.cmd. Tambien hay un lanzador de restauracion en la carpeta del nuevo programa. Restaura el programa y mantiene los datos actuales; no sobrescribe automaticamente el perfil ni proyectos nuevos. La instantanea previa queda en data-snapshot para recuperacion manual selectiva (primero respalda el perfil actual). Los proyectos externos y modelos no se mueven. Si la instalacion es limpia no habra un programa anterior que restaurar. Conserva el respaldo maestro Beta 2.0 y una copia independiente de tus proyectos personales.
+
+REGISTROS: %LOCALAPPDATA%\JMCStudioAtlas\logs\setup-atlas-detail.log; setup-atlas.log; engine.log; electron.log. Revisa y oculta rutas personales antes de compartir registros. Informe nativo JSON desde System Center o Diagnostico_JMC.cmd.
+
+LIMITES: binario Go Windows x64 compilado, diagnostico de endpoints/MMDevice, WASAPI formato compartido, MIDI WinMM, DXGI y ASIO registrado (inventario). DSP WAV PCM16 offline, AMF con fallback CPU. NO ASIO streaming, grabacion multicanal nativa, host VST3/VSTi, rack nativo en tiempo real, buses nuevos ni Vision GPU completo. Motores antiguos intactos. No es instalador offline precompilado: el asistente compila automaticamente en Windows. ENOTCACHED no se pudo resolver en Linux por DNS y falta de cache; la solucion automatizada de reutilizacion/descarga se valida en tu PC. Setup sin firma digital.

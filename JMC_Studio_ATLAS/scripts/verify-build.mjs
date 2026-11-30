@@ -1,0 +1,6 @@
+// Verify two local Vite builds with identical dependency tree and environment.
+import {readdir,readFile,rm} from 'node:fs/promises';import {createHash} from 'node:crypto';import path from 'node:path';import {fileURLToPath} from 'node:url';import {spawnSync} from 'node:child_process';
+const root=fileURLToPath(new URL('../',import.meta.url));const out=path.join(root,'dist');
+async function manifest(dir){const list={};async function walk(p){for(const e of (await readdir(p,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){const f=path.join(p,e.name);if(e.isDirectory())await walk(f);else list[path.relative(dir,f).split(path.sep).join('/')]=createHash('sha256').update(await readFile(f)).digest('hex');}}await walk(dir);return list;}
+async function build(){await rm(out,{recursive:true,force:true});const r=spawnSync(process.execPath,[path.join(root,'node_modules','vite','bin','vite.js'),'build'],{cwd:root,stdio:'inherit'});if(r.status!==0)throw Error('Vite no pudo compilar');return manifest(out);}
+const a=await build(),b=await build();if(JSON.stringify(a)!==JSON.stringify(b)){console.error('Los dos builds no coinciden.',a,b);process.exitCode=1;}else console.log('Dos builds locales coinciden:',JSON.stringify(b,null,2));

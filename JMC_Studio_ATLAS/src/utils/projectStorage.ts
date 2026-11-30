@@ -1,0 +1,127 @@
+import type {
+  AspectRatio,
+  ChannelMixSettings,
+  DurationMode,
+  ExportVisualSettings,
+  GridTemplate,
+  MasterSettings,
+  MetronomeSettings,
+} from '../types/studio';
+
+const DB_NAME = 'cuadrastudio_db';
+const DB_VERSION = 2;
+const STORE_NAME = 'projects';
+const META_STORE = 'projects_meta';
+
+export interface SavedTrackRecord {
+  visualFx?: import('./visualFx').VisualFx;
+  clipRegions?: import('./clipEditing').ClipRegion[];
+  pcm?: import('./recovery').PcmSnapshot;
+  recordedAtMs?: number | null;
+  referenceInfo?: import('../utils/reference').ReferenceInfo;
+  audioOnly?: boolean;
+  startSec?: number;
+
+  id: number;
+  name: string;
+  accentColor: string;
+  mirrored: boolean;
+  zoom: number;
+  fitMode?: 'cover' | 'contain';
+  blob: Blob | null;
+  durationSec: number;
+  trimStartSec: number;
+  source: 'empty' | 'recorded' | 'uploaded';
+  mix: ChannelMixSettings;
+}
+
+export interface SavedProjectRecord {
+  id: string;
+  name: string;
+  updatedAt: number;
+  template: GridTemplate;
+  aspectRatio: AspectRatio;
+  durationMode: DurationMode;
+  fixedDurationSec: number;
+  metronome: MetronomeSettings;
+  master: MasterSettings;
+  exportVisual: ExportVisualSettings;
+  tracks: SavedTrackRecord[];
+  loopRange?: import('../types/studio').LoopRange;
+  markers?: {id:string;time:number;label:string}[];
+}
+
+export interface SavedProjectSummary {
+  id: string;
+  name: string;
+  updatedAt: number;
+  template: GridTemplate;
+  aspectRatio: AspectRatio;
+  bpm: number;
+  recordedCount: number;
+}
+
+export function summarizeProject(r: SavedProjectRecord): SavedProjectSummary {
+  return {id:r.id,name:r.name,updatedAt:r.updatedAt,template:r.template,aspectRatio:r.aspectRatio,bpm:r.metronome?.bpm??110,recordedCount:(r.tracks??[]).filter(t=>Boolean(t.blob)&&!t.audioOnly).length};
+}
+function openStudioDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB no está disponible.')); return; }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    let blocked=false;
+    req.onupgradeneeded = () => {
+      const db=req.result;
+      if(!db.objectStoreNames.contains(STORE_NAME))db.createObjectStore(STORE_NAME,{keyPath:'id'});
+      if(!db.objectStoreNames.contains(META_STORE)){
+        const meta=db.createObjectStore(META_STORE,{keyPath:'id'});
+        // v1 records remain untouched. The one-time cursor migration and index creation are atomic.
+        const cursor=req.transaction!.objectStore(STORE_NAME).openCursor();
+        cursor.onsuccess=()=>{const row=cursor.result;if(row){meta.put(summarizeProject(row.value));row.continue();}};
+      }
+    };
+    req.onblocked=()=>{blocked=true;reject(Error('Cierra las otras ventanas de ATLAS para actualizar el índice de proyectos.'));};
+    req.onsuccess=()=>{const db=req.result;if(blocked){db.close();return;}db.onversionchange=()=>db.close();resolve(db);};
+    req.onerror=()=>reject(req.error??Error('No se pudo abrir la base de sesiones.'));
+  });
+}
+export async function listSavedProjects():Promise<SavedProjectSummary[]> {
+  const db=await openStudioDb();
+  try{return await new Promise((resolve,reject)=>{
+    const tx=db.transaction(META_STORE,'readonly');const req=tx.objectStore(META_STORE).getAll();
+    let rows:SavedProjectSummary[]=[];
+    req.onsuccess=()=>{rows=req.result;};
+    tx.oncomplete=()=>resolve(rows.sort((a,b)=>b.updatedAt-a.updatedAt));
+    tx.onabort=()=>reject(tx.error??Error('Lectura cancelada.'));
+    req.onerror=()=>reject(req.error??Error('No se pudo leer el índice.'));
+  });}finally{db.close();}
+}
+export async function saveProjectToDb(record:SavedProjectRecord):Promise<void> {
+  const db=await openStudioDb();
+  try{await new Promise<void>((resolve,reject)=>{
+    const tx=db.transaction([STORE_NAME,META_STORE],'readwrite',{durability:'strict'});
+    tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Guardado cancelado.'));
+    try{tx.objectStore(STORE_NAME).put(record);tx.objectStore(META_STORE).put(summarizeProject(record));}catch(e){tx.abort();reject(e);}
+  });}finally{db.close();}
+}
+
+export async function loadProjectFromDb(id: string): Promise<SavedProjectRecord | null> {
+  const db = await openStudioDb();
+  try { return await new Promise<SavedProjectRecord | null>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).get(id);
+    let record: SavedProjectRecord | null = null;
+    req.onsuccess = () => { record = req.result ?? null; };
+    tx.oncomplete = () => resolve(record);
+    tx.onabort = () => reject(tx.error ?? Error('Lectura cancelada.'));
+    req.onerror = () => reject(req.error ?? Error('No se pudo cargar la sesión.'));
+  }); } finally { db.close(); }
+}
+
+export async function deleteProjectFromDb(id:string):Promise<void>{
+  const db=await openStudioDb();
+  try{await new Promise<void>((resolve,reject)=>{
+    const tx=db.transaction([STORE_NAME,META_STORE],'readwrite',{durability:'strict'});
+    tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Borrado cancelado.'));
+    try{tx.objectStore(STORE_NAME).delete(id);tx.objectStore(META_STORE).delete(id);}catch(e){tx.abort();reject(e);}
+  });}finally{db.close();}
+}

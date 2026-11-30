@@ -1,0 +1,12 @@
+**/node_modules/
+**/dist/
+**/.env*
+**/*.log
+**/__pycache__/
+**/*.pyc
+/.ci-cache/
+/.ci-output/
+/constructor_setup/payload.zip
+/JMC_Studio_ATLAS/native/bin/
+/JMC_Studio_ATLAS/public/build-info.json
+/JMC_Studio_ATLAS/build-info.json

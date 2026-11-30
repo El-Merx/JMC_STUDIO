@@ -1,0 +1,36 @@
+'use strict';
+const {app,BrowserWindow,session,dialog,Menu}=require('electron');
+const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),{spawn}=require('node:child_process');
+const {randomBytes}=require('node:crypto');
+const token=randomBytes(32).toString('hex');
+const port=Number(process.env.JMC_ATLAS_PORT||3011);if(!Number.isInteger(port)||port<1024||port>65535)throw Error('Puerto ATLAS inválido');
+const origin='http://localhost:'+port, root=path.resolve(__dirname,'..');
+const base=path.join(process.env.LOCALAPPDATA||app.getPath('appData'),'JMCStudioAtlas');fs.mkdirSync(base,{recursive:true});app.setPath('userData',path.join(base,'Profile'));app.setAppUserModelId('JMCStudio.Atlas');
+const logDir=path.join(base,'logs');fs.mkdirSync(logDir,{recursive:true});
+function log(name,data){try{const file=path.join(logDir,name);if(fs.existsSync(file)&&fs.statSync(file).size>2*1024*1024){fs.rmSync(file+'.old',{force:true});fs.renameSync(file,file+'.old');}fs.appendFileSync(file,Buffer.isBuffer(data)?data:String(data)+'\n');}catch{}}
+function status(){return new Promise(resolve=>{const req=http.get({hostname:'127.0.0.1',port,path:'/api/desktop/status',timeout:800},res=>{let body='';res.on('data',v=>{body+=v;if(body.length>16384)req.destroy();});res.on('end',()=>{try{resolve(res.statusCode===200?JSON.parse(body):null)}catch{resolve(null)}});res.on('error',()=>resolve(null));});req.on('timeout',()=>req.destroy());req.on('error',()=>resolve(null));});}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));let child=null,win=null,splash=null,closing=false,closeBusy=false,engineReady=false,quitting=false;
+function shutdown(){return new Promise(resolve=>{const req=http.request({hostname:'127.0.0.1',port,path:'/api/desktop/shutdown',method:'POST',headers:{'x-jmc-desktop-token':token},timeout:1200},res=>{res.resume();res.on('end',()=>resolve(res.statusCode===200));});req.on('error',()=>resolve(false));req.on('timeout',()=>{req.destroy();resolve(false);});req.end();});}
+function trusted(url){try{return new URL(url).origin===origin}catch{return false}}
+function allowed(p){return ['media','speaker-selection','fullscreen'].includes(p)}
+const SPLASH_MS=15000;
+const iconFile=path.join(__dirname,'JMC-ATLAS-Beta-2.0.ico');
+async function openSplash(){
+ splash=new BrowserWindow({title:'JMC Studio ATLAS',width:720,height:420,show:false,center:true,frame:false,resizable:false,maximizable:false,minimizable:false,closable:false,skipTaskbar:true,backgroundColor:'#101116',icon:iconFile,webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true,backgroundThrottling:false}});
+ splash.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+ splash.webContents.on('will-navigate',e=>e.preventDefault());
+ await splash.loadFile(path.join(__dirname,'startup.html'));
+ splash.show();return Date.now();
+}
+function closeSplash(){if(splash&&!splash.isDestroyed())splash.destroy();splash=null;}
+async function launch(){if(win){win.focus();return;}if(!fs.existsSync(path.join(root,'dist/index.html')))throw Error('Compila primero ATLAS.');
+ const splashStart=await openSplash();
+ child=spawn(process.execPath,[path.join(root,'server','studio.mjs')],{cwd:root,env:{...process.env,ELECTRON_RUN_AS_NODE:'1',JMC_DESKTOP_VERSION:'ATLAS-1.1',JMC_DESKTOP_TOKEN:token,JMC_ATLAS_PORT:String(port)},windowsHide:true,stdio:['ignore','pipe','pipe']});let failure;child.on('error',e=>{failure=e;});for(const stream of [child.stdout,child.stderr])stream.on('data',v=>log('engine.log',v));
+ let ready=false;for(let i=0;i<80;i++){if(failure)throw failure;if(child.exitCode!==null)throw Error('Motor ATLAS no inició; puerto ocupado o error.');const s=await status();if(s?.pid===child.pid&&s.version==='ATLAS-1.1'){ready=true;break;}await wait(250);}if(!ready)throw Error('Tiempo de inicio agotado.');engineReady=true;child.on('exit',(code)=>{if(!quitting&&!closing&&engineReady&&win&&!win.isDestroyed()){engineReady=false;log('electron.log','Motor detenido: '+code);dialog.showMessageBox(win,{type:'error',message:'El servidor musical se detuvo. Guarda o respalda la sesión si es posible; cierra y vuelve a abrir ATLAS para recuperar el motor.'}).catch(()=>{});}});
+ const ses=session.defaultSession;ses.setPermissionCheckHandler((wc,p,o)=>allowed(p)&&trusted(o)&&!!wc&&trusted(wc.getURL()));ses.setPermissionRequestHandler((wc,p,cb,d)=>cb(allowed(p)&&!!wc&&trusted(wc.getURL())&&(!d.requestingUrl||trusted(d.requestingUrl))));
+ win=new BrowserWindow({title:'JMC Studio ATLAS · NATIVE ENGINE Beta 3.0.1',width:1440,height:900,minWidth:800,minHeight:540,show:false,backgroundColor:'#101316',icon:iconFile,autoHideMenuBar:true,webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true,backgroundThrottling:false}});
+ Menu.setApplicationMenu(null);win.webContents.setWindowOpenHandler(()=>({action:'deny'}));for(const event of ['will-navigate','will-redirect'])win.webContents.on(event,(e,url)=>{if(!trusted(url))e.preventDefault();});win.webContents.on('render-process-gone',(_e,d)=>log('electron.log',JSON.stringify(d)));
+ win.webContents.on('will-prevent-unload',e=>{const answer=dialog.showMessageBoxSync(win,{type:'warning',buttons:['Volver al estudio','Cerrar sin respaldar'],defaultId:0,cancelId:0,message:'Hay cambios sin respaldo o una toma activa. Cerrar puede perder los cambios no guardados.'});if(answer===1)e.preventDefault();else closing=false;});
+ win.on('close',e=>{if(closing)return;e.preventDefault();if(closeBusy)return;closeBusy=true;void (async()=>{try{const s=await status();if(s?.active||(!s&&child&&child.exitCode===null)){dialog.showMessageBoxSync(win,{type:'warning',message:'Hay un proceso musical activo o no se pudo verificar su estado. Cancélalo o espera a que termine antes de cerrar ATLAS.'});return;}closing=true;win.close();}finally{closeBusy=false;}})();});
+ win.on('closed',()=>{win=null;quitting=true;void shutdown().finally(()=>app.quit());});await win.loadURL(origin);await wait(Math.max(0,SPLASH_MS-(Date.now()-splashStart)));if(!win||win.isDestroyed())return;win.maximize();win.show();closeSplash();}
+if(!app.requestSingleInstanceLock())app.quit();else{app.on('second-instance',()=>{if(splash&&!splash.isDestroyed()){splash.focus();}else if(win){if(win.isMinimized())win.restore();win.focus();}});app.whenReady().then(launch).catch(e=>{log('electron.log',String(e.stack||e));dialog.showErrorBox('JMC Studio ATLAS',String(e.message||e));closeSplash();app.quit();});app.on('before-quit',()=>{quitting=true;if(child&&child.exitCode===null)child.kill();});app.on('window-all-closed',()=>{if(!quitting)app.quit();});}

@@ -1,0 +1,41 @@
+name: JMC Windows build validation
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'JMC_Studio_ATLAS/**'
+      - '.github/workflows/windows-build.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: JMC_Studio_ATLAS
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.2'
+          cache: false
+      - name: Verify native core
+        working-directory: JMC_Studio_ATLAS/native/core
+        run: |
+          go test ./...
+          go build -trimpath -o ../bin/jmc-native-core.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: npm ci --no-audit --no-fund --offline=false
+      - run: npm run test
+      - run: npm run lint
+      - run: npm run verify:build
+      - run: node scripts/verify-audio-assets.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atlas-windows-build
+          path: |
+            JMC_Studio_ATLAS/dist/
+            JMC_Studio_ATLAS/native/bin/jmc-native-core.exe

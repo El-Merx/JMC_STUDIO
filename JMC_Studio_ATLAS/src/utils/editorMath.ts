@@ -1,0 +1,11 @@
+export interface EditorMarker {id:string;time:number;label:string;}
+export function viewWindow(duration:number,zoom:number,requestedStart:number){const full=Math.max(.001,Number.isFinite(duration)?duration:0),scale=Math.max(1,Math.min(64,Number.isFinite(zoom)?zoom:1)),span=full/scale;return {span,start:Math.max(0,Math.min(full-span,Number.isFinite(requestedStart)?requestedStart:0))};}
+export function timeAtPosition(x:number,width:number,start:number,span:number){return start+Math.max(0,Math.min(1,x/Math.max(1,width)))*span;}
+export function dragOffset(initial:number,deltaPx:number,width:number,span:number,fine:boolean){return Math.max(-500,Math.min(500,Math.round(initial+deltaPx/Math.max(1,width)*span*1000*(fine ? .1 : 1))));}
+export function snapTime(time:number,beats:readonly number[],tolerance:number){let result=time,dist=tolerance;for(const beat of beats){const d=Math.abs(time-beat);if(d<=dist){result=beat;dist=d;}}return result;}
+export function visiblePeaks(buffer:AudioBuffer,sourceStart:number,span:number,count:number){const result=new Float32Array(count);const channels=Array.from({length:buffer.numberOfChannels},(_,i)=>buffer.getChannelData(i));for(let i=0;i<count;i++){const a=Math.floor((sourceStart+i*span/count)*buffer.sampleRate),b=Math.ceil((sourceStart+(i+1)*span/count)*buffer.sampleRate);if(b<=0||a>=buffer.length)continue;const lo=Math.max(0,a),hi=Math.min(buffer.length,b),stride=Math.max(1,Math.floor((hi-lo)/96));let peak=0;for(const ch of channels)for(let j=lo;j<hi;j+=stride)peak=Math.max(peak,Math.abs(ch[j]));result[i]=Math.min(1,peak);}return result;}
+
+/** Keep the cursor as the recording origin for any existing media, not just guides. */
+export function recordingStart(tracks:readonly {videoUrl?:string|null}[],cursor:number,duration:number){return tracks.some(t=>!!t.videoUrl)?Math.max(0,Math.min(Math.max(0,duration),Number.isFinite(cursor)?cursor:0)):0;}
+export function trackEnd(t:{startSec?:number;durationSec:number}){return Math.max(0,(t.startSec??0)+t.durationSec);}
+export function zoomAt(duration:number,zoom:number,left:number,nextZoom:number,ratio:number){const old=viewWindow(duration,zoom,left),r=Math.max(0,Math.min(1,ratio));const next=viewWindow(duration,nextZoom,0);return viewWindow(duration,nextZoom,old.start+old.span*r-next.span*r);}
