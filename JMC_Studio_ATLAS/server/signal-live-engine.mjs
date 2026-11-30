@@ -71,6 +71,35 @@ export function createSignalLiveEngine() {
   let xruns = 0;
   let droppedBlocks = 0;
 
+  // ==================== P2: REALTIME CONTINUOUS OUTPUT SINK + SIGNAL TRACE TELEMETRY ====================
+  const outputSinks = new Set(); // fn(interleavedFloat32Buffer: Buffer, meta)
+  let realtimeTimer = null;
+  let realtimeRunning = false;
+  let realtimeInFlight = false;
+  let realtimeSampleRate = 48000;
+  let realtimeBlockSize = 256;
+  let blocksRendered = 0;
+  let framesProcessed = 0;
+  let masterPeak = 0;
+  let masterRms = 0;
+  let masterGainLinear = 1.0;
+  let masterMuted = false;
+
+  // Signal Trace real counters
+  let midiEventsReceived = 0;
+  let midiEventsFiltered = 0;
+  let midiEventsDelivered = 0;
+  let lastEngineError = '';
+
+  // Safe Diagnostic Output Test Tone (-18 dBFS, 440 Hz with smooth fade ramp)
+  let testToneActive = false;
+  let testTonePhase = 0;
+  let testToneEnv = 0;
+
+  // Built-in Diagnostic Polyphonic Synth (tests MIDI->Audio->Master->Sink independently of external VST3)
+  let diagnosticSynthEnabled = false;
+  const diagVoices = new Map(); // pitch -> { pitch, freq, phase, vel, releasing, env }
+
   function recordBlockLatency(ms, budgetMs) {
     latencySamplesMs.push(ms);
     if (latencySamplesMs.length > 512) latencySamplesMs.shift();
@@ -81,6 +110,10 @@ export function createSignalLiveEngine() {
     const sorted = [...latencySamplesMs].sort((a, b) => a - b);
     return {
       blocksMeasured: sorted.length,
+      blocksRendered,
+      framesProcessed,
+      sampleRate: realtimeSampleRate,
+      blockSize: realtimeBlockSize,
       p50Ms: Number(percentile(sorted, 50).toFixed(3)),
       p95Ms: Number(percentile(sorted, 95).toFixed(3)),
       p99Ms: Number(percentile(sorted, 99).toFixed(3)),
@@ -328,12 +361,20 @@ export function createSignalLiveEngine() {
       trackId,
       deviceId: String(deviceId || 'all'),
       channel: Number(channel) || 0,
-      vstiPluginPath: vstiPluginPath || prev?.vstiPluginPath || null,
+      vstiPluginPath: vstiPluginPath !== undefined ? vstiPluginPath : (prev?.vstiPluginPath ?? null),
+      vstiPluginName: prev?.vstiPluginName ?? (vstiPluginPath ? path.basename(vstiPluginPath) : null),
       vstiClassIndex,
       sampleRate,
       blockSize,
       armed: Boolean(armed),
       monitorMode,
+      gain: prev?.gain ?? 1.0,
+      pan: prev?.pan ?? 0.0,
+      muted: prev?.muted ?? false,
+      solo: prev?.solo ?? false,
+      eventsDelivered: prev?.eventsDelivered ?? 0,
+      lastPeak: prev?.lastPeak ?? 0,
+      lastRms: prev?.lastRms ?? 0,
       stream,
       pendingEvents: prev?.pendingEvents ?? [],
       activeNotes: prev?.activeNotes ?? new Map(), // `${deviceId}:${ch}:${pitch}` -> { pitch, startSec, velocity, channel, deviceId }
@@ -483,14 +524,39 @@ export function createSignalLiveEngine() {
   }
 
   function ingestMidiEvent(ev) {
+    midiEventsReceived++;
     const deviceId = String(ev.deviceId || 'unknown');
     const port = midiPorts.get(deviceId);
     if (port) port.lastActivityAt = Date.now();
 
+    // Feed built-in diagnostic polyphonic synth when explicitly enabled in SIGNAL TRACE
+    if (diagnosticSynthEnabled) {
+      const p = Math.max(0, Math.min(127, Math.round(Number(ev.pitch) || 0)));
+      if (ev.type === 'noteOn' && Number(ev.velocity) > 0) {
+        const vel127 = ev.normalized ? Math.round(Number(ev.velocity) * 127) : Math.round(Number(ev.velocity));
+        diagVoices.set(p, {
+          pitch: p,
+          freq: 440 * Math.pow(2, (p - 69) / 12),
+          phase: 0,
+          vel: Math.max(0.02, Math.min(1, vel127 / 127)) * 0.25,
+          releasing: false,
+          env: 0.001,
+        });
+      } else if (ev.type === 'noteOff' || (ev.type === 'noteOn' && Number(ev.velocity) === 0)) {
+        const v = diagVoices.get(p);
+        if (v) v.releasing = true;
+      }
+    }
+
     const matchedTracks = [];
     for (const route of midiRoutes.values()) {
-      if (!routeMatchesEvent(route, ev)) continue;
+      if (!routeMatchesEvent(route, ev)) {
+        midiEventsFiltered++;
+        continue;
+      }
       matchedTracks.push(route.trackId);
+      midiEventsDelivered++;
+      route.eventsDelivered++;
 
       const ch = Number(ev.channel ?? 0);
       const timeSec =
@@ -671,8 +737,240 @@ export function createSignalLiveEngine() {
     return { ok: true, clips };
   }
 
+  function updateTrackMix(trackId, { gain, pan, muted, solo, monitorMode, armed } = {}) {
+    const route = midiRoutes.get(String(trackId));
+    if (!route) return { ok: false, message: `Ruta MIDI ${trackId} no encontrada.` };
+    if (Number.isFinite(Number(gain))) route.gain = Math.max(0, Math.min(4, Number(gain)));
+    if (Number.isFinite(Number(pan))) route.pan = Math.max(-1, Math.min(1, Number(pan)));
+    if (typeof muted === 'boolean') route.muted = muted;
+    if (typeof solo === 'boolean') route.solo = solo;
+    if (typeof monitorMode === 'string') route.monitorMode = monitorMode;
+    if (typeof armed === 'boolean') route.armed = armed;
+    return { ok: true, trackId, gain: route.gain, pan: route.pan, muted: route.muted, solo: route.solo, monitorMode: route.monitorMode };
+  }
+
+  function setMasterMix({ gain, muted } = {}) {
+    if (Number.isFinite(Number(gain))) masterGainLinear = Math.max(0, Math.min(2, Number(gain)));
+    if (typeof muted === 'boolean') masterMuted = muted;
+    return { ok: true, masterGain: masterGainLinear, masterMuted };
+  }
+
+  function setDiagnosticControls({ testTone, diagnosticSynth } = {}) {
+    if (typeof testTone === 'boolean') testToneActive = testTone;
+    if (typeof diagnosticSynth === 'boolean') {
+      diagnosticSynthEnabled = diagnosticSynth;
+      if (!diagnosticSynthEnabled) diagVoices.clear();
+    }
+    return { ok: true, testToneActive, diagnosticSynthEnabled };
+  }
+
+  /**
+   * Render ONE stereo Float32 master block across ALL active realtime VSTi routes (even when transport is STOPPED!),
+   * optional built-in diagnostic synth, and optional safe -18 dBFS test tone.
+   * Applies Master gain ONCE and dispatches interleaved Float32 PCM to all registered output sinks.
+   */
+  async function renderRealtimeMasterBlock(frames = realtimeBlockSize) {
+    const mixL = new Float32Array(frames);
+    const mixR = new Float32Array(frames);
+    const sr = realtimeSampleRate || 48000;
+    const anySolo = [...midiRoutes.values()].some((r) => r.solo);
+
+    for (const route of midiRoutes.values()) {
+      const monitoring = route.monitorMode === 'on' || (route.monitorMode === 'auto' && route.armed);
+      const shouldRun = Boolean(route.stream) && (monitoring || route.playbackPlaying || route.activeNotes.size > 0 || route.pendingEvents.length > 0);
+      if (!shouldRun) {
+        route.lastPeak *= 0.85;
+        route.lastRms *= 0.85;
+        continue;
+      }
+
+      try {
+        const block = route.playbackPlaying
+          ? await advanceMidiPlaybackBlock(route.trackId, frames)
+          : await renderMidiRouteBlock(route.trackId, frames);
+
+        const audible = anySolo ? route.solo : (!route.muted || route.monitorMode === 'on');
+        const chGain = audible ? route.gain : 0;
+        const panAngle = ((route.pan + 1) * Math.PI) / 4;
+        const gL = chGain * Math.cos(panAngle);
+        const gR = chGain * Math.sin(panAngle);
+
+        let pk = 0;
+        let sumSq = 0;
+        for (let i = 0; i < frames; i++) {
+          const sl = Number.isFinite(block.left[i]) ? block.left[i] * gL : 0;
+          const srVal = Number.isFinite(block.right[i]) ? block.right[i] * gR : 0;
+          mixL[i] += sl;
+          mixR[i] += srVal;
+          const a = Math.max(Math.abs(sl), Math.abs(srVal));
+          if (a > pk) pk = a;
+          sumSq += 0.5 * (sl * sl + srVal * srVal);
+        }
+        route.lastPeak = pk;
+        route.lastRms = Math.sqrt(sumSq / frames);
+      } catch (e) {
+        lastEngineError = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    // Mix built-in Diagnostic Polyphonic Synth (if enabled in SIGNAL TRACE)
+    if (diagnosticSynthEnabled && diagVoices.size > 0) {
+      const twoPi = Math.PI * 2;
+      for (const [pitch, v] of [...diagVoices.entries()]) {
+        const inc = (twoPi * v.freq) / sr;
+        for (let i = 0; i < frames; i++) {
+          if (v.releasing) v.env *= 0.992;
+          else v.env = Math.min(1, v.env + 0.02);
+          const s = Math.sin(v.phase) * v.vel * v.env;
+          mixL[i] += s;
+          mixR[i] += s;
+          v.phase += inc;
+          if (v.phase > twoPi) v.phase -= twoPi;
+        }
+        if (v.releasing && v.env < 0.0005) diagVoices.delete(pitch);
+      }
+    }
+
+    // Mix safe low-level Output Test Tone (-18 dBFS = ~0.125 amplitude, 440 Hz with smooth ramp)
+    if (testToneActive || testToneEnv > 0.0001) {
+      const twoPi = Math.PI * 2;
+      const inc = (twoPi * 440) / sr;
+      for (let i = 0; i < frames; i++) {
+        testToneEnv += testToneActive ? (1 - testToneEnv) * 0.015 : -testToneEnv * 0.02;
+        const s = Math.sin(testTonePhase) * 0.125 * testToneEnv;
+        mixL[i] += s;
+        mixR[i] += s;
+        testTonePhase += inc;
+        if (testTonePhase > twoPi) testTonePhase -= twoPi;
+      }
+    }
+
+    // Apply Master gain ONCE (REV-02 fix) + NaN/clip protection + interleave Float32 stereo PCM
+    const effMaster = masterMuted || monitorMuted ? 0 : masterGainLinear * monitorGain;
+    const pcmBuf = Buffer.allocUnsafe(frames * 8);
+    let mPk = 0;
+    let mSq = 0;
+    for (let i = 0; i < frames; i++) {
+      let l = mixL[i] * effMaster;
+      let r = mixR[i] * effMaster;
+      if (!Number.isFinite(l)) l = 0;
+      if (!Number.isFinite(r)) r = 0;
+      if (l > 0.995) l = 0.995;
+      else if (l < -0.995) l = -0.995;
+      if (r > 0.995) r = 0.995;
+      else if (r < -0.995) r = -0.995;
+      pcmBuf.writeFloatLE(l, i * 8);
+      pcmBuf.writeFloatLE(r, i * 8 + 4);
+      const a = Math.max(Math.abs(l), Math.abs(r));
+      if (a > mPk) mPk = a;
+      mSq += 0.5 * (l * l + r * r);
+    }
+
+    masterPeak = mPk;
+    masterRms = Math.sqrt(mSq / frames);
+    blocksRendered++;
+    framesProcessed += frames;
+
+    for (const sink of outputSinks) {
+      try {
+        sink(pcmBuf, { frames, sampleRate: sr, masterPeak, masterRms });
+      } catch { /* isolate sink error */ }
+    }
+    return { pcmBuf, left: mixL, right: mixR, frames, sampleRate: sr, masterPeak, masterRms };
+  }
+
+  function startRealtimeOutput({ sampleRate = 48000, blockSize = 256 } = {}) {
+    realtimeSampleRate = sampleRate;
+    realtimeBlockSize = blockSize;
+    if (realtimeRunning) return { ok: true, running: true, sampleRate: realtimeSampleRate, blockSize: realtimeBlockSize };
+    realtimeRunning = true;
+    const periodMs = Math.max(4, Math.floor((realtimeBlockSize / realtimeSampleRate) * 1000));
+    realtimeTimer = setInterval(() => {
+      if (realtimeInFlight || !realtimeRunning) return;
+      // Only pump when at least one sink, active VSTi route, diagnostic synth, or test tone is present
+      if (outputSinks.size === 0 && !testToneActive && !diagnosticSynthEnabled && midiRoutes.size === 0) return;
+      realtimeInFlight = true;
+      void renderRealtimeMasterBlock(realtimeBlockSize)
+        .catch((e) => { lastEngineError = e instanceof Error ? e.message : String(e); })
+        .finally(() => { realtimeInFlight = false; });
+    }, periodMs);
+    if (realtimeTimer.unref) realtimeTimer.unref();
+    return { ok: true, running: true, sampleRate: realtimeSampleRate, blockSize: realtimeBlockSize };
+  }
+
+  function stopRealtimeOutput() {
+    realtimeRunning = false;
+    if (realtimeTimer) {
+      clearInterval(realtimeTimer);
+      realtimeTimer = null;
+    }
+    return { ok: true, running: false };
+  }
+
+  function addOutputSink(fn) {
+    outputSinks.add(fn);
+    if (!realtimeRunning) startRealtimeOutput();
+    return () => {
+      outputSinks.delete(fn);
+      if (outputSinks.size === 0) stopRealtimeOutput();
+    };
+  }
+
+  function getSignalTrace() {
+    const routes = [...midiRoutes.values()].map((r) => {
+      let diagnosis = 'Esperando notas MIDI';
+      if (!r.stream && !diagnosticSynthEnabled) diagnosis = 'Sin instrumento VSTi cargado';
+      else if (r.monitorMode === 'off' && !r.playbackPlaying) diagnosis = 'Monitoreo OFF (activa IN o AUTO)';
+      else if (r.muted && r.monitorMode !== 'on') diagnosis = 'Pista silenciada (Mute)';
+      else if (r.lastPeak > 0.0005) diagnosis = 'OK · Generando audio';
+      else if (r.eventsDelivered > 0) diagnosis = 'MIDI recibido por VSTi (verificar preset / CC11 / rango)';
+      return {
+        trackId: r.trackId,
+        deviceId: r.deviceId,
+        channel: r.channel,
+        monitorMode: r.monitorMode,
+        armed: r.armed,
+        hasVstiStream: Boolean(r.stream),
+        vstiPluginName: r.vstiPluginName,
+        activeNoteCount: r.activeNotes.size + r.playbackActivePitches.size,
+        eventsDelivered: r.eventsDelivered,
+        lastPeak: Number(r.lastPeak.toFixed(4)),
+        lastRms: Number(r.lastRms.toFixed(4)),
+        muted: r.muted,
+        solo: r.solo,
+        gain: r.gain,
+        diagnosis,
+      };
+    });
+
+    return {
+      ok: true,
+      engineRunning: realtimeRunning,
+      outputSinksConnected: outputSinks.size,
+      sampleRate: realtimeSampleRate,
+      blockSize: realtimeBlockSize,
+      midiPortsConnected: [...midiPorts.values()].filter((p) => p.connected).length,
+      midiEventsReceived,
+      midiEventsFiltered,
+      midiEventsDelivered,
+      blocksRendered,
+      framesProcessed,
+      masterPeak: Number(masterPeak.toFixed(4)),
+      masterRms: Number(masterRms.toFixed(4)),
+      masterGain: masterGainLinear,
+      masterMuted,
+      testToneActive,
+      diagnosticSynthEnabled,
+      lastEngineError,
+      metrics: getMetrics(),
+      routes,
+    };
+  }
+
   function panic(trackId = null) {
     let cleared = 0;
+    diagVoices.clear();
+    testToneActive = false;
     for (const route of midiRoutes.values()) {
       if (trackId != null && String(route.trackId) !== String(trackId)) continue;
       for (const active of route.activeNotes.values()) {
@@ -688,6 +986,9 @@ export function createSignalLiveEngine() {
   }
 
   async function shutdown() {
+    stopRealtimeOutput();
+    outputSinks.clear();
+    diagVoices.clear();
     for (const key of [...monitorSessions.keys()]) await stopMonitorSession(key);
     for (const route of midiRoutes.values()) {
       if (route.stream) {
@@ -712,6 +1013,14 @@ export function createSignalLiveEngine() {
     disconnectMidiPort,
     reconnectMidiPort,
     configureMidiRoute,
+    updateTrackMix,
+    setMasterMix,
+    setDiagnosticControls,
+    renderRealtimeMasterBlock,
+    startRealtimeOutput,
+    stopRealtimeOutput,
+    addOutputSink,
+    getSignalTrace,
     setMidiClipPlayback,
     seekMidiClipPlayback,
     stopMidiClipPlayback,

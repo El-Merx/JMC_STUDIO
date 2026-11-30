@@ -1254,7 +1254,7 @@ export class StudioAudioEngine {
       buses: master?.buses,
       masterDsp: master?.dspChain,
       masterVst: master?.vstInserts,
-      masterVolume: master ? faderToGain(master.volume) : 1,
+      masterVolume: 1, // Applied once downstream via this.masterGain (REV-02 fix)
     });
     this.stopSignalGraphPlayback();
     const src = ctx.createBufferSource();

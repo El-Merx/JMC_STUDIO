@@ -27,6 +27,7 @@ import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import { AlertCircle, X, Video, SlidersHorizontal, AudioLines, Palette } from 'lucide-react';
 import { studioAudioEngine } from './audio/StudioAudioEngine';
+import { midiLiveService } from './audio/midiLiveService';
 import { ExportModal } from './components/ExportModal';
 import { HardwareModal } from './components/HardwareModal';
 import { MixerPanel } from './components/MixerPanel';
@@ -526,6 +527,29 @@ export default function App() {
    * Schedules sample-accurate AudioBuffer playback for all active tracks on the EXACT
    * `anchorAudioTime` (shared with the Web Audio metronome for 0.000ms drift!).
    */
+  // Persistent global SIGNAL LIVE realtime audio & physical MIDI service (REV-01)
+  useEffect(() => {
+    midiLiveService.start();
+  }, []);
+
+  useEffect(() => {
+    for (const t of activeTracks) {
+      if (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument) {
+        void midiLiveService.syncTrackToEngine(t, t.id === armedTrackId);
+      }
+    }
+  }, [activeTracks, armedTrackId]);
+
+  useEffect(() => {
+    midiLiveService.syncMasterToEngine(master);
+  }, [master]);
+
+  useEffect(() => {
+    if (status === 'stopped' || status === 'paused') {
+      midiLiveService.stopRealtimeMidiPlayback();
+    }
+  }, [status]);
+
   const scheduleAllTrackAudio = useCallback(
     (
       fromTimeSec: number,
@@ -533,23 +557,23 @@ export default function App() {
       excludeTrackId: number | null
     ) => {
       const candidates = activeTracksRef.current.filter((t) => t.id !== excludeTrackId);
-      if (studioAudioEngine.usesSignalGraph(candidates)) {
+      // Fire realtime blockwise VSTi MIDI clip playback immediately (zero offline prerender wait!)
+      void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec);
+
+      const audioOnlySignalTracks = candidates.filter((t) => Boolean(t.audioBuffer) && (t.mix.vstInserts?.length || t.mix.dspChain?.length));
+      if (audioOnlySignalTracks.length > 0 && studioAudioEngine.usesSignalGraph(audioOnlySignalTracks)) {
         let maxEndSec = fromTimeSec + 1;
-        for (const t of candidates) {
+        for (const t of audioOnlySignalTracks) {
           const baseEnd = (t.startSec ?? 0) + (t.audioBuffer?.duration ?? t.durationSec ?? 0);
           if (baseEnd > maxEndSec) maxEndSec = baseEnd;
           for (const reg of t.clipRegions ?? []) {
             const re = (reg.timelineStart ?? reg.start) + (reg.end - reg.start);
             if (re > maxEndSec) maxEndSec = re;
           }
-          for (const n of t.midiClip?.notes ?? []) {
-            const ne = n.startSec + n.durationSec + 0.5;
-            if (ne > maxEndSec) maxEndSec = ne;
-          }
         }
         const remaining = Math.max(0.25, maxEndSec - fromTimeSec);
         void studioAudioEngine
-          .startSignalGraphPlayback(candidates, fromTimeSec, remaining, anchorAudioTime)
+          .startSignalGraphPlayback(audioOnlySignalTracks, fromTimeSec, remaining, anchorAudioTime)
           .catch((e) => {
             console.error('SIGNAL Graph playback error:', e);
             setBannerNotice(e instanceof Error ? e.message : 'Error reproduciendo grafo SIGNAL/VST3.');

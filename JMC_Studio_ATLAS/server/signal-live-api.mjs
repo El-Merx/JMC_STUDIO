@@ -113,6 +113,31 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
         return sendJson(res, 200, engine.stopMidiClipPlayback(body.trackId ?? null));
       }
 
+      if (p === '/api/live/trace' && req.method === 'GET') {
+        return sendJson(res, 200, engine.getSignalTrace());
+      }
+
+      if (p === '/api/live/mix' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.updateTrackMix(body.trackId, body));
+      }
+
+      if (p === '/api/live/master' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.setMasterMix(body));
+      }
+
+      if (p === '/api/live/diagnostic' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.setDiagnosticControls(body));
+      }
+
+      if (p === '/api/live/output' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        if (body.action === 'stop') return sendJson(res, 200, engine.stopRealtimeOutput());
+        return sendJson(res, 200, engine.startRealtimeOutput(body));
+      }
+
       return false;
     } catch (e) {
       return sendJson(res, e.statusCode || 500, { ok: false, message: e instanceof Error ? e.message : String(e) });

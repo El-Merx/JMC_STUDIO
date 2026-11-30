@@ -1,0 +1,251 @@
+/**
+ * JMC SIGNAL TRACE — Live Signal-Chain Diagnostics, Safe Test Tone, Built-in Diagnostic Synth & Report Export (Section 09 & 30.4).
+ */
+import { useEffect, useState } from 'react';
+import { Activity, Download, Radio, Volume2, Zap } from 'lucide-react';
+import { midiLiveService, type LiveServiceSnapshot } from '../audio/midiLiveService';
+
+interface TraceRoute {
+  trackId: number | string;
+  deviceId: string;
+  channel: number;
+  monitorMode: string;
+  armed: boolean;
+  hasVstiStream: boolean;
+  vstiPluginName: string | null;
+  activeNoteCount: number;
+  eventsDelivered: number;
+  lastPeak: number;
+  lastRms: number;
+  muted: boolean;
+  solo: boolean;
+  gain: number;
+  diagnosis: string;
+}
+
+interface SignalTraceData {
+  engineRunning: boolean;
+  outputSinksConnected: number;
+  sampleRate: number;
+  blockSize: number;
+  midiPortsConnected: number;
+  midiEventsReceived: number;
+  midiEventsFiltered: number;
+  midiEventsDelivered: number;
+  blocksRendered: number;
+  framesProcessed: number;
+  masterPeak: number;
+  masterRms: number;
+  masterGain: number;
+  masterMuted: boolean;
+  testToneActive: boolean;
+  diagnosticSynthEnabled: boolean;
+  lastEngineError: string;
+  metrics: { p50Ms: number; p95Ms: number; p99Ms: number; xruns: number; droppedBlocks: number };
+  routes: TraceRoute[];
+}
+
+const H = { 'x-jmc-studio': '1' };
+
+function dbLabel(lin: number): string {
+  if (lin <= 0.00001) return '-∞ dBFS';
+  return `${(20 * Math.log10(lin)).toFixed(1)} dBFS`;
+}
+
+export function SignalTracePanel() {
+  const [trace, setTrace] = useState<SignalTraceData | null>(null);
+  const [liveSnap, setLiveSnap] = useState<LiveServiceSnapshot>(midiLiveService.getSnapshot());
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    const unsub = midiLiveService.subscribe(setLiveSnap);
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r = await fetch('/api/live/trace', { headers: H });
+        if (r.ok && alive) setTrace(await r.json());
+      } catch { /* server may be starting */ }
+    };
+    void poll();
+    const id = setInterval(() => void poll(), 400);
+    return () => {
+      alive = false;
+      clearInterval(id);
+      unsub();
+    };
+  }, []);
+
+  async function toggleTestTone() {
+    await midiLiveService.ensureAudioOutput();
+    const next = !trace?.testToneActive;
+    await fetch('/api/live/diagnostic', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ testTone: next }),
+    });
+    setNotice(next ? 'Tono de referencia seguro (-18 dBFS · 440 Hz) activo.' : 'Tono de referencia detenido.');
+  }
+
+  async function toggleDiagnosticSynth() {
+    await midiLiveService.ensureAudioOutput();
+    const next = !trace?.diagnosticSynthEnabled;
+    await fetch('/api/live/diagnostic', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diagnosticSynth: next }),
+    });
+    setNotice(
+      next
+        ? 'Sintetizador de diagnóstico integrado activo. Nota: su funcionamiento NO demuestra por sí solo que un VST3 externo esté operativo.'
+        : 'Sintetizador de diagnóstico desactivado.'
+    );
+  }
+
+  async function sendTestMidiNote() {
+    await midiLiveService.ensureAudioOutput();
+    midiLiveService.sendMidiEvent({ deviceId: 'signal-trace', type: 'noteOn', pitch: 60, velocity: 100, channel: 0 });
+    setTimeout(() => {
+      midiLiveService.sendMidiEvent({ deviceId: 'signal-trace', type: 'noteOff', pitch: 60, velocity: 0, channel: 0 });
+    }, 320);
+    setNotice('Nota de prueba C4 (vel=100, 320 ms) enviada a la cadena MIDI LIVE.');
+  }
+
+  function exportAnonymizedReport() {
+    const report = {
+      exportedAt: new Date().toISOString(),
+      product: 'JMC Studio ATLAS · PROJECT REVOLUTION',
+      realtimeBridge: {
+        wsConnected: liveSnap.wsConnected,
+        audioOutputActive: liveSnap.audioOutputActive,
+        webMidiActive: liveSnap.webMidiActive,
+        pcmBlocksReceived: liveSnap.pcmBlocksReceived,
+        workletUnderruns: liveSnap.workletUnderruns,
+      },
+      signalTrace: trace,
+    };
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `JMC_ATLAS_SignalTrace_${Date.now()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    setNotice('Reporte de diagnóstico anonimizado exportado.');
+  }
+
+  const stages = [
+    { label: '1. MIDI Entrada', ok: liveSnap.webMidiActive || (trace?.midiEventsReceived ?? 0) > 0, detail: `${trace?.midiPortsConnected ?? 0} puertos · ${trace?.midiEventsReceived ?? 0} ev` },
+    { label: '2. Router MIDI', ok: (trace?.routes.length ?? 0) > 0, detail: `${trace?.midiEventsDelivered ?? 0} entregados / ${trace?.midiEventsFiltered ?? 0} filt.` },
+    { label: '3. Motor Realtime', ok: Boolean(trace?.engineRunning), detail: `${trace?.sampleRate ?? 48000} Hz / ${trace?.blockSize ?? 256} fr · p95 ${trace?.metrics?.p95Ms ?? 0} ms` },
+    { label: '4. Master Bus', ok: (trace?.masterPeak ?? 0) > 0.0005, detail: `${dbLabel(trace?.masterPeak ?? 0)} · ${trace?.blocksRendered ?? 0} bloques` },
+    { label: '5. Salida Audio', ok: liveSnap.wsConnected && liveSnap.audioOutputActive, detail: liveSnap.audioOutputActive ? `AudioWorklet activo · ${liveSnap.pcmBlocksReceived} blq` : 'Haz clic en la ventana para activar salida' },
+  ];
+
+  return (
+    <div className="p-3 space-y-3 text-xs text-zinc-200 bg-zinc-950 rounded-lg border border-zinc-800" data-testid="signal-trace-panel">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2">
+          <Activity className="w-4 h-4 text-cyan-400" />
+          <strong className="text-sm">SIGNAL TRACE · Diagnóstico de Cadena de Señal en Tiempo Real</strong>
+        </div>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            data-testid="signal-trace-test-tone"
+            onClick={() => void toggleTestTone()}
+            className={`px-2.5 py-1 rounded border text-xs font-semibold flex items-center gap-1 ${
+              trace?.testToneActive
+                ? 'bg-amber-500 text-zinc-950 border-amber-400'
+                : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200'
+            }`}
+          >
+            <Volume2 className="w-3.5 h-3.5" /> {trace?.testToneActive ? 'Detener Tono -18 dBFS' : 'Probar Salida (-18 dBFS)'}
+          </button>
+          <button
+            type="button"
+            data-testid="signal-trace-diag-synth"
+            onClick={() => void toggleDiagnosticSynth()}
+            className={`px-2.5 py-1 rounded border text-xs font-semibold flex items-center gap-1 ${
+              trace?.diagnosticSynthEnabled
+                ? 'bg-purple-500 text-white border-purple-400'
+                : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200'
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5" /> {trace?.diagnosticSynthEnabled ? 'Synth Diagnóstico ON' : 'Synth Diagnóstico'}
+          </button>
+          <button
+            type="button"
+            data-testid="signal-trace-test-note"
+            onClick={() => void sendTestMidiNote()}
+            className="px-2.5 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/50 text-emerald-200 font-semibold flex items-center gap-1"
+          >
+            <Zap className="w-3.5 h-3.5" /> Nota C4
+          </button>
+          <button
+            type="button"
+            onClick={exportAnonymizedReport}
+            className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 flex items-center gap-1"
+          >
+            <Download className="w-3.5 h-3.5" /> Exportar JSON
+          </button>
+        </div>
+      </div>
+
+      {/* 5-Stage Visual Signal Chain */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        {stages.map((st) => (
+          <div
+            key={st.label}
+            className={`p-2 rounded border ${
+              st.ok ? 'bg-emerald-950/30 border-emerald-500/40' : 'bg-zinc-900/80 border-zinc-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1 mb-0.5">
+              <span className="font-semibold text-[11px]">{st.label}</span>
+              <span className={`w-2 h-2 rounded-full ${st.ok ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
+            </div>
+            <p className="text-[10px] text-zinc-400 font-mono leading-tight">{st.detail}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Per-Track Route Diagnostics */}
+      <div className="space-y-1">
+        <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wide">
+          Rutas MIDI / VSTi Activas ({trace?.routes.length ?? 0})
+        </div>
+        {!trace || trace.routes.length === 0 ? (
+          <p className="text-[11px] text-zinc-500">
+            Sin pistas instrumentales enrutadas todavía. Crea una pista con «+ Pista VSTi» o importa un MIDI nativo.
+          </p>
+        ) : (
+          <div className="space-y-1 max-h-36 overflow-y-auto">
+            {trace.routes.map((r) => (
+              <div key={String(r.trackId)} className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[11px] flex-wrap">
+                <span>
+                  Pista #{r.trackId} · {r.vstiPluginName || 'Sin VSTi'} · Mon:{r.monitorMode.toUpperCase()}
+                </span>
+                <span className="text-zinc-400">
+                  MIDI:{r.eventsDelivered} · Pico:{dbLabel(r.lastPeak)}
+                </span>
+                <span className={r.lastPeak > 0.0005 ? 'text-emerald-400' : 'text-amber-300'}>
+                  {r.diagnosis}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {trace?.diagnosticSynthEnabled && (
+        <p className="text-[11px] text-amber-300 bg-amber-950/30 border border-amber-500/30 rounded px-2 py-1">
+          Aviso de diagnóstico: el sintetizador interno comprueba la cadena MIDI → Motor → Salida de forma independiente; su sonido no valida un plugin VST3 externo.
+        </p>
+      )}
+      {notice && <p className="text-[11px] text-cyan-300" role="status">{notice}</p>}
+      {trace?.lastEngineError && <p className="text-[11px] text-red-400" role="alert">Error motor: {trace.lastEngineError}</p>}
+    </div>
+  );
+}

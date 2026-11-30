@@ -8,6 +8,7 @@ import { smartEngineApi } from './smart-engine.mjs';
 import { vstHostApi } from './vst-host-api.mjs';
 import { signalCoreApi } from './signal-core-api.mjs';
 import { signalLiveApi } from './signal-live-api.mjs';
+import { attachSignalLiveWebSocket } from './signal-live-ws.mjs';
 import { hostVersion } from './vst-host.mjs';
 import { signalDevices, signalVersion } from './signal-core.mjs';
 import http from 'node:http';
@@ -248,7 +249,8 @@ async function handle(req,res){
  res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Content-Length':info.size,'Cache-Control':'no-cache'});
  if(req.method==='HEAD')res.end();else await pipeline(fs.createReadStream(file),res);
 }
-const server=http.createServer((req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'");handle(req,res).catch(e=>{if(!res.headersSent&&!res.destroyed)json(res,[400,413].includes(e.statusCode)?e.statusCode:500,{message:e.message});else res.destroy();});});
+const server=http.createServer((req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Security-Policy',`default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ws://localhost:${port} ws://127.0.0.1:${port}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`);handle(req,res).catch(e=>{if(!res.headersSent&&!res.destroyed)json(res,[400,413].includes(e.statusCode)?e.statusCode:500,{message:e.message});else res.destroy();});});
+attachSignalLiveWebSocket(server,{signalLive,port});
 server.on('error',e=>{console.error(e.code==='EADDRINUSE'?'El puerto '+port+' está ocupado. Cierra ATLAS o configura JMC_ATLAS_PORT; no se detuvo ningún proceso ajeno.':e.message);process.exitCode=1;});
 await cleanAtlasJobs(jobsRoot).catch(e=>console.warn('Limpieza temporal:',e.message));
 server.listen(port,'127.0.0.1',()=>{

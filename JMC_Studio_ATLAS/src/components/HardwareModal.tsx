@@ -5,6 +5,7 @@ import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
 import { StorageManagerPanel } from './StorageManagerPanel';
 import { StudioGuideContent } from './StudioGuideModal';
+import { SignalTracePanel } from './SignalTracePanel';
 import {
   Activity,
   AlertTriangle,
@@ -43,7 +44,7 @@ interface HardwareModalProps {
   onRunLatencyCalibration: () => Promise<PulseCalibrationResult | null>;
 }
 
-type HardwareTab = 'audio' | 'midi' | 'storage' | 'guide';
+type HardwareTab = 'audio' | 'midi' | 'trace' | 'storage' | 'guide';
 
 export function HardwareModal({
   open,
@@ -157,6 +158,7 @@ export function HardwareModal({
           {[
             { id: 'audio' as HardwareTab, label: 'Audio y Cámaras', icon: Mic },
             { id: 'midi' as HardwareTab, label: 'MIDI LIVE', icon: Music2 },
+            { id: 'trace' as HardwareTab, label: 'SIGNAL TRACE', icon: Activity },
             { id: 'storage' as HardwareTab, label: 'Almacenamiento', icon: HardDrive },
             { id: 'guide' as HardwareTab, label: 'Guía / Ayuda', icon: BookOpen },
           ].map((tab) => {
@@ -539,6 +541,7 @@ export function HardwareModal({
           <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
           </>}
           {activeTab === 'midi' && <MidiLivePanel />}
+          {activeTab === 'trace' && <SignalTracePanel />}
           {activeTab === 'storage' && <StorageManagerPanel />}
           {activeTab === 'guide' && <StudioGuideContent compact />}
         </div>
