@@ -94,7 +94,7 @@ async function waitForMainTarget(port, timeoutMs = 45000) {
             t.type === 'page' &&
             t.webSocketDebuggerUrl &&
             t.url &&
-            t.url.startsWith('http://127.0.0.1:')
+            (t.url.startsWith('http://127.0.0.1:') || t.url.startsWith('http://localhost:'))
         );
         if (page) return page;
       }
