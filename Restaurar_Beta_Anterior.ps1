@@ -1,33 +1,43 @@
-$ErrorActionPreference='Stop'
-Add-Type -AssemblyName System.Windows.Forms
+param([switch]$Silent,[switch]$RestoreProfile)
+$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $PSScriptRoot 'Snapshot.ps1')
+Initialize-AtlasDeploymentShell
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
-$lock=New-Object System.Threading.Mutex($false,'Local\JMCStudioAtlasSetup');$locked=$false;$moved=$false;$restored=$false;$oldCurrent=$null;$retired=$null
-try {
- try{$locked=$lock.WaitOne(0)}catch [System.Threading.AbandonedMutexException]{$locked=$true};if(!$locked){throw 'Hay otra operacion de ATLAS en curso.'}
+$base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas';$setupLogs=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas-SetupLogs';New-Item -ItemType Directory -Force $setupLogs|Out-Null
+$log=Join-Path $setupLogs ('rollback-'+[guid]::NewGuid().ToString('N')+'.log');Start-Transcript -Path $log|Out-Null
+$lock=New-Object System.Threading.Mutex($false,'Local\JMCStudioAtlasSetup');$locked=$false;$moved=$false;$restored=$false;$dataMoved=$false;$dataRestored=$false;$oldCurrent=$null;$retired=$null;$retiredData=$null;$stageData=$null;$linkState=@{}
+function AssertClosed([string]$target){$running=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {$_.Name -in @('electron.exe','node.exe','jmc-native-core.exe','ffmpeg.exe','ffprobe.exe') -and $_.CommandLine -and $_.CommandLine.IndexOf($target,[StringComparison]::OrdinalIgnoreCase) -ge 0});if($running.Count){throw 'Cierra JMC Studio y sus procesos antes de restaurar.'}}
+function SetRegistry($obj){New-Item -Path $reg -Force|Out-Null;foreach($k in @('DisplayName','DisplayVersion','Publisher','InstallLocation','DisplayIcon','UninstallString','NoModify','NoRepair')){if($null -ne $obj.$k){$kind=if($k -in @('NoModify','NoRepair')){'DWord'}else{'String'};New-ItemProperty -LiteralPath $reg -Name $k -Value $obj.$k -PropertyType $kind -Force|Out-Null}else{Remove-ItemProperty -LiteralPath $reg -Name $k -ErrorAction SilentlyContinue}}}
+try{
+ try{$locked=$lock.WaitOne(0)}catch [System.Threading.AbandonedMutexException]{$locked=$true};if(!$locked){throw 'Hay otra operacion ATLAS.'}
  $info=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'restore.json') -Raw|ConvertFrom-Json
- $target=[IO.Path]::GetFullPath([string]$info.target).TrimEnd('\');$previous=Join-Path $PSScriptRoot 'program'
- $marker=Get-Content -LiteralPath (Join-Path $previous '.atlas-installed.json') -Raw|ConvertFrom-Json
- if($marker.app -ne 'JMCStudioAtlas' -or $marker.path -ine $target -or $info.previous -ine $previous -or ((Get-Item -LiteralPath $previous).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Respaldo invalido; no se modifico nada.'}
- if(Test-Path -LiteralPath $target){
-  $current=Get-Content -LiteralPath (Join-Path $target '.atlas-installed.json') -Raw|ConvertFrom-Json
-  if($current.app -ne 'JMCStudioAtlas' -or $current.path -ine $target -or ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Destino no reconocido. No se modifico nada.'}
+ $target=[IO.Path]::GetFullPath([string]$info.target).TrimEnd('\');$previous=Join-Path $PSScriptRoot 'program';$snapshot=Join-Path $PSScriptRoot 'data-snapshot'
+ $oldCurrent=Get-ItemProperty -LiteralPath $reg
+ foreach($folder in @($target,$previous,$base,$snapshot)){if(!(Test-Path -LiteralPath $folder -PathType Container) -or ((Get-Item -LiteralPath $folder).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Ruta de restauracion invalida.'}}
+ $prior=Get-Content -LiteralPath (Join-Path $previous '.atlas-installed.json') -Raw|ConvertFrom-Json;$current=Get-Content -LiteralPath (Join-Path $target '.atlas-installed.json') -Raw|ConvertFrom-Json
+ if($prior.app -ne 'JMCStudioAtlas' -or $current.app -ne 'JMCStudioAtlas' -or $prior.path -ine $target -or $current.path -ine $target -or $oldCurrent.InstallLocation -ine $target -or $info.previous -ine $previous){throw 'Registro de restauracion inconsistente.'}
+ AssertClosed $target;Assert-AtlasSnapshot $previous (Join-Path $PSScriptRoot 'program.sha256');Assert-AtlasSnapshot $snapshot (Join-Path $PSScriptRoot 'data-snapshot.sha256')
+ if(!$Silent){
+  if([System.Windows.Forms.MessageBox]::Show('Restaurar programa anterior? Se conserva el programa actual por separado.','JMC Studio - rollback','YesNo','Question') -ne 'Yes'){exit 0}
+  if(!$RestoreProfile){$RestoreProfile=[System.Windows.Forms.MessageBox]::Show('Restaurar tambien el perfil completo anterior? SI: se apartara el perfil actual (incluidos proyectos recientes) sin borrarlo. NO: se conserva el perfil actual.','Restauracion de datos','YesNo','Warning') -eq 'Yes'}
  }
- if(Test-Path $reg){$oldCurrent=Get-ItemProperty -LiteralPath $reg;if($oldCurrent.InstallLocation -ine $target){throw 'La instalacion registrada corresponde a otra ruta.'}}
- $running=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {$_.Name -in @('electron.exe','node.exe','jmc-native-core.exe') -and $_.CommandLine -and ($_.CommandLine.IndexOf((Join-Path $target 'desktop'),[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf((Join-Path $target 'server\studio.mjs'),[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf((Join-Path $target 'native\bin'),[StringComparison]::OrdinalIgnoreCase) -ge 0)})
- if($running.Count){throw 'Cierra JMC Studio antes de restaurar.'}
- if([System.Windows.Forms.MessageBox]::Show("Restaurar programa anterior en:`n$target`n`nEl perfil actual y los proyectos NO se sobrescriben. Se conserva tambien la copia de la version nueva.",'JMC Studio - Restauracion',[System.Windows.Forms.MessageBoxButtons]::YesNo) -ne [System.Windows.Forms.DialogResult]::Yes){exit 0}
- $retired=Join-Path $PSScriptRoot ('programa-posterior-'+[guid]::NewGuid().ToString('N'))
- if(Test-Path -LiteralPath $target){Move-Item -LiteralPath $target -Destination $retired;$moved=$true}
+ $suffix=[guid]::NewGuid().ToString('N');$retired=Join-Path $PSScriptRoot ('programa-posterior-'+$suffix)
+ $ws=New-Object -ComObject WScript.Shell;foreach($where in @('Desktop','Programs')){$f=Join-Path ($ws.SpecialFolders.Item($where)) 'JMC Studio ATLAS.lnk';if(Test-Path -LiteralPath $f){$lnk=$ws.CreateShortcut($f);if($lnk.Description -notlike 'JMC Studio ATLAS*'){throw 'Acceso directo ajeno.'};$linkState[$f]=[IO.File]::ReadAllBytes($f)}else{$linkState[$f]=$null}}
+ if($RestoreProfile){$stageData=Join-Path $env:LOCALAPPDATA ('.atlas-restore-data-'+$suffix);New-Item -ItemType Directory $stageData|Out-Null;Copy-AtlasSnapshot $snapshot $stageData (Join-Path $PSScriptRoot ('restored-data-'+$suffix+'.sha256'));$retiredData=Join-Path $env:LOCALAPPDATA ('JMCStudioAtlas-post-rollback-'+$suffix)}
+ AssertClosed $target
+ Move-Item -LiteralPath $target -Destination $retired;$moved=$true
  Move-Item -LiteralPath $previous -Destination $target;$restored=$true
- New-Item -Path $reg -Force|Out-Null
- foreach($p in $info.registry.PSObject.Properties){$kind=if($p.Name -in @('NoModify','NoRepair')){'DWord'}else{'String'};New-ItemProperty -LiteralPath $reg -Name $p.Name -Value $p.Value -PropertyType $kind -Force|Out-Null}
- $shell=New-Object -ComObject WScript.Shell
- foreach($folder in @($shell.SpecialFolders.Item('Desktop'),$shell.SpecialFolders.Item('Programs'))){$file=Join-Path $folder 'JMC Studio ATLAS.lnk';if(Test-Path -LiteralPath $file){$lnk=$shell.CreateShortcut($file);if($lnk.Arguments.Trim('"') -ieq (Join-Path $target 'desktop')){$lnk.Description=[string]$info.registry.DisplayName;$lnk.IconLocation=[string]$info.registry.DisplayIcon+',0';$lnk.Save()}}}
- [void][System.Windows.Forms.MessageBox]::Show('Programa anterior restaurado. Los datos actuales no se sobrescribieron. La instantanea anterior sigue en data-snapshot.','JMC Studio')
- exit 0
+ if($RestoreProfile){Move-Item -LiteralPath $base -Destination $retiredData;$dataMoved=$true;Move-Item -LiteralPath $stageData -Destination $base;$dataRestored=$true}
+ SetRegistry $info.registry
+ foreach($where in @('Desktop','Programs')){$f=Join-Path ($ws.SpecialFolders.Item($where)) 'JMC Studio ATLAS.lnk';$saved=Join-Path (Join-Path $PSScriptRoot 'shortcuts') ($where+'.lnk');if(Test-Path -LiteralPath $saved){Copy-Item -LiteralPath $saved -Destination $f -Force}elseif(Test-Path -LiteralPath $f){Remove-Item -LiteralPath $f -Force}}
+ Write-Host "Rollback programa OK: $target. Posterior: $retired. Datos posteriores: $retiredData"
+ if(!$Silent){[void][System.Windows.Forms.MessageBox]::Show("Programa anterior restaurado. Datos posteriores conservados en: $retiredData`nLog: $log",'ATLAS')};exit 0
 }catch{
- if($restored -and (Test-Path -LiteralPath $target) -and !(Test-Path -LiteralPath $previous)){Move-Item -LiteralPath $target -Destination $previous -ErrorAction SilentlyContinue}
- if($moved -and !(Test-Path -LiteralPath $target)){Move-Item -LiteralPath $retired -Destination $target -ErrorAction SilentlyContinue}
- if($oldCurrent){foreach($k in @('DisplayName','DisplayVersion','Publisher','InstallLocation','DisplayIcon','UninstallString','NoModify','NoRepair')){if($null -ne $oldCurrent.$k){Set-ItemProperty -LiteralPath $reg -Name $k -Value $oldCurrent.$k -ErrorAction SilentlyContinue}}}
- [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'Restauracion no completada');exit 1
-}finally{if($locked){$lock.ReleaseMutex()};$lock.Dispose()}
+ Write-Host ($_|Out-String)
+ # Reverse incomplete operation; retain all copies, never delete either profile.
+ if($dataRestored -and (Test-Path $base)){Move-Item -LiteralPath $base -Destination ($stageData+'-failed') -ErrorAction Continue};if($dataMoved -and !(Test-Path $base)){Move-Item -LiteralPath $retiredData -Destination $base -ErrorAction Continue}
+ if($restored -and (Test-Path $target) -and !(Test-Path $previous)){Move-Item -LiteralPath $target -Destination $previous -ErrorAction Continue};if($moved -and !(Test-Path $target)){Move-Item -LiteralPath $retired -Destination $target -ErrorAction Continue}
+ if($oldCurrent){try{SetRegistry $oldCurrent}catch{Write-Host ($_|Out-String)}}
+ foreach($f in $linkState.Keys){try{if($null -eq $linkState[$f]){if(Test-Path $f){Remove-Item -LiteralPath $f -Force}}else{[IO.File]::WriteAllBytes($f,$linkState[$f])}}catch{Write-Host ($_|Out-String)}}
+ if(!$Silent){[void][System.Windows.Forms.MessageBox]::Show("Restauracion fallida. Revisa $log",'ATLAS')};exit 1
+}finally{if($locked){$lock.ReleaseMutex()};$lock.Dispose();Stop-Transcript|Out-Null}

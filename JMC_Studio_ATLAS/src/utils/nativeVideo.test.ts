@@ -6,3 +6,25 @@ test('native float WAV keeps stereo PCM samples without normalizing or quantizin
 
 import {sourceFramePlans} from './nativeVideo';
 test('native render maps moved segments to ordered output frames and original source times',()=>{const t={id:0,startSec:0,durationSec:3,mix:{syncOffsetMs:0,videoAdvanceMs:0},trimStartSec:0,audioBuffer:{},clipRegions:[{start:1,end:2,timelineStart:0,fadeIn:0,fadeOut:0},{start:0,end:1,timelineStart:2,fadeIn:0,fadeOut:0}]} as TrackState;assert.deepEqual(sourceFramePlans(t,0,30,90),[{first:0,end:30,offset:1},{first:60,end:90,offset:0}]);assert.deepEqual(sourceFramePlans(t,2.5,30,15),[{first:0,end:15,offset:.5}]);});
+
+import {velocityPlan} from './nativeVideo';
+import {compositionTiles} from './exportComposition';
+import {createInitialTracks,createDefaultExportVisual,type GridTemplate} from '../types/studio';
+test('VELOCITY uses production geometry for all seven templates and orientations, including logo and interval',()=>{
+ const visual={...createDefaultExportVisual(),showLogo:true,layout:'original' as const};
+ for(const [w,h,aspect] of [[1920,1080,'16:9'],[1080,1920,'9:16']] as const)for(const n of [1,2,3,4,5,6,8] as GridTemplate[]){
+  const tracks=createInitialTracks().slice(0,n).map(t=>({...t,videoUrl:'blob:fixture',durationSec:3}));
+  const tiles=compositionTiles(tracks,n,aspect,w,h,visual),plan=velocityPlan(tiles,visual,w,h,1,30,30);
+  assert.ok(plan,'Missing fast route: '+n+' '+aspect);assert.equal(plan.tiles.length,n);assert.equal(plan.logo,true);
+  assert.deepEqual(plan.tiles.map(({x,y,width,height})=>({x,y,width,height})),tiles.map(({x,y,width,height})=>({x,y,width,height})));
+ }
+});
+test('VELOCITY falls back for missing frames, edits, effects, labels and decorations',()=>{
+ const visual=createDefaultExportVisual(),track={...createInitialTracks()[0],videoUrl:'blob:fixture',durationSec:2};
+ const plan=(t:TrackState,v=visual,scope=0,count=30)=>velocityPlan(compositionTiles([t],1,'16:9',320,240,v),v,320,240,scope,30,count);
+ assert.ok(plan(track));assert.equal(plan(track,visual,1.5,30),null);
+ assert.equal(plan({...track,clipRegions:[{start:0,end:1,timelineStart:0,fadeIn:0,fadeOut:0}]}),null);
+ assert.equal(plan({...track,visualFx:{brightness:120} as TrackState['visualFx']}),null);
+ assert.equal(plan(track,{...visual,showTrackNames:true}),null);assert.equal(plan(track,{...visual,watermarkTitle:'title'}),null);
+ assert.equal(plan(track,{...visual,frameStyle:'outline'}),null);assert.equal(plan({...track,videoUrl:null}),null);
+});

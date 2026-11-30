@@ -14,3 +14,5 @@ function mockRecorder(mode:'ok'|'timeout'|'error'):{rec:any;stops:()=>number}{le
 test('warmup confirms start and stop without retaining data',async()=>{const {rec,stops}=mockRecorder('ok');await warmRecorder(rec,100);assert.equal(stops(),1);assert.equal(rec.ondataavailable,null);assert.equal(rec.state,'inactive');});
 test('warmup timeout stops encoder and rejects before count-in',async()=>{const {rec,stops}=mockRecorder('timeout');await assert.rejects(warmRecorder(rec,5),/preparación/);assert.equal(stops(),1);assert.equal(rec.state,'inactive');});
 test('warmup error cleans up',async()=>{const {rec,stops}=mockRecorder('error');await assert.rejects(warmRecorder(rec,100),/codificador/);assert.equal(stops(),1);});
+import {assertProjectSchema,PROJECT_SCHEMA_VERSION} from './projectStorage';
+test('legacy unversioned and current schema readable, future schema rejected',()=>{assert.equal(PROJECT_SCHEMA_VERSION,1);assert.doesNotThrow(()=>assertProjectSchema({}));assert.doesNotThrow(()=>assertProjectSchema({schemaVersion:1}));assert.throws(()=>assertProjectSchema({schemaVersion:2}),/incompatible/);assert.throws(()=>assertProjectSchema({schemaVersion:0}));});

@@ -21,4 +21,36 @@ test('FFmpeg integration: two sequential sources, exact CFR MP4, stereo audio, c
 });
 
 test('NVENC API mismatch is explicit and retains QSV fallback',async()=>{const error='Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0\nThe minimum required Nvidia driver for nvenc is 610.00 or newer';assert.match(encoderFailure('nvenc',error),/13.1.*13.0.*610.00/);assert.deepEqual(encoderOptions('qsv'),['qsv','cpu']);const calls=[];const result=await chooseEncoder({ff:'primary'}, {...p,encoder:'nvenc'}, {cancelled:false},{compat:null,run:async (exe,args)=>{calls.push([exe,args[args.indexOf('-c:v')+1]]);if(args.includes('h264_nvenc'))throw Error(error);}});assert.equal(result.kind,'qsv');assert.equal(result.ff,'primary');assert.deepEqual(calls,[['primary','h264_nvenc'],['primary','h264_qsv']]);});
-test('NVENC alternate requires successful encoding before selection',async()=>{const run=async (exe,args)=>{if(exe==='primary'&&args.includes('h264_nvenc'))throw Error('Required: 13.1 Found: 13.0');};const r=await chooseEncoder({ff:'primary'},{...p,encoder:'auto'},{cancelled:false},{compat:'compat',run});assert.equal(r.kind,'nvenc');assert.equal(r.ff,'compat');assert.equal(r.compatibility,true);const fallback=await chooseEncoder({ff:'primary'},{...p,encoder:'auto'},{cancelled:false},{compat:'compat',run:async(exe,args)=>{if(args.includes('h264_nvenc'))throw Error('NVENC unavailable');}});assert.equal(fallback.kind,'qsv');assert.equal(fallback.ff,'primary');});
+test('NVENC alternate requires successful encoding before selection',async()=>{const calls=[];const run=async (exe,args)=>{calls.push(exe);if(exe==='primary'&&args.includes('h264_nvenc'))throw Error('Required: 13.1 Found: 13.0');};const r=await chooseEncoder({ff:'primary'},{...p,encoder:'auto'},{cancelled:false},{compat:'compat',run});assert.equal(r.kind,'nvenc');assert.equal(r.ff,'compat');assert.equal(r.compatibility,true);assert.deepEqual(calls,['compat']);assert.deepEqual(r.attempts,[]);const fallback=await chooseEncoder({ff:'primary'},{...p,encoder:'auto'},{cancelled:false},{compat:'compat',run:async(exe,args)=>{if(args.includes('h264_nvenc'))throw Error('NVENC unavailable');}});assert.equal(fallback.kind,'qsv');assert.equal(fallback.ff,'primary');});
+import {traceProcess} from '../server/render-telemetry.mjs';
+test('persistent trace retains stdout, full stderr, command and real exit code',async()=>{const dir=await mkdtemp(path.join(tmpdir(),'atlas-trace-'));const old=process.env.JMC_RENDER_LOG_DIR;process.env.JMC_RENDER_LOG_DIR=dir;try{const t=traceProcess('fixture',['-x'],{jobId:'test'});const long='E'.repeat(20000);t.write('stderr',Buffer.from(long));t.write('stdout',Buffer.from('result'));await t.finish(42,null,'fixture failure');const entries=(await readFile(t.file,'utf8')).trim().split('\n').map(JSON.parse);assert.equal(entries[0].exe,'fixture');assert.deepEqual(entries[0].args,['-x']);assert.equal(entries[1].text,long);assert.equal(entries[2].text,'result');assert.equal(entries.at(-1).code,42);}finally{if(old===undefined)delete process.env.JMC_RENDER_LOG_DIR;else process.env.JMC_RENDER_LOG_DIR=old;await rm(dir,{recursive:true,force:true});}});
+
+import {velocitySpec} from '../server/native-render.mjs';
+test('VELOCITY resolves server-owned source IDs, ignoring client paths and offsets',()=>{
+ const job={p,kind:'cpu',audio:'master.wav',sources:new Map([['0',{file:'server-owned.media',offset:.25,count:p.count,read:0}]])};
+ const body={background:'#090a0c',radius:0,logo:false,tiles:[{id:0,x:0,y:0,width:320,height:240,fit:'cover',zoom:1,mirrored:false,file:'client-path',offset:999}]};
+ const s=velocitySpec(job,body);assert.equal(s.tiles[0].file,'server-owned.media');assert.equal(s.tiles[0].offset,.25);
+ assert.throws(()=>velocitySpec(job,{...body,tiles:[{...body.tiles[0],id:1}]}));assert.throws(()=>velocitySpec(job,{...body,tiles:[{...body.tiles[0],x:1}]}));
+ assert.throws(()=>velocitySpec({...job,kind:'amf'},body));assert.throws(()=>velocitySpec({...job,sources:new Map([['0',{file:'x',offset:0,count:1,read:0}]])},body));
+});
+test('VELOCITY API: direct CPU MP4, malformed request rejection, download and cleanup',{skip:!available,timeout:120000},async()=>{
+ const root=await mkdtemp(path.join(tmpdir(),'atlas-velocity-api-')),api=nativeRenderApi(path.join(root,'jobs'));
+ const server=http.createServer((req,res)=>api.handle(req,res,new URL(req.url,'http://localhost')).catch(e=>{res.writeHead(e.statusCode||500,{'Content-Type':'application/json'});res.end(JSON.stringify({message:e.message}));}));
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));const url='http://127.0.0.1:'+server.address().port+'/api/native-render';let id;
+ const call=async(s='',method='GET',body)=>{const r=await fetch(url+s,{method,body});if(!r.ok)throw Error(await r.text());return r;};
+ const run=args=>{const x=spawnSync(process.env.JMC_FFMPEG||'ffmpeg',['-v','error','-y',...args],{encoding:'utf8',timeout:30000});assert.equal(x.status,0,x.stderr);};
+ try{
+  const source=path.join(root,'source.mp4'),wav=path.join(root,'master.wav');
+  run(['-f','lavfi','-i','testsrc2=size=320x240:rate=30','-t','3','-c:v','libx264','-threads','2',source]);
+  run(['-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','1','-ac','2','-c:a','pcm_f32le',wav]);
+  const config={...p,count:30};id=(await (await call('','POST',JSON.stringify(config))).json()).id;const base='/'+id;
+  await call(base+'/source/0?w=320&h=240&count=30&offset=0.5','PUT',await readFile(source));await call(base+'/audio','PUT',await readFile(wav));
+  const spec={background:'#090a0c',radius:6,logo:true,tiles:[{id:0,x:8,y:8,width:304,height:224,fit:'cover',zoom:1,mirrored:true}]};
+  await assert.rejects(call(base+'/velocity','POST',JSON.stringify({...spec,tiles:[{...spec.tiles[0],id:9}]})));
+  assert.equal((await (await call(base+'/velocity','POST',JSON.stringify(spec))).json()).state,'running');
+  let state;for(let i=0;i<120;i++){state=await (await call(base+'/velocity')).json();if(state.state!=='running')break;await new Promise(r=>setTimeout(r,250));}
+  assert.equal(state?.state,'done',JSON.stringify(state));assert.equal(state.result.route,'velocity');assert.equal(state.result.frames,30);
+  assert.ok((await (await call(base+'/download')).arrayBuffer()).byteLength>1000);
+  await assert.rejects(call(base+'/frames/0?start=0&count=1'));await call(base,'DELETE');id=null;assert.equal(api.active(),false);
+ }finally{if(id)await call('/'+id,'DELETE').catch(()=>{});await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
+});
