@@ -257,11 +257,13 @@ try {
   );
   if (scanInfo.hasFault) throw new Error('QA Fault plugin leaked into PluginBrowserDrawer!');
 
-  // Insert a JMC DSP effect + ChannelFX VST3 into Track 1 from the single browser
+  // Insert a VST3 ChannelFX + JMC DSP Parametric EQ into Track 1 from the single browser
   await cdp.eval(`(() => {
     const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
-    const vstBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.includes('ChannelFX') || b.getAttribute('title')?.includes('ChannelFX'));
-    vstBtn?.click();
+    const row = [...drawer.querySelectorAll('div')].find(d => d.textContent?.includes('ChannelFX') && [...d.children].some(c => c.querySelector?.('button')));
+    const plusBtn = row ? [...row.querySelectorAll('button')].find(b => b.textContent?.trim() === '+') : null;
+    if (!plusBtn) throw new Error('Botón + de ChannelFX no encontrado en navegador');
+    plusBtn.click();
     return true;
   })()`);
   await waitUntil(
@@ -282,8 +284,10 @@ try {
   );
   await cdp.eval(`(() => {
     const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
-    const eqBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.includes('Parametric'));
-    eqBtn?.click();
+    const row = [...drawer.querySelectorAll('div')].find(d => d.textContent?.includes('Parametric') && d.querySelector('button'));
+    const plusBtn = row ? [...row.querySelectorAll('button')].find(b => b.textContent?.trim() === '+') : null;
+    if (!plusBtn) throw new Error('Botón + de Parametric EQ no encontrado en navegador');
+    plusBtn.click();
     return true;
   })()`);
   await waitUntil(
