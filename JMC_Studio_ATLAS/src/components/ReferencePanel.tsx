@@ -3,6 +3,7 @@ import * as React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import type { TrackState } from '../types/studio';
 import { wavBlob } from '../utils/reference';
+import { SmartEnginePanel } from './SmartEnginePanel';
 
 interface Props {
  guide?: TrackState; rhythmGuide?: TrackState; backing:TrackState[]; free: number; time: number; bpm:number;
@@ -93,6 +94,7 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
     <button className="jmc-smart-action" disabled={(heavy&&!consent)||guide.durationSec>300} onClick={()=>void run(separate)}>Iniciar separación local · {selected.count} pistas</button>
     {guide.durationSec>300&&<p>Usa una canción de hasta cinco minutos.</p>}</div></>}
   </fieldset>
+  <SmartEnginePanel guide={guide} bpm={bpm} disabled={busy||locked}/>
   <p role="status" aria-live="polite">{message}</p>
  </section>;
 }

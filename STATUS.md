@@ -1,8 +1,9 @@
 # JMC Studio ATLAS 3.2.0 — Estado de Ingeniería y Continuidad (`STATUS.md`)
 
 - **Rama activa**: `engineering/atlas-native-complete` (protegiendo `main`, `baseline-3.0.1` y `audit/3.1.0`).
-- **Versión consolidada**: `3.2.0` (semántica unificada en `package.json`, `desktop/main.cjs`, `server/studio.mjs`, `index.html`, instalador `JMC_Studio_ATLAS_3.2.0_Setup.exe`).
-- **Estado de certificación de publicación**: **NO-GO (Hardware Físico Pendiente)** — Todo el software, compilación nativa C++17/Go/TypeScript y pruebas automatizadas en VM Linux + CI Windows x64 están implementados y verificados; los hitos que exigen hardware físico real del propietario (GPU NVIDIA GTX 1050 3 GB NVENC 1080p60 y Behringer UMC1820 ASIO/WASAPI multicanal físico) quedan honestamente marcados como pendientes de validación física.
+- **Versión consolidada**: `3.2.0` (candidato de ingeniería; la última instalación física verificada del propietario es `3.0.1` + reparación NVENC).
+- **Trazabilidad detallada**: ver [INTEGRATION_TRACEABILITY.md](./INTEGRATION_TRACEABILITY.md) y [HANDOFF.md](./HANDOFF.md) (separando estado *Aislado*, *Integrado UI/API*, *E2E aprobado*, *CI Windows aprobado* y *Hardware físico pendiente*).
+- **Estado de certificación de publicación**: **NO-GO (Hardware Físico Pendiente)** — Todos los hallazgos de auditoría **F01–F10** (`I0–I10`) están cerrados con integración UI/API y pruebas E2E reales (`155/155` pruebas Node.js, 0 fallos, 0 omitidas), pero la validación física en HP Pavilion Gaming 15 (GTX 1050 3 GB + Behringer UMC1820) sigue pendiente.
 
 ## 1. Completado y Verificado (P0–P10 Software & CI)
 

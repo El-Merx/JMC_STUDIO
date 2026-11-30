@@ -146,6 +146,14 @@ export async function saveProjectToDb(record:SavedProjectRecord):Promise<void> {
     tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Guardado cancelado.'));
     try{tx.objectStore(STORE_NAME).put({...record,schemaVersion:PROJECT_SCHEMA_VERSION});tx.objectStore(META_STORE).put(summarizeProject(record));}catch(e){tx.abort();reject(e);}
   });}finally{db.close();}
+  // Non-destructive SQLite mirror (metadata + track settings without inline Blobs) when local server is available
+  if (typeof fetch === 'function') {
+    const mirror = {
+      ...record,
+      tracks: (record.tracks ?? []).map(({ blob: _b, pcm: _p, ...rest }) => rest),
+    };
+    void import('./storageClient').then(({ saveSqliteProject }) => saveSqliteProject(mirror)).catch(() => {});
+  }
 }
 
 export async function loadProjectFromDb(id: string): Promise<SavedProjectRecord | null> {

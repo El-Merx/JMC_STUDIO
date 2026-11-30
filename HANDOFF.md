@@ -1,12 +1,14 @@
 # HANDOFF — JMC Studio ATLAS 3.2.0 (`engineering/atlas-native-complete`)
 
 - **Rama**: `engineering/atlas-native-complete` (protegidas: `main`=`6c5fec6`, `baseline-3.0.1`=`6c5fec6`, `audit/3.1.0`=`e50e256`)
-- **Último CI Windows x64 verde**: run `46415492781` (commit `ad5ae10`, 154/154 tests, 0 fallos, 0 omitidas)
-- **Bloque actual en curso**: Cierre de brechas de integración E2E **F01–F10** (`I0–I10`):
-  - [x] **I0 / F10**: Splash 15 s restaurado (`SPLASH_MS=15000`, configurable vía `JMC_SPLASH_MS`), `INTEGRATION_TRACEABILITY.md` y `HANDOFF.md` creados.
-  - [ ] **I3 / F01, F04**: Contrato completo de instancias VST3/VSTi en `studio.mjs` + `vstHostClient.ts` + `SignalHostPanel.tsx` en `MixerPanel.tsx` + E2E.
-  - [ ] **I2 / F02**: Conectar `signalDspRack.ts`, `signalRoutingGraph.ts`, `lufsCorrelationMeter.ts` y `offlineMixRenderer.ts` en `StudioAudioEngine.ts` + `SignalFxRackPanel.tsx` en `MixerPanel.tsx` + E2E.
-  - [ ] **I1 / F03**: Rutas completas de grabación multicanal nativa en `studio.mjs` + `signalCoreClient.ts` + `HardwareModal.tsx` + E2E.
-  - [ ] **I4 / F06**: Conectar `storageClient.ts` en `projectStorage.ts` + `ProjectsModal.tsx` + migración 3.0.1/3.1.0 E2E.
-  - [ ] **I5, I6, I7 / F05, F07, F08**: `velocityPlan` con paridad Visual FX/AMF en `nativeVideo.ts`, `SmartEnginePanel.tsx` + `PianoRollStudio.tsx`, `ClipTools.tsx` (trim bidireccional, crossfade, gain, normalize, nudge, Undo/Redo), System Center consentido.
-  - [ ] **I9, I10**: Batería E2E completa + CI Windows x64 verde + actualización final de documentación.
+- **Estado de hallazgos F01–F10**:
+  - [x] **F01 / F04 (I3)**: `MixerPanel.tsx` reemplaza el inventario pasivo por `SignalHostPanel.tsx` conectado a `server/vst-host-api.mjs` (`/api/vst3/instances/*`, allowlist estricta, filtro QA fault, render WAV/MIDI + PDC + bypass + estado base64). Validado en `tests/e2e-full-integration.test.mjs`.
+  - [x] **F02 (I2)**: `StudioAudioEngine.ts` integra `renderOfflineSignalMix` (`offlineMixRenderer.ts` + 20 FX `signalDspRack.ts` + `signalRoutingGraph.ts` + `lufsCorrelationMeter.ts`) dentro de `captureMasterPcm`, y `MixerPanel.tsx` monta `SignalFxRackPanel.tsx`.
+  - [x] **F03 (I1)**: `server/signal-core-api.mjs` expone ciclo completo `/api/signal/record/start|status|stop|channel|DELETE` + `NativeSignalDevicesPanel.tsx` en `HardwareModal.tsx`. Validado E2E en `tests/e2e-full-integration.test.mjs`.
+  - [x] **F05 (I6)**: `nativeVideo.ts` añade `isVelocityCompatibleFx()`, AMF, 4K (`3840`) y 3600 s con fallback limpio a Canvas para efectos no equivalentes.
+  - [x] **F06 (I4)**: `projectStorage.ts` sincroniza metadatos a SQLite (`storageClient.ts`) sin destruir IndexedDB; migración 3.0.1 -> SQLite -> `.jmcp` round-trip validada en `tests/e2e-full-integration.test.mjs`.
+  - [x] **F07 (I5)**: `SmartEnginePanel.tsx` montado en `ReferencePanel.tsx` (Key/Chords/Structure, Audio-to-MIDI mono/poly/drums -> `.mid`, Wiener Denoise, Model Manager SHA-256).
+  - [x] **F08 (I7)**: `SystemCenter.tsx` separa diagnóstico de solo lectura de `"Aplicar perfil recomendado"` con consentimiento explícito.
+  - [x] **F09**: `STATUS.md` e `INTEGRATION_TRACEABILITY.md` separan implementación aislada, integración UI/API, E2E, CI Windows y hardware físico pendiente (**NO-GO**).
+  - [x] **F10 (I0)**: `desktop/main.cjs` restaura `SPLASH_MS=15000` (configurable vía `JMC_SPLASH_MS`), validado en `tests/startup.test.cjs`.
+- **Pendiente físico (NO-GO)**: GTX 1050 3 GB NVENC 1080p60 benchmark, Behringer UMC1820 ASIO/WASAPI físico, GUI Win32 VST3 comercial externa, firma Authenticode.
