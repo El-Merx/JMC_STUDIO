@@ -157,34 +157,40 @@ try {
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
 
-  // 1. Verify Home screen + PROJECT REVOLUTION ATLAS WORKSPACE modular shell (Browser + Inspector + Bottom Dock)
+  // 1. Verify Home screen + ATLAS 3.4.0 WORKSPACE RECOVERY clean defaults (0px docks on Home, full Hero & Actions visible)
   const homeInfo = await waitUntil(
     cdp,
     `(() => {
       const h1 = document.querySelector('#atlas-home-title');
       const shell = document.querySelector('[data-testid="atlas-workspace-shell"]');
-      const browser = document.querySelector('[data-testid="atlas-browser-dock"]');
-      const inspector = document.querySelector('[data-testid="atlas-smart-inspector"]');
-      const dock = document.querySelector('[data-testid="atlas-bottom-dock"]');
-      if (!h1 || !shell || !browser || !inspector || !dock) return null;
+      const home = document.querySelector('.atlas-home');
+      if (!h1 || !shell || !home) return null;
+      const rect = home.getBoundingClientRect();
       return {
         title: h1.textContent?.trim(),
         hero: document.querySelector('.atlas-home-hero small')?.textContent?.trim(),
-        hasShell: true,
-        hasBrowser: true,
-        hasInspector: true,
-        hasBottomDock: true,
+        homeWidth: Math.round(rect.width),
+        homeHeight: Math.round(rect.height),
+        browserOpen: Boolean(document.querySelector('[data-testid="atlas-browser-dock"]')),
+        inspectorOpen: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
+        dockOpen: Boolean(document.querySelector('[data-testid="atlas-bottom-dock"]')),
       };
     })()`,
-    'Home screen & ATLAS WORKSPACE modular shell'
+    'Home screen & ATLAS 3.4.0 clean workspace'
   );
-  recordStep('home_render_revolution_shell', homeInfo);
+  if (homeInfo.browserOpen || homeInfo.inspectorOpen || homeInfo.dockOpen || homeInfo.homeHeight < 300) {
+    throw new Error('3.4.0 Home layout regression detected: ' + JSON.stringify(homeInfo));
+  }
+  recordStep('home_render_clean_340', homeInfo);
+  const homeCleanShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-home.png'), Buffer.from(homeCleanShot.data, 'base64'));
 
   // 1b. Open Bottom Dock -> SIGNAL TRACE, verify live WebSocket PCM output sink & non-zero masterPeak with transport STOPPED (RT-01)
   await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-dock"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-trace-panel"]'))`, 'SIGNAL TRACE panel in Bottom Dock');
-  const homeShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e-revolution-home.png'), Buffer.from(homeShot.data, 'base64'));
+  const homeDockShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e-revolution-home.png'), Buffer.from(homeDockShot.data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-dock-trace.png'), Buffer.from(homeDockShot.data, 'base64'));
 
   const rtSinkCheck = await cdp.eval(`(async () => {
     const H = { 'x-jmc-studio': '1', 'Content-Type': 'application/json' };
@@ -205,6 +211,65 @@ try {
   recordStep('signal_realtime_pcm_sink_rt01', rtSinkCheck);
   // Collapse bottom dock so subsequent views have full vertical height
   await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-dock"]')?.click(); true;`);
+  await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-bottom-dock"]')`, 'Bottom dock closed cleanly (0px)');
+
+  // 1c. Verify Grabación, Edición (clean + horizontal side-by-side Browser/Inspector geometry!), Smart Session, and Exportación
+  await cdp.eval(`[...document.querySelectorAll('.jmc-workspace-tabs button')].find(b => b.textContent?.includes('Grabación'))?.click(); true;`);
+  const recordGeo = await waitUntil(cdp, `(() => {
+    const st = document.querySelector('.jmc-stage');
+    if (!st) return null;
+    const r = st.getBoundingClientRect();
+    return { width: Math.round(r.width), height: Math.round(r.height), dupInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')) };
+  })()`, 'Grabación stage geometry');
+  if (recordGeo.width < 450 || recordGeo.height < 220 || recordGeo.dupInspector) {
+    throw new Error('Grabación layout regression: ' + JSON.stringify(recordGeo));
+  }
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  await cdp.eval(`[...document.querySelectorAll('.jmc-workspace-tabs button')].find(b => b.textContent?.includes('Edición'))?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('.jmc-editor-workspace'))`, 'Edición workspace');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-edit-clean.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // Open Browser + Inspector in Edición and prove mathematically they sit HORIZONTALLY side-by-side (never stacked vertically!)
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]')?.click(); document.querySelector('[data-testid="toggle-atlas-inspector"]')?.click(); true;`);
+  const editDockGeo = await waitUntil(cdp, `(() => {
+    const b = document.querySelector('[data-testid="atlas-browser-dock"]');
+    const m = document.querySelector('[data-testid="atlas-shell-main"]');
+    const i = document.querySelector('[data-testid="atlas-smart-inspector"]');
+    if (!b || !m) return null;
+    const br = b.getBoundingClientRect();
+    const mr = m.getBoundingClientRect();
+    const ir = i ? i.getBoundingClientRect() : null;
+    return {
+      viewportW: window.innerWidth,
+      browserLeft: Math.round(br.left), browserRight: Math.round(br.right), browserTop: Math.round(br.top),
+      mainLeft: Math.round(mr.left), mainRight: Math.round(mr.right), mainTop: Math.round(mr.top), mainWidth: Math.round(mr.width),
+      inspectorLeft: ir ? Math.round(ir.left) : null, inspectorTop: ir ? Math.round(ir.top) : null,
+    };
+  })()`, 'Edición horizontal side-by-side docks');
+  if (editDockGeo.browserRight > editDockGeo.mainLeft + 2 || Math.abs(editDockGeo.browserTop - editDockGeo.mainTop) > 4 || editDockGeo.mainWidth < 400) {
+    throw new Error('Horizontal side-by-side dock invariant violated: ' + JSON.stringify(editDockGeo));
+  }
+  if (editDockGeo.inspectorLeft !== null && (editDockGeo.mainRight > editDockGeo.inspectorLeft + 2 || Math.abs(editDockGeo.inspectorTop - editDockGeo.mainTop) > 4)) {
+    throw new Error('Right inspector horizontal invariant violated: ' + JSON.stringify(editDockGeo));
+  }
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-edit-docks.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`document.querySelector('[data-testid="reset-atlas-layout"]')?.click(); true;`);
+  await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-browser-dock"]') && !document.querySelector('[data-testid="atlas-smart-inspector"]')`, 'Reset layout restores clean Edición');
+
+  await cdp.eval(`[...document.querySelectorAll('.jmc-workspace-tabs button')].find(b => b.textContent?.includes('Smart Session'))?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('.jmc-smart-workspace'))`, 'Smart Session workspace');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-smart.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  await cdp.eval(`[...document.querySelectorAll('.jmc-workspace-tabs button')].find(b => b.textContent?.includes('Exportación'))?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('.jmc-export-workspace'))`, 'Exportación workspace');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-export.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  recordStep('workspace_recovery_geometry_340', { recordGeo, editDockGeo, allWorkspacesCaptured: true });
+
+  // Return to Home before opening HardwareModal
+  await cdp.eval(`[...document.querySelectorAll('.jmc-workspace-tabs button')].find(b => b.textContent?.includes('Inicio'))?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('#atlas-home-title'))`, 'Return to Home');
 
   // Enable QA synthetic option in UI without touching production code paths
   await cdp.eval(`window.__JMC_QA_MODE__ = true; true;`);
@@ -397,10 +462,24 @@ try {
   })()`);
   recordStep('vst3_native_gui_win32_handshake', guiCheck);
 
-  // Capture screenshot of the unified Mezcla console + browser + inspector before switching to Home
+  // Capture screenshot of the unified Mezcla console and assert zero global dock clutter
+  const mixGeo = await cdp.eval(`(() => {
+    const mixer = document.querySelector('.jmc-pro-mixer');
+    const mr = mixer ? mixer.getBoundingClientRect() : null;
+    return {
+      mixerHeight: mr ? Math.round(mr.height) : 0,
+      globalBrowser: Boolean(document.querySelector('[data-testid="atlas-browser-dock"]')),
+      globalInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
+      globalDock: Boolean(document.querySelector('[data-testid="atlas-bottom-dock"]')),
+    };
+  })()`);
+  if (mixGeo.globalBrowser || mixGeo.globalInspector || mixGeo.globalDock || mixGeo.mixerHeight < 320) {
+    throw new Error('Mezcla layout regression: ' + JSON.stringify(mixGeo));
+  }
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.png'), Buffer.from(shot.data, 'base64'));
-  recordStep('screenshot_captured', { file: 'electron-ui-e2e.png' });
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-340-mix.png'), Buffer.from(shot.data, 'base64'));
+  recordStep('screenshot_captured', { file: 'electron-ui-e2e.png', mixGeo });
 
   // 5. Save project via ProjectsModal (IndexedDB + SQLite WAL)
   await cdp.eval(`(() => {
@@ -418,7 +497,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.3.0');
+    setter.call(inp, 'E2E Electron 3.4.0');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -426,16 +505,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.3.0')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.4.0')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.3.0');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.4.0');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.3.0', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.4.0', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

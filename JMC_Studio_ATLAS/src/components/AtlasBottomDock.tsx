@@ -3,7 +3,7 @@
  * Collapsible bottom studio dock hosting live SIGNAL TRACE, quick Piano Roll access,
  * and quick Mixer strips without unmounting engines or leaving the active workspace.
  */
-import { Activity, ChevronDown, ChevronUp, Music2, SlidersHorizontal } from 'lucide-react';
+import { Activity, ChevronDown, Music2, SlidersHorizontal } from 'lucide-react';
 import type { TrackState } from '../types/studio';
 import { SignalTracePanel } from './SignalTracePanel';
 
@@ -32,16 +32,18 @@ export function AtlasBottomDock({
   onOpenFullMixer,
   onCreateInstrumentTrack,
 }: AtlasBottomDockProps) {
+  if (!open) return null;
+
   const midiTracks = tracks.filter((t) => t.isInstrumentTrack || t.midiClip);
 
   return (
     <section
       data-testid="atlas-bottom-dock"
       aria-label="Dock Modular Inferior ATLAS"
-      className="shrink-0 bg-[#0B0D12] border-t border-[#242A38] flex flex-col select-none"
+      className="atlas-dock-panel shrink-0 bg-[#0B0D12] border-t border-[#242A38] flex flex-col select-none"
     >
       {/* Dock Tab Bar */}
-      <div className="flex items-center justify-between px-3 h-8 bg-[#0F1219] border-b border-[#1D222E] text-[11px]">
+      <div className="flex items-center justify-between px-3 h-8 bg-[#0F1219] border-b border-[#1D222E] text-[11px] shrink-0">
         <div className="flex items-center gap-1">
           {[
             { id: 'trace' as BottomDockTab, label: 'SIGNAL TRACE', icon: Activity },
@@ -49,18 +51,15 @@ export function AtlasBottomDock({
             { id: 'mixer_quick' as BottomDockTab, label: 'Mezcla Rápida', icon: SlidersHorizontal },
           ].map((t) => {
             const Icon = t.icon;
-            const active = open && activeTab === t.id;
+            const active = activeTab === t.id;
             return (
               <button
                 key={t.id}
                 type="button"
                 data-testid={`dock-tab-${t.id}`}
                 onClick={() => {
-                  if (open && activeTab === t.id) onToggleOpen();
-                  else {
-                    onSelectTab(t.id);
-                    if (!open) onToggleOpen();
-                  }
+                  if (activeTab === t.id) onToggleOpen();
+                  else onSelectTab(t.id);
                 }}
                 className={`px-2.5 py-1 rounded text-[11px] font-semibold flex items-center gap-1.5 transition-colors ${
                   active
@@ -77,17 +76,17 @@ export function AtlasBottomDock({
         <button
           type="button"
           onClick={onToggleOpen}
-          aria-label={open ? 'Plegar Dock Inferior' : 'Expandir Dock Inferior'}
+          aria-label="Cerrar Dock Inferior"
+          title="Cerrar Dock Inferior"
           className="p-1 rounded text-zinc-400 hover:text-white hover:bg-[#191E2A]"
         >
-          {open ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
+          <ChevronDown className="w-4 h-4" />
         </button>
       </div>
 
       {/* Dock Content */}
-      {open && (
-        <div className="h-[220px] overflow-y-auto p-2.5 bg-[#0A0C10]">
-          {activeTab === 'trace' && <SignalTracePanel />}
+      <div className="overflow-y-auto p-2.5 bg-[#0A0C10] min-h-[150px] max-h-[clamp(160px,28vh,260px)]">
+        {activeTab === 'trace' && <SignalTracePanel />}
 
           {activeTab === 'midi' && (
             <div className="space-y-2 text-xs text-zinc-200">
@@ -163,8 +162,7 @@ export function AtlasBottomDock({
               </button>
             </div>
           )}
-        </div>
-      )}
+      </div>
     </section>
   );
 }

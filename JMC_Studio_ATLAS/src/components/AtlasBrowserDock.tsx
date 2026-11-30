@@ -6,7 +6,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
-  ChevronRight,
   FolderOpen,
   Grid,
   Layers,
@@ -118,28 +117,7 @@ export function AtlasBrowserDock({
     [q]
   );
 
-  if (!open) {
-    return (
-      <aside
-        data-testid="atlas-browser-dock"
-        aria-label="JMC Browser Universal (plegado)"
-        className="w-8 shrink-0 bg-[#0B0D12] border-r border-[#222733] flex flex-col items-center py-2 gap-2 select-none"
-      >
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          title="Expandir JMC Browser"
-          aria-label="Expandir JMC Browser"
-          className="p-1 rounded bg-[#161A24] hover:bg-jmc-accent hover:text-[#090A0C] text-zinc-300"
-        >
-          <ChevronRight className="w-4 h-4" />
-        </button>
-        <span className="text-[9px] font-display uppercase tracking-widest text-zinc-500 [writing-mode:vertical-rl] rotate-180 mt-2">
-          JMC BROWSER
-        </span>
-      </aside>
-    );
-  }
+  if (!open) return null;
 
   return (
     <aside

@@ -3,7 +3,7 @@
  * Adapts to the selected Track / MIDI Clip / VSTi Instrument / Camera Take and manipulates
  * the live session state directly without opening extra modals.
  */
-import { ChevronLeft, ChevronRight, Headphones, Music2, Sliders, Volume2 } from 'lucide-react';
+import { ChevronRight, Headphones, Music2, Sliders, Volume2 } from 'lucide-react';
 import type { ChannelMixSettings, MasterSettings, TrackState } from '../types/studio';
 import { formatFaderDb, formatPanLabel } from '../utils/audioMath';
 
@@ -30,28 +30,7 @@ export function AtlasSmartInspector({
   onOpenVstiGui,
   buildLabel,
 }: AtlasSmartInspectorProps) {
-  if (!open) {
-    return (
-      <aside
-        data-testid="atlas-smart-inspector"
-        aria-label="Smart Inspector Contextual (plegado)"
-        className="w-8 shrink-0 bg-[#0B0D12] border-l border-[#222733] flex flex-col items-center py-2 gap-2 select-none"
-      >
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          title="Expandir Smart Inspector"
-          aria-label="Expandir Smart Inspector"
-          className="p-1 rounded bg-[#161A24] hover:bg-jmc-accent hover:text-[#090A0C] text-zinc-300"
-        >
-          <ChevronLeft className="w-4 h-4" />
-        </button>
-        <span className="text-[9px] font-display uppercase tracking-widest text-zinc-500 [writing-mode:vertical-rl] mt-2">
-          INSPECTOR
-        </span>
-      </aside>
-    );
-  }
+  if (!open) return null;
 
   const monMode = track?.mix.monitorMode ?? (track?.mix.inputMonitorEnabled ? 'on' : 'off');
   const vsti = track?.mix.vstiInstrument;
