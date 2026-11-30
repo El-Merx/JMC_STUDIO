@@ -3,13 +3,17 @@ import {actualChannels} from "../utils/desktopU1.mjs";
 import {midiMeterAt,type MeterBeatGrid} from '../utils/tempoAnalysis';
 import {countInPhase} from '../utils/avAlign';
 import { jmcResolveFx, jmcApplyNativeFx, jmcCreatePeak, jmcGateTarget, jmcCreatePeakGuard, jmcApplyPeakGuard, jmcReadFxAnalysis, type NativeFxSettings } from './nativeFx';
+import { renderMixOffline } from './offlineMixRenderer';
+import type { SignalMeterSnapshot } from './lufsCorrelationMeter';
 import type {
   ChannelMixSettings,
   CountInState,
   InputChannelMode,
   MasterSettings,
   MetronomeSettings,
+  MixBusConfig,
   ReverbRoomType,
+  SignalDspSlot,
 } from '../types/studio';
 import {
   clamp,
@@ -978,6 +982,91 @@ export class StudioAudioEngine {
 
   // ==================== EXPORT SESSION (FRESH STREAM + SILENT KEEP-ALIVE) ====================
 
+  public lastSignalMeters: SignalMeterSnapshot | null = null;
+
+  /**
+   * Fast blockwise offline mix renderer using SIGNAL DSP (20 FX), SIGNAL ROUTING (Buses/Aux/Sidechain/PDC)
+   * and BS.1770-4 LUFS / True Peak / Correlation metering without playing through speakers at 1x realtime.
+   */
+  public async renderOfflineSignalMix(
+    tracks: import('../types/studio').TrackState[],
+    rangeStart: number,
+    duration: number,
+    opts?: {
+      buses?: readonly MixBusConfig[];
+      masterDsp?: readonly SignalDspSlot[];
+      masterVolume?: number;
+      signal?: AbortSignal;
+      progress?: (n: number) => void;
+    }
+  ): Promise<AudioBuffer> {
+    const ctx = await this.ensureContextAsync();
+    const sr = ctx.sampleRate;
+    const totalFrames = Math.max(1, Math.round(duration * sr));
+    if (totalFrames * 8 > 512 * 1024 * 1024) throw Error('Mezcla PCM supera 512 MiB. Exporta por fragmentos.');
+
+    const prepared: import('../types/studio').TrackState[] = [];
+    for (const t of tracks) {
+      opts?.signal?.throwIfAborted();
+      if (!t.videoUrl && !t.blob && !t.audioBuffer) { prepared.push(t); continue; }
+      const b = t.audioBuffer ?? (t.blob ? await this.decodeAudioBlob(t.blob) : null);
+      if (!b) throw Error('No se pudo preparar el audio de ' + t.name);
+      prepared.push({ ...t, audioBuffer: b });
+    }
+
+    const planned = sessionPlaybackPlan(prepared, rangeStart);
+    const offlineSources = planned
+      .filter((p) => p.buffer && p.plan?.shouldPlay)
+      .map(({ track, buffer, plan }) => {
+        const L = new Float32Array(totalFrames);
+        const R = new Float32Array(totalFrames);
+        const srcL = buffer!.getChannelData(0);
+        const srcR = buffer!.numberOfChannels > 1 ? buffer!.getChannelData(1) : srcL;
+        const dstOffset = Math.max(0, Math.round((plan!.delayBeforePlaySec ?? 0) * sr));
+        const srcOffset = Math.max(0, Math.round((plan!.mediaTimeSec ?? 0) * sr));
+        const copyLen = Math.max(0, Math.min(totalFrames - dstOffset, srcL.length - srcOffset));
+        if (copyLen > 0) {
+          L.set(srcL.subarray(srcOffset, srcOffset + copyLen), dstOffset);
+          R.set(srcR.subarray(srcOffset, srcOffset + copyLen), dstOffset);
+        }
+        return {
+          id: track.id,
+          name: track.name,
+          muted: track.mix.muted,
+          solo: track.mix.solo,
+          volume: faderToGain(track.mix.volume),
+          pan: track.mix.pan,
+          outputBusId: track.mix.busId || 'master',
+          auxSends: track.mix.auxSends ?? [],
+          dspSlots: track.mix.dspChain ?? [],
+          vstSlots: track.mix.vstInserts ?? [],
+          left: L,
+          right: R,
+        };
+      });
+
+    const rendered = renderMixOffline({
+      sampleRate: sr,
+      totalFrames,
+      tracks: offlineSources,
+      buses: opts?.buses ?? [],
+      masterDsp: opts?.masterDsp ?? [],
+      masterVolume: opts?.masterVolume ?? 1,
+      compensateMasterLatency: true,
+      onProgress: (f) => opts?.progress?.(Math.min(99, Math.round(f * 100))),
+    });
+
+    this.lastSignalMeters = rendered.meters;
+    const peakLin = Math.pow(10, Math.max(rendered.meters.peakLeftDb, rendered.meters.peakRightDb) / 20);
+    this.lastMasterExport = { peak: peakLin, overs: rendered.meters.clipping ? 1 : 0 };
+
+    const out = ctx.createBuffer(2, totalFrames, sr);
+    out.getChannelData(0).set(rendered.left);
+    out.getChannelData(1).set(rendered.right);
+    opts?.progress?.(100);
+    return out;
+  }
+
   /**
    * Creates a fresh MediaStreamAudioDestinationNode connected to `masterGain` plus
    * an inaudible -100 dB continuous audio carrier so Chromium's MediaRecorder muxer
@@ -985,6 +1074,16 @@ export class StudioAudioEngine {
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
+    // Use fast offline SIGNAL DSP / Routing renderer when any track has active SIGNAL DSP slots or custom bus routing
+    const usesSignalGraph = tracks.some(
+      (t) =>
+        (t.mix.dspChain?.some((s) => s.enabled) ?? false) ||
+        (t.mix.auxSends?.some((a) => a.enabled) ?? false) ||
+        Boolean(t.mix.busId && t.mix.busId !== 'master')
+    );
+    if (usesSignalGraph) {
+      return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
+    }
     const ctx=await this.ensureContextAsync();if(ctx.state!=='running'||!ctx.audioWorklet||!this.masterGain)throw Error('Captura maestra PCM no disponible.');
     if(!this.masterCaptureReady)this.masterCaptureReady=ctx.audioWorklet.addModule(new URL('./master-capture-worklet.js',import.meta.url)).catch(e=>{this.masterCaptureReady=null;throw e;});
     await this.masterCaptureReady;signal?.throwIfAborted();

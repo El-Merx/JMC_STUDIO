@@ -4,7 +4,9 @@ import {traceProcess} from './render-telemetry.mjs';
 import { inventoryVst, standardVstRoots, validateVstFolder } from './vst-inventory.mjs';
 import { storageEngineApi } from './storage-engine.mjs';
 import { smartEngineApi } from './smart-engine.mjs';
-import { hostVersion, pluginInfo, scanPlugins, renderThroughPlugin, defaultScanRoots } from './vst-host.mjs';
+import { vstHostApi } from './vst-host-api.mjs';
+import { signalCoreApi } from './signal-core-api.mjs';
+import { hostVersion } from './vst-host.mjs';
 import { signalDevices, signalVersion } from './signal-core.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -24,7 +26,9 @@ const jobsRoot=path.join(cache,'atlas-jobs-v1');
 const nativeRender=nativeRenderApi(path.join(cache,'atlas-native-render-v1'));
 const storageApi=storageEngineApi();
 const smartApi=smartEngineApi();
-const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close()]).finally(()=>process.exit(0));
+const vstApi=vstHostApi();
+const signalApi=signalCoreApi();
+const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close(),signalApi.close()]).finally(()=>process.exit(0));
 process.on('SIGTERM',()=>{void shutdownAll();});
 process.on('SIGINT',()=>{void shutdownAll();});
 const configFile=path.join(process.env.LOCALAPPDATA||homedir(),'JMCStudioAtlas','music-config.json');
@@ -117,11 +121,11 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.2.0',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.2.0',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||systemBusy,pid:process.pid});
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
-  if(active||nativeRender.active()||storageApi.active()||smartApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
-  json(res,200,{ok:true});server.close();void storageApi.close().catch(()=>{});setTimeout(()=>process.exit(0),300).unref();return;
+  if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
+  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close()]);setTimeout(()=>process.exit(0),300).unref();return;
  }
  if(url.pathname==='/api/system/wav'){
   if(req.method!=='POST'||req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
@@ -149,39 +153,23 @@ async function handle(req,res){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
   return smartApi.handle(req,res,url);
  }
- if(url.pathname==='/api/signal/devices'&&req.method==='GET'){
+ if(url.pathname.startsWith('/api/signal/')){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  return json(res,200,await signalDevices());
- }
- if(url.pathname==='/api/signal/version'&&req.method==='GET'){
-  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  return json(res,200,await signalVersion());
- }
- if(url.pathname==='/api/vst3/version'&&req.method==='GET'){
-  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  return json(res,200,hostVersion()||{ok:false,error:'host_unavailable'});
- }
- if(url.pathname==='/api/vst3/scan'&&req.method==='GET'){
-  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  let extra=null;try{extra=validateVstFolder(url.searchParams.get('folder'));}catch(e){return json(res,400,{message:e.message});}
-  const roots=[...defaultScanRoots(),...(extra?[extra]:[])];
-  return json(res,200,{ok:true,roots,plugins:await scanPlugins(roots)});
- }
- if(url.pathname==='/api/vst3/info'&&req.method==='GET'){
-  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  const pluginPath=url.searchParams.get('plugin')||'';
-  if(!pluginPath||!pluginPath.toLowerCase().endsWith('.vst3'))return json(res,400,{message:'Ruta de plugin .vst3 inválida.'});
-  return json(res,200,await pluginInfo(pluginPath,{classIndex:Number(url.searchParams.get('class'))||0}));
- }
- if(url.pathname==='/api/native-render'||url.pathname.startsWith('/api/native-render/')){
-  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  if((active||systemBusy)&&req.method==='POST'&&url.pathname==='/api/native-render')return json(res,409,{message:'Hay un proceso musical activo.'});
-  return nativeRender.handle(req,res,url);
+  return signalApi.handle(req,res,url);
  }
  if(url.pathname==='/api/vst3/inventory'){
   if(req.method!=='GET'||req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
   let extra;try{extra=validateVstFolder(url.searchParams.get('folder'));}catch(e){return json(res,400,{message:e.message});}
   return json(res,200,await inventoryVst([...standardVstRoots(),extra]));
+ }
+ if(url.pathname.startsWith('/api/vst3/')){
+  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
+  return vstApi.handle(req,res,url);
+ }
+ if(url.pathname==='/api/native-render'||url.pathname.startsWith('/api/native-render/')){
+  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
+  if((active||systemBusy)&&req.method==='POST'&&url.pathname==='/api/native-render')return json(res,409,{message:'Hay un proceso musical activo.'});
+  return nativeRender.handle(req,res,url);
  }
  if(url.pathname.startsWith('/api/music')){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});

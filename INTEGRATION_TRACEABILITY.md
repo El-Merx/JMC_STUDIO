@@ -1,0 +1,20 @@
+# JMC Studio ATLAS 3.2.0 — Matriz de Trazabilidad de Integración (`INTEGRATION_TRACEABILITY.md`)
+
+Estados diferenciados estrictamente:
+- **Aislado**: motor/helper implementado y probado en aislamiento, aún sin cableado E2E desde la UI.
+- **Integrado**: conectado UI -> Estado/Cliente -> API/IPC -> Motor -> Señal/Archivo -> Persistencia.
+- **E2E aprobado**: probado de extremo a extremo contra el servidor real y la señal/archivo resultante.
+- **CI Windows aprobado**: ejecutado y verificado en `windows-latest`.
+- **Hardware físico pendiente**: requiere HP Pavilion Gaming 15 (GTX 1050 3 GB + Intel UHD 630 + Behringer UMC1820).
+
+| ID | Hallazgo / Módulo | Acción UI | Estado / Cliente | API / IPC | Motor real | Persistencia | Prueba E2E | Estado actual |
+|---|---|---|---|---|---|---|---|---|
+| **I0 / F10** | Splash 15 s + Inicio por defecto | Arranque Electron | `desktop/main.cjs` (`SPLASH_MS=15000`, `JMC_SPLASH_MS`) | HTTP `/api/desktop/status` | `server/studio.mjs` | `localStorage` | `tests/startup.test.cjs` | **Integrado + E2E aprobado** |
+| **I1 / F03** | SIGNAL CORE grabación multicanal nativa | `HardwareModal.tsx` -> Seleccionar backend, armar canales, Grabar/Parar/Importar | `src/utils/signalCoreClient.ts` | `/api/signal/devices`, `/api/signal/record/*` | `server/signal-core.mjs` -> `jmc-signal-engine` | WAV por canal + proyecto | `tests/e2e-signal-core-integration.test.mjs` | En integración (próximo bloque) |
+| **I2 / F02** | SIGNAL DSP (20 FX + 5 medidores) + ROUTING DAG/PDC + Offline Renderer | `MixerPanel.tsx` -> `SignalFxRackPanel.tsx` | `StudioAudioEngine.ts` | Local WebAudio + Offline blockwise | `signalDspRack.ts`, `signalRoutingGraph.ts`, `lufsCorrelationMeter.ts`, `offlineMixRenderer.ts` | `SavedTrackRecord` / `SavedProjectRecord` | `tests/e2e-dsp-routing-integration.test.mjs` | En integración (próximo bloque) |
+| **I3 / F01, F04** | SIGNAL HOST VST3 / VSTi integrado en mezclador | `MixerPanel.tsx` -> `SignalHostPanel.tsx` | `src/utils/vstHostClient.ts` | `/api/vst3/scan`, `/api/vst3/instances/*` (allowlist estricta) | `server/vst-host.mjs` -> `jmc-vst3-host` | UID + params + estado binario base64 | `tests/e2e-vst3-integration.test.mjs` | En integración (siguiente bloque) |
+| **I4 / F06** | STORAGE ENGINE SQLite + migración 3.0.1/3.1.0 + `.jmcp` | `ProjectsModal.tsx` -> Biblioteca, Plantillas, Versiones, `.jmcp`, Relink | `src/utils/storageClient.ts`, `projectStorage.ts` | `/api/storage/*` | `server/storage-engine.mjs` (`node:sqlite` WAL) | `library.sqlite` + IndexedDB fallback | `tests/e2e-storage-migration.test.mjs` | En integración |
+| **I5 / F07** | SMART ENGINE & MIDI Studio (Piano Roll + `.mid` + Audio-to-MIDI + Denoise) | `ReferencePanel.tsx` -> `SmartEnginePanel.tsx` + `PianoRollStudio.tsx` | `src/utils/smartEngineClient.ts`, `midiStudio.ts` | `/api/smart/*`, `/api/models/*` | `server/smart-engine.mjs` -> `ai_analysis.py` + `model-manager.mjs` | Pistas MIDI/Audio en proyecto | `tests/e2e-smart-midi.test.mjs` | En integración |
+| **I6 / F05** | VELOCITY II (4K, AMF, Visual FX, aislamiento `8.1.2 -> 8.0.1`) + VISION Proxies | `ExportModal.tsx` + `VisualInspector.tsx` | `src/utils/nativeVideo.ts` (`velocityPlan` matriz de paridad) | `/api/native-render/*`, `/api/vision/*` | `server/velocity-graph.mjs`, `native-render.mjs`, `vision-proxies.mjs` | MP4 / FLAC / Proxies caché | `tests/velocity-fx-parity.test.mjs` + `src/utils/nativeVideo.test.ts` | En integración |
+| **I7 / F08** | SIGNAL EDIT II + Undo/Redo 100 pasos + System Center consentido | `ClipTools.tsx`, `App.tsx`, `SystemCenter.tsx` | `clipEditing.ts`, `undoHistory.ts` | `/api/system/diagnose` | Local + `jmc-native-core` | `clipRegions`, `automationLanes` | `tests/signal-dsp-routing.test.mjs` | En integración |
+| **I8–I10** | Seguridad, CI Windows x64, Instalador `3.2.0` | `JMC_Studio_ATLAS_3.2.0_Setup.exe` | `constructor_setup/main.go` | Allowlist, CSRF, timingSafeEqual | `Instalar_ATLAS.ps1`, `smoke-deploy.ps1` | `%LOCALAPPDATA%\JMCStudioAtlas` | CI Windows `windows-build.yml` | **CI Windows aprobado (`46415492781`); Hardware físico pendiente (NO-GO)** |
