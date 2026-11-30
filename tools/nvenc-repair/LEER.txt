@@ -1,0 +1,6 @@
+JMC ATLAS Beta 3.0.1 - Reparador NVENC
+Cerrar JMC Studio antes de ejecutar el EXE. Confirmar con S.
+Descarga Gyan FFmpeg 8.0.1, valida SHA-256 fijo, extrae los dos ejecutables y avisos, codifica 30 fotogramas RGBA a un MP4 H.264 y verifica el resultado mediante FFprobe. Solo registra el ejecutable si ambas operaciones terminan correctamente.
+No cambia el FFmpeg principal ni archivos de la aplicacion, ni instala controladores. La configuracion anterior NVENC (si existe) se conserva como nvenc-compat.json.backup-*. Para desactivar el alternativo, cerrar JMC y renombrar nvenc-compat.json en %LOCALAPPDATA%\JMCStudioAtlas. Informes en logs\nvenc-repair-*.txt.
+Compilacion cruzada: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o JMC_ATLAS_Reparar_NVENC_Setup.exe main.go
+Limitacion: no se ha ejecutado en Windows; las pruebas unitarias de verificacion JSON pasan en Linux. No modifica el script de reparacion antiguo incluido en Beta 3.0.1.
