@@ -483,18 +483,24 @@ try {
   })()`);
   recordStep('vst3_native_gui_win32_handshake', guiCheck);
 
-  // Capture screenshot of the unified Mezcla console and assert zero global dock clutter
+  // Capture screenshot of the unified Mezcla console and assert zero global dock clutter + tall visible channel strips & master
   const mixGeo = await cdp.eval(`(() => {
     const mixer = document.querySelector('.jmc-pro-mixer');
+    const scroll = document.querySelector('.p2-channel-scroll');
+    const master = document.querySelector('[data-testid="mixer-master-strip"]');
     const mr = mixer ? mixer.getBoundingClientRect() : null;
+    const sr = scroll ? scroll.getBoundingClientRect() : null;
+    const masr = master ? master.getBoundingClientRect() : null;
     return {
       mixerHeight: mr ? Math.round(mr.height) : 0,
+      channelScrollHeight: sr ? Math.round(sr.height) : 0,
+      masterHeight: masr ? Math.round(masr.height) : 0,
       globalBrowser: Boolean(document.querySelector('[data-testid="atlas-browser-dock"]')),
       globalInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
       globalDock: Boolean(document.querySelector('[data-testid="atlas-bottom-dock"]')),
     };
   })()`);
-  if (mixGeo.globalBrowser || mixGeo.globalInspector || mixGeo.globalDock || mixGeo.mixerHeight < 320) {
+  if (mixGeo.globalBrowser || mixGeo.globalInspector || mixGeo.globalDock || mixGeo.mixerHeight < 320 || mixGeo.channelScrollHeight < 240 || mixGeo.masterHeight < 240) {
     throw new Error('Mezcla layout regression: ' + JSON.stringify(mixGeo));
   }
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
