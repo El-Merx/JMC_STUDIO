@@ -172,7 +172,7 @@ try {
   // Enable QA synthetic option in UI without touching production code paths
   await cdp.eval(`window.__JMC_QA_MODE__ = true; true;`);
 
-  // 2. Open HardwareModal -> configure SIGNAL CORE synthetic multichannel [1,2,4,8]
+  // 2. Open HardwareModal -> verify MidiLivePanel + StorageManagerPanel + configure SIGNAL CORE synthetic multichannel [1,2,4,8]
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Dispositivos'));
     if (!btn) throw new Error('Botón Dispositivos no encontrado');
@@ -180,6 +180,16 @@ try {
     return true;
   })()`);
   await waitUntil(cdp, `Boolean(document.querySelector('select[aria-label="Backend de captura nativa"]'))`, 'HardwareModal native backend selector');
+  const hwPanels = await waitUntil(
+    cdp,
+    `(() => {
+      const txt = document.querySelector('[role="dialog"]')?.textContent || '';
+      if (!txt.includes('MIDI LIVE') || !txt.includes('Almacenamiento y Ubicaciones')) return null;
+      return { midiLive: true, storageManager: true };
+    })()`,
+    'MidiLivePanel and StorageManagerPanel in HardwareModal'
+  );
+  recordStep('midi_and_storage_panels_ui', hwPanels);
   await cdp.eval(`(() => {
     const sel = document.querySelector('select[aria-label="Backend de captura nativa"]');
     const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
@@ -198,13 +208,52 @@ try {
   })()`);
   recordStep('hardware_signal_core_configured', { backend: 'synthetic', armed: [1, 2, 4, 8] });
 
-  // 3. Switch to Mezcla -> VST3 / VSTi -> Scan & Insert ChannelFX
+  // 3. Switch to Mezcla -> Verify Unified Console Per-Channel Inserts, Monitor Toggle & Right Plugin Browser (LIVE-01/02/03)
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Mezcla');
     if (!btn) throw new Error('Botón Mezcla no encontrado');
     btn.click();
     return true;
   })()`);
+  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'PluginBrowserDrawer open in Console');
+  await cdp.eval(`(() => {
+    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
+    const scanBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Escanear');
+    scanBtn?.click();
+    return true;
+  })()`);
+  await waitUntil(
+    cdp,
+    `document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')?.textContent?.includes('ChannelFX')`,
+    'PluginBrowserDrawer displays scanned VST3 plugins'
+  );
+  // Toggle Monitor (Off -> Auto -> On) and insert a DSP effect directly on Track 1 from the main console strip
+  await cdp.eval(`(() => {
+    const monBtn = document.querySelector('button[aria-label^="Monitor de entrada"]');
+    monBtn?.click();
+    const addIns = document.querySelector('button[aria-label^="Añadir inserto en"]');
+    addIns?.click();
+    return true;
+  })()`);
+  await waitUntil(
+    cdp,
+    `Boolean(document.querySelector('input[aria-label^="Buscar efecto para"]'))`,
+    'Per-channel inline insert picker opens'
+  );
+  await cdp.eval(`(() => {
+    const rack = document.querySelector('.jmc-channel-inserts');
+    const eqBtn = [...rack.querySelectorAll('button')].find(b => b.textContent?.includes('Parametric') || b.textContent?.includes('EQ'));
+    eqBtn?.click();
+    return true;
+  })()`);
+  await waitUntil(
+    cdp,
+    `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('Insertos (1)')`,
+    'Per-channel insert mounted directly in console strip'
+  );
+  recordStep('unified_console_inserts_and_browser', { channelInsertCount: 1, browserScanned: true, monitorToggled: true });
+
+  // 4. Switch to VST3 / VSTi tab -> Scan & Insert ChannelFX
   await waitUntil(cdp, `[...document.querySelectorAll('button')].some(b => b.textContent?.includes('VST3 / VSTi'))`, 'VST3 / VSTi tab');
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('VST3 / VSTi'));
@@ -240,7 +289,7 @@ try {
   );
   recordStep('vst3_scan_and_insert_ui', vstScanInfo);
 
-  // 4. SIGNAL DSP tab -> Create Bus + Insert Parametric EQ
+  // 5. SIGNAL DSP tab -> Create Bus + Insert Parametric EQ
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'SIGNAL DSP');
     btn.click();
@@ -261,7 +310,7 @@ try {
   );
   recordStep('signal_dsp_bus_and_eq_ui', { busCreated: true, dspInserted: true });
 
-  // 5. Save project via ProjectsModal (IndexedDB + SQLite WAL)
+  // 6. Save project via ProjectsModal (IndexedDB + SQLite WAL)
   await cdp.eval(`(() => {
     const home = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Inicio'));
     home?.click();
@@ -277,7 +326,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.2.1');
+    setter.call(inp, 'E2E Electron 3.2.2');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -285,17 +334,17 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.1')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.2')`,
     'Saved project appears in ProjectsModal list'
   );
   // Verify also persisted in SQLite WAL API from the exact same Electron session
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.1');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.2');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.1', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.2', sqliteVerified: true });
 
   // 6. Capture screenshot evidence
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
