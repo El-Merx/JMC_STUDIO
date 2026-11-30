@@ -1,0 +1,493 @@
+/**
+ * JMC SIGNAL HOST — Isolated Per-Module VST3/VSTi Scanner & Persistent Multi-Folder Catalog (LIVE-02).
+ *
+ * Solves incomplete plugin scans:
+ *  1. Phase 1: Fast recursive inventory (Unicode, spaces, subfolders, case-insensitive .vst3 & .dll)
+ *     with zero-execution PE/ELF architecture inspection (x64 vs x86 vs ARM64).
+ *  2. Phase 2: One isolated child `jmc-vst3-host` process PER MODULE with bounded concurrency and
+ *     per-module timeout — a crash/hang in one plugin NEVER aborts the rest of the folder.
+ *  3. Incremental cache (mtime + size) + persistent custom roots + favorites + explicit failure reasons.
+ *  4. Strictly excludes QA Fault_Test_Plugin unless JMC_ALLOW_FAULT_PLUGIN=1.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { defaultScanRoots, runHost } from './vst-host.mjs';
+import { validateVstFolder } from './vst-inventory.mjs';
+
+function isQaFaultPath(p) {
+  return path.basename(String(p || '')).toLowerCase().includes('fault_test_plugin');
+}
+
+function realPathSafe(p) {
+  try {
+    return fs.realpathSync(path.resolve(p));
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Inspect binary architecture safely by reading only the file header (never loads/executes the binary).
+ * Returns 'x64' | 'x86' | 'arm64' | 'unknown'.
+ */
+export function inspectBinaryArch(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const hdr = Buffer.alloc(512);
+      const n = fs.readSync(fd, hdr, 0, 512, 0);
+      if (n < 64) return 'unknown';
+      // Windows PE: "MZ"
+      if (hdr[0] === 0x4d && hdr[1] === 0x5a) {
+        const peOff = hdr.readUInt32LE(0x3c);
+        const peBuf = Buffer.alloc(24);
+        const m = fs.readSync(fd, peBuf, 0, 24, peOff);
+        if (m >= 6 && peBuf[0] === 0x50 && peBuf[1] === 0x45 && peBuf[2] === 0 && peBuf[3] === 0) {
+          const machine = peBuf.readUInt16LE(4);
+          if (machine === 0x8664) return 'x64';
+          if (machine === 0x014c) return 'x86';
+          if (machine === 0xaa64) return 'arm64';
+        }
+        return 'unknown';
+      }
+      // Linux ELF: 0x7f 'E' 'L' 'F'
+      if (hdr[0] === 0x7f && hdr[1] === 0x45 && hdr[2] === 0x4c && hdr[3] === 0x46) {
+        const cls = hdr[4];
+        const eMachine = hdr.readUInt16LE(18);
+        if (cls === 2 && eMachine === 62) return 'x64';
+        if (cls === 1 && eMachine === 3) return 'x86';
+        if (cls === 2 && eMachine === 183) return 'arm64';
+      }
+      return 'unknown';
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Resolve the actual binary inside a `.vst3` bundle directory or standalone `.vst3` file.
+ */
+function findVst3BinaryInside(vst3Path) {
+  try {
+    const st = fs.statSync(vst3Path);
+    if (st.isFile()) return vst3Path;
+    if (!st.isDirectory()) return null;
+    const candidates = [
+      path.join(vst3Path, 'Contents', 'x86_64-win'),
+      path.join(vst3Path, 'Contents', 'x86_64-linux'),
+      path.join(vst3Path, 'Contents', 'x86-win'),
+      path.join(vst3Path, 'Contents', 'arm64-win'),
+    ];
+    for (const dir of candidates) {
+      if (!fs.existsSync(dir)) continue;
+      for (const f of fs.readdirSync(dir)) {
+        const low = f.toLowerCase();
+        if (low.endsWith('.vst3') || low.endsWith('.so') || low.endsWith('.dll')) {
+          return path.join(dir, f);
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * Phase 1: Recursively inventory candidate plugin files/bundles under authorized roots.
+ */
+export function inventoryCandidates(roots, { includeDllDiagnostic = true, maxDepth = 6 } = {}) {
+  const seen = new Set();
+  const candidates = [];
+  const allowFault = process.env.JMC_ALLOW_FAULT_PLUGIN === '1';
+
+  function walk(dir, depth) {
+    if (depth > maxDepth || !fs.existsSync(dir)) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      const low = ent.name.toLowerCase();
+      if (low.endsWith('.vst3')) {
+        const canon = realPathSafe(full);
+        if (seen.has(canon)) continue;
+        if (!allowFault && isQaFaultPath(canon)) continue;
+        seen.add(canon);
+        const bin = findVst3BinaryInside(canon);
+        const st = bin ? fs.statSync(bin) : fs.statSync(canon);
+        candidates.push({
+          path: canon,
+          binaryPath: bin,
+          format: 'VST3',
+          arch: bin ? inspectBinaryArch(bin) : 'unknown',
+          size: st.size,
+          mtimeMs: Math.round(st.mtimeMs),
+        });
+        continue;
+      }
+      if (includeDllDiagnostic && ent.isFile() && low.endsWith('.dll')) {
+        const canon = realPathSafe(full);
+        if (seen.has(canon)) continue;
+        seen.add(canon);
+        const st = fs.statSync(canon);
+        candidates.push({
+          path: canon,
+          binaryPath: canon,
+          format: 'VST2_OR_DLL',
+          arch: inspectBinaryArch(canon),
+          size: st.size,
+          mtimeMs: Math.round(st.mtimeMs),
+        });
+        continue;
+      }
+      if (ent.isDirectory() && !ent.isSymbolicLink() && !low.startsWith('.')) {
+        walk(full, depth + 1);
+      }
+    }
+  }
+
+  for (const r of roots) walk(r, 0);
+  return candidates;
+}
+
+export function createVstCatalogManager(storageDir) {
+  const dir = storageDir || path.join(os.tmpdir(), 'jmc-vst-catalog');
+  fs.mkdirSync(dir, { recursive: true });
+  const catalogFile = path.join(dir, 'vst-catalog.json');
+
+  let state = {
+    version: 1,
+    customRoots: [],
+    favorites: [],
+    modules: {}, // canonicalPath -> { path, format, arch, size, mtimeMs, status, reason, scannedAt, classes: [...] }
+  };
+
+  function loadPersisted() {
+    try {
+      if (fs.existsSync(catalogFile)) {
+        const parsed = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          state = {
+            version: 1,
+            customRoots: Array.isArray(parsed.customRoots) ? parsed.customRoots.filter((r) => typeof r === 'string') : [],
+            favorites: Array.isArray(parsed.favorites) ? parsed.favorites.filter((f) => typeof f === 'string') : [],
+            modules: parsed.modules && typeof parsed.modules === 'object' ? parsed.modules : {},
+          };
+        }
+      }
+    } catch { /* start fresh if corrupted */ }
+  }
+
+  function savePersisted() {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${catalogFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+      fs.renameSync(tmp, catalogFile);
+    } catch { /* non-fatal */ }
+  }
+
+  loadPersisted();
+
+  let scanJob = {
+    running: false,
+    cancelled: false,
+    total: 0,
+    inspected: 0,
+    usable: 0,
+    rejected: 0,
+    unsupported: 0,
+    skippedCached: 0,
+    currentModule: '',
+    startedAt: 0,
+    finishedAt: 0,
+  };
+
+  function allRoots() {
+    const set = new Set([...defaultScanRoots(), ...state.customRoots]);
+    return [...set].filter((r) => fs.existsSync(r));
+  }
+
+  function addCustomRoot(folder) {
+    const valid = validateVstFolder(folder);
+    const canon = realPathSafe(valid);
+    if (!state.customRoots.includes(canon)) {
+      state.customRoots.push(canon);
+      savePersisted();
+    }
+    return canon;
+  }
+
+  function removeCustomRoot(folder) {
+    const canon = realPathSafe(folder);
+    state.customRoots = state.customRoots.filter((r) => realPathSafe(r) !== canon);
+    savePersisted();
+    return state.customRoots;
+  }
+
+  function toggleFavorite(uid) {
+    const s = String(uid || '').trim();
+    if (!s) return state.favorites;
+    if (state.favorites.includes(s)) {
+      state.favorites = state.favorites.filter((x) => x !== s);
+    } else {
+      state.favorites.push(s);
+    }
+    savePersisted();
+    return state.favorites;
+  }
+
+  async function probeSingleModule(cand, { timeoutMs = 10000 } = {}) {
+    const now = Date.now();
+    if (cand.format === 'VST2_OR_DLL') {
+      return {
+        ...cand,
+        status: 'unsupported_format',
+        reason: `Archivo .dll (${cand.arch}) — formato VST2/DLL no soportado en esta versión (solo VST3 x64).`,
+        scannedAt: now,
+        classes: [],
+      };
+    }
+    if (cand.arch === 'x86') {
+      return {
+        ...cand,
+        status: 'rejected_arch',
+        reason: 'Módulo VST3 x86 (32-bit) incompatible con host VST3 x64.',
+        scannedAt: now,
+        classes: [],
+      };
+    }
+    if (!cand.binaryPath) {
+      return {
+        ...cand,
+        status: 'invalid_bundle',
+        reason: 'Paquete .vst3 sin binario ejecutable para esta plataforma.',
+        scannedAt: now,
+        classes: [],
+      };
+    }
+
+    const r = await runHost(['scan', cand.path], { timeoutMs });
+    if (!r.ok) {
+      const status =
+        r.error === 'plugin_timeout'
+          ? 'timeout'
+          : r.error === 'plugin_crashed'
+          ? 'crashed'
+          : 'load_failed';
+      return {
+        ...cand,
+        status,
+        reason:
+          status === 'timeout'
+            ? `Tiempo agotado (${timeoutMs} ms) al inicializar el módulo.`
+            : status === 'crashed'
+            ? `El módulo falló/crasheó de forma aislada (${r.signal || r.exitCode || 'crash'}).`
+            : r.message || r.error || 'No se pudo cargar el módulo VST3.',
+        scannedAt: now,
+        classes: [],
+      };
+    }
+
+    const found = (r.plugins || []).find((p) => p.ok && Array.isArray(p.classes) && p.classes.length > 0);
+    if (!found) {
+      const errEntry = (r.plugins || []).find((p) => !p.ok);
+      return {
+        ...cand,
+        status: 'rejected_no_classes',
+        reason: errEntry?.error || 'El módulo no expone clases de audio VST3 válidas.',
+        scannedAt: now,
+        classes: [],
+      };
+    }
+
+    return {
+      ...cand,
+      status: 'usable',
+      reason: 'Verificado VST3 x64',
+      scannedAt: now,
+      classes: found.classes.map((c) => ({
+        ...c,
+        uid: `${c.cid || c.name}::${cand.arch}`,
+      })),
+    };
+  }
+
+  /**
+   * Run isolated per-module scan with bounded concurrency and incremental cache.
+   */
+  async function scanAll({
+    roots = allRoots(),
+    forceFull = false,
+    timeoutMs = 10000,
+    concurrency = Math.max(1, Math.min(4, os.cpus().length >> 1 || 2)),
+  } = {}) {
+    const candidates = inventoryCandidates(roots, { includeDllDiagnostic: true });
+    scanJob = {
+      running: true,
+      cancelled: false,
+      total: candidates.length,
+      inspected: 0,
+      usable: 0,
+      rejected: 0,
+      unsupported: 0,
+      skippedCached: 0,
+      currentModule: '',
+      startedAt: Date.now(),
+      finishedAt: 0,
+    };
+
+    const queue = [...candidates];
+    const results = [];
+
+    const worker = async () => {
+      while (queue.length > 0 && !scanJob.cancelled) {
+        const cand = queue.shift();
+        if (!cand) break;
+        scanJob.currentModule = path.basename(cand.path);
+
+        const cached = state.modules[cand.path];
+        let entry;
+        if (
+          !forceFull &&
+          cached &&
+          cached.mtimeMs === cand.mtimeMs &&
+          cached.size === cand.size &&
+          cached.status !== 'timeout'
+        ) {
+          entry = cached;
+          scanJob.skippedCached++;
+        } else {
+          entry = await probeSingleModule(cand, { timeoutMs });
+          state.modules[cand.path] = entry;
+        }
+
+        results.push(entry);
+        scanJob.inspected++;
+        if (entry.status === 'usable') scanJob.usable++;
+        else if (entry.status === 'unsupported_format') scanJob.unsupported++;
+        else scanJob.rejected++;
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    scanJob.running = false;
+    scanJob.finishedAt = Date.now();
+    scanJob.currentModule = '';
+    savePersisted();
+
+    return buildCatalogView(roots);
+  }
+
+  async function retryModule(modulePath, { timeoutMs = 15000 } = {}) {
+    const canon = realPathSafe(modulePath);
+    const existing = state.modules[canon];
+    if (!existing && !fs.existsSync(canon)) {
+      throw new Error('Módulo no encontrado para reintentar.');
+    }
+    const bin = findVst3BinaryInside(canon);
+    const st = bin ? fs.statSync(bin) : fs.statSync(canon);
+    const cand = {
+      path: canon,
+      binaryPath: bin,
+      format: canon.toLowerCase().endsWith('.vst3') ? 'VST3' : 'VST2_OR_DLL',
+      arch: bin ? inspectBinaryArch(bin) : 'unknown',
+      size: st.size,
+      mtimeMs: Math.round(st.mtimeMs),
+    };
+    const entry = await probeSingleModule(cand, { timeoutMs });
+    state.modules[canon] = entry;
+    savePersisted();
+    return entry;
+  }
+
+  function buildCatalogView(roots = allRoots()) {
+    const allowFault = process.env.JMC_ALLOW_FAULT_PLUGIN === '1';
+    const realRoots = roots.map(realPathSafe);
+    const entries = Object.values(state.modules).filter((m) => {
+      if (!allowFault && isQaFaultPath(m.path)) return false;
+      const rm = realPathSafe(m.path);
+      return realRoots.some((rr) => rm === rr || rm.startsWith(rr + path.sep));
+    });
+    const usable = entries.filter((e) => e.status === 'usable');
+    const rejected = entries.filter((e) => e.status !== 'usable' && e.status !== 'unsupported_format');
+    const unsupported = entries.filter((e) => e.status === 'unsupported_format');
+    const pluginsCompat = usable.map((u) => ({ path: u.path, ok: true, classes: u.classes }));
+    const totalClasses = usable.reduce((acc, u) => acc + (u.classes?.length || 0), 0);
+
+    return {
+      ok: true,
+      roots,
+      customRoots: state.customRoots,
+      favorites: state.favorites,
+      plugins: pluginsCompat,
+      catalog: entries,
+      summary: {
+        foundModules: entries.length,
+        usableModules: usable.length,
+        usableClasses: totalClasses,
+        rejectedModules: rejected.length,
+        unsupportedModules: unsupported.length,
+        skippedCached: scanJob.skippedCached,
+        cancelled: scanJob.cancelled,
+      },
+      scanJob: { ...scanJob },
+    };
+  }
+
+  return {
+    allRoots,
+    addCustomRoot,
+    removeCustomRoot,
+    toggleFavorite,
+    scanAll,
+    retryModule,
+    cancelScan() {
+      scanJob.cancelled = true;
+      return { ok: true, cancelled: true };
+    },
+    getStatus() {
+      return { ...scanJob };
+    },
+    getCatalog() {
+      return buildCatalogView(allRoots());
+    },
+    getReport() {
+      const view = buildCatalogView(allRoots());
+      const sanitizeReason = (txt) => {
+        let out = String(txt || '');
+        for (const r of view.roots) {
+          if (r) out = out.split(r).join('<vst-root>');
+        }
+        return out.replace(/[A-Za-z]:\\[^\s'":]+/g, '<path>').replace(/\/(?:tmp|home|Users|var)\/[^\s'":]+/g, '<path>');
+      };
+      return {
+        generatedAt: new Date().toISOString(),
+        platform: process.platform,
+        arch: process.arch,
+        summary: view.summary,
+        rootsCount: view.roots.length,
+        modules: view.catalog.map((m) => ({
+          name: path.basename(m.path),
+          format: m.format,
+          arch: m.arch,
+          status: m.status,
+          reason: sanitizeReason(m.reason),
+          classCount: m.classes?.length || 0,
+          classes: (m.classes || []).map((c) => ({
+            name: c.name,
+            vendor: c.vendor,
+            instrument: Boolean(c.instrument),
+            uid: c.uid,
+          })),
+        })),
+      };
+    },
+  };
+}

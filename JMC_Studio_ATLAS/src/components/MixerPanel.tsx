@@ -2,13 +2,19 @@ import { useState, useRef, useEffect } from 'react';
 import { NativeFxPanel } from './NativeFxPanel';
 import { SignalHostPanel } from './SignalHostPanel';
 import { SignalFxRackPanel } from './SignalFxRackPanel';
+import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
+import { PluginBrowserDrawer } from './PluginBrowserDrawer';
+import { createDefaultDspSlot } from '../audio/signalDspRack';
+import { createVst3Instance, getVst3Catalog, type VstCatalogResponse } from '../utils/vstHostClient';
 import { RotateCcw } from 'lucide-react';
 import type {
   ChannelMixSettings,
   MasterSettings,
   MetronomeSettings,
   ReverbRoomType,
+  SignalDspProcessorType,
   TrackState,
+  VstPluginSlot,
 } from '../types/studio';
 import {
   clamp,
@@ -46,15 +52,18 @@ function LegacyMixerPanel({
   armedTrackId,
   master,
   metronome,
+  locked,
+  catalog,
   onUpdateTrackMix,
   onResetTrackMix,
   onSelectArm,
   onUpdateMaster,
   onUpdateMetronome,
-}: MixerPanelProps) {
+}: MixerPanelProps & { catalog: VstCatalogResponse | null }) {
   const channelScroll=useRef<HTMLDivElement>(null);const [scroll,setScroll]=useState({left:0,max:0});
   useEffect(()=>{const el=channelScroll.current;if(!el)return;const read=()=>setScroll({left:el.scrollLeft,max:Math.max(0,el.scrollWidth-el.clientWidth)});const observer=new ResizeObserver(read);observer.observe(el);for(const c of el.children)observer.observe(c);el.addEventListener('scroll',read,{passive:true});read();return()=>{observer.disconnect();el.removeEventListener('scroll',read);};},[tracks.length]);
   const scrollTo=(left:number)=>{if(channelScroll.current)channelScroll.current.scrollLeft=left;};
+  const scannedVst = catalog?.plugins ?? [];
   return (
     <section
       aria-label="Consola mezcladora multipista"
@@ -67,6 +76,11 @@ function LegacyMixerPanel({
             const isAudible = computeEffectiveAudible(idx, tracks);
             const hasTake = Boolean(track.videoUrl);
             const isArmed = track.id === armedTrackId;
+            const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
+            const cycleMonitor = () => {
+              const next = monMode === 'off' ? 'auto' : monMode === 'auto' ? 'on' : 'off';
+              onUpdateTrackMix(track.id, { monitorMode: next, inputMonitorEnabled: next !== 'off' });
+            };
 
             return (
               <div
@@ -102,20 +116,43 @@ function LegacyMixerPanel({
                       className="font-mono-tabular text-[10px] font-bold"
                       style={{ color: isArmed ? track.accentColor : '#71717A' }}
                     >
-                      {track.audioOnly?'REF':String(idx + 1).padStart(2, '0')}
+                      {track.isInstrumentTrack ? 'VSTi' : track.audioOnly ? 'REF' : String(idx + 1).padStart(2, '0')}
                     </span>
                     <span className="font-display text-[11px] font-bold uppercase tracking-wide text-[#F4F4F5] truncate max-w-[110px] group-hover:text-jmc-accent">
                       {track.name}
                     </span>
                   </button>
                   <div className="flex items-center gap-1 shrink-0">
-                    <span
-                      className={`text-[10px] font-mono-tabular font-bold ${
-                        hasTake ? 'text-[#84CC16]' : 'text-[#525A68]'
+                    {!track.audioOnly && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectArm(track.id)}
+                        aria-pressed={isArmed}
+                        aria-label={`Armar grabación ${track.name}`}
+                        title="Armar pista para grabación (R)"
+                        className={`px-1 h-4 text-[9px] font-bold rounded-sm border ${
+                          isArmed ? 'bg-[#DC2626] text-white border-[#EF4444]' : 'bg-[#161921] text-[#9CA3AF] border-[#292E3A]'
+                        }`}
+                      >
+                        R
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={cycleMonitor}
+                      aria-pressed={monMode !== 'off'}
+                      aria-label={`Monitor de entrada ${track.name}`}
+                      title={`Monitoreo de entrada: ${monMode.toUpperCase()} (Off → Auto → On · independiente de Mute)`}
+                      className={`px-1 h-4 text-[9px] font-bold rounded-sm border ${
+                        monMode === 'on'
+                          ? 'bg-[#0284C7] text-white border-[#38BDF8]'
+                          : monMode === 'auto'
+                          ? 'bg-[#0E4A6E] text-[#BAE6FD] border-[#0284C7]'
+                          : 'bg-[#161921] text-[#71717A] border-[#292E3A]'
                       }`}
                     >
-                      {hasTake ? 'OK' : '—'}
-                    </span>
+                      {monMode === 'on' ? 'MON' : monMode === 'auto' ? 'AUTO' : '🎧'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => onResetTrackMix(track.id)}
@@ -127,6 +164,16 @@ function LegacyMixerPanel({
                     </button>
                   </div>
                 </div>
+
+                {/* Direct Per-Channel Ordered Insert Rack (JMC DSP + VST3/VSTi) */}
+                <ChannelInsertRack
+                  scopeKey={`track:${track.id}`}
+                  scopeLabel={track.name}
+                  mix={track.mix}
+                  scannedVst={scannedVst}
+                  locked={locked}
+                  onChange={(patch) => onUpdateTrackMix(track.id, patch)}
+                />
 
                 {/* Latency / Sync Offset (-500 ms to +500 ms) */}
                 <details className="jmc-advanced mb-2">
@@ -324,6 +371,21 @@ function LegacyMixerPanel({
             </span>
           </div>
 
+          <ChannelInsertRack
+            scopeKey="master"
+            scopeLabel="Master"
+            mix={master}
+            scannedVst={scannedVst}
+            locked={locked}
+            onChange={(patch) =>
+              onUpdateMaster({
+                inserts: patch.inserts,
+                dspChain: patch.dspChain,
+                vstInserts: patch.vstInserts,
+              })
+            }
+          />
+
           {/* Shared Reverb Room Type */}
           <div className="mb-1.5">
             <span className="block text-[10px] text-[#9CA3AF] mb-1">
@@ -456,8 +518,46 @@ function LegacyMixerPanel({
 
 export function MixerPanel(props:MixerPanelProps){
   const [view,setView]=useState<'console'|'fx'|'dsp'|'vst'>('console');
-  const [inspect,setInspect]=useState(true);
+  const [inspect,setInspect]=useState(false);
+  const [browserOpen,setBrowserOpen]=useState(true);
+  const [catalog,setCatalog]=useState<VstCatalogResponse|null>(null);
   const [inspectId,setInspectId]=useState<number|null>(null);
   const channel=props.tracks.find(t=>t.id===inspectId)??props.tracks.find(t=>t.id===props.armedTrackId)??props.tracks[0];
-  return <div className="jmc-pro-mixer" data-channel-width="fixed"><nav className="jmc-fx-nav" aria-label="Vistas de mezcla">{([['console','Consola'],['fx','Native FX'],['dsp','SIGNAL DSP'],['vst','VST3 / VSTi']] as const).map(([id,label])=><button key={id} type="button" aria-pressed={view===id} onClick={()=>setView(id)}>{label}</button>)}<span>SIGNAL · {view==='console'?'Consola':view==='fx'?'Native FX':view==='dsp'?'DSP 20 FX, Buses & BS.1770':'VST3 / VSTi Host'}</span>{view==='console'&&<button aria-pressed={inspect} onClick={()=>setInspect(v=>!v)}>{inspect?'Ocultar inspector':'Inspector de canal'}</button>}</nav><div className="jmc-console-view" hidden={view!=='console'}><LegacyMixerPanel {...props}/>{inspect&&channel&&<aside className="atlas-mix-inspector" aria-label="Inspector de canal"><header><strong>Inspector de canal</strong><button type="button" aria-label="Cerrar inspector" onClick={()=>setInspect(false)}>×</button></header><select aria-label="Canal a inspeccionar" value={channel.id} onChange={e=>setInspectId(Number(e.target.value))}>{props.tracks.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select><div className="atlas-mix-identity" style={{borderLeftColor:channel.accentColor}}><strong>{channel.name}</strong><small>{channel.audioOnly?'Acompañamiento independiente':channel.videoUrl?'Toma disponible':'Sin toma'}</small></div><dl><div><dt>Ganancia</dt><dd>{formatFaderDb(channel.mix.volume)}</dd></div><div><dt>Panorama</dt><dd>{formatPanLabel(channel.mix.pan)}</dd></div><div><dt>Sincronía</dt><dd>{formatMsOffset(channel.mix.syncOffsetMs)}</dd></div><div><dt>Entrada</dt><dd>{channel.mix.stereoInput?'Estéreo':'Mono'}</dd></div></dl><section><h3>EQ · ajustes de canal</h3>{([{key:'eqLow',label:'Graves'},{key:'eqMid',label:'Medios'},{key:'eqHigh',label:'Agudos'}] as const).map(({key,label})=><label key={key}><span>{label}<output>{channel.mix[key]} dB</output></span><input type="range" aria-label={label+' · '+channel.name} min={-12} max={12} step={1} value={channel.mix[key]} disabled={props.locked} onChange={e=>props.onUpdateTrackMix(channel.id,{[key]:Number(e.target.value)})}/></label>)}<label><span>Reverb<output>{channel.mix.reverbSend}%</output></span><input type="range" aria-label={'Reverb · '+channel.name} min={0} max={100} value={channel.mix.reverbSend} disabled={props.locked} onChange={e=>props.onUpdateTrackMix(channel.id,{reverbSend:Number(e.target.value)})}/></label></section><button onClick={()=>setView('dsp')}>Abrir SIGNAL DSP</button></aside>}</div><div hidden={view!=='fx'}><NativeFxPanel {...props} active={view==='fx'}/></div>{view==='dsp'&&<SignalFxRackPanel tracks={props.tracks} master={props.master} locked={Boolean(props.locked)} onUpdateTrackMix={props.onUpdateTrackMix} onUpdateMaster={props.onUpdateMaster}/>}{view==='vst'&&<SignalHostPanel tracks={props.tracks} master={props.master} locked={Boolean(props.locked)} onUpdateTrackMix={props.onUpdateTrackMix} onUpdateMaster={props.onUpdateMaster}/>}</div>;
+
+  useEffect(() => {
+    void getVst3Catalog().then(setCatalog).catch(() => {});
+  }, []);
+
+  function handleBrowserInsertDsp(type: SignalDspProcessorType) {
+    if (!channel) return;
+    const prev = resolveOrderedInserts(channel.mix);
+    const slot = createDefaultDspSlot(type);
+    props.onUpdateTrackMix(channel.id, splitInsertsToLegacy([...prev, { id: slot.id, kind: 'dsp', dsp: slot }]));
+  }
+
+  async function handleBrowserInsertVst(pluginPath: string, classIndex: number) {
+    if (!channel) return;
+    try {
+      const res = await createVst3Instance({ pluginPath, classIndex, trackId: `track:${channel.id}` });
+      const i = res.instance;
+      const slot: VstPluginSlot = {
+        instanceId: i.instanceId,
+        pluginUid: `${i.pluginPath}#${i.classIndex}`,
+        pluginPath: i.pluginPath,
+        pluginName: i.name,
+        vendor: i.vendor,
+        isInstrument: i.instrument,
+        enabled: true,
+        bypassed: i.bypassed,
+        dryWet: i.dryWet,
+        latencySamples: i.latencySamples,
+        parameters: i.params,
+        stateChunkBase64: i.stateBase64 ?? undefined,
+      };
+      const prev = resolveOrderedInserts(channel.mix);
+      props.onUpdateTrackMix(channel.id, splitInsertsToLegacy([...prev, { id: slot.instanceId, kind: 'vst3', vst: slot }]));
+    } catch { /* error shown in panel */ }
+  }
+
+  return <div className="jmc-pro-mixer" data-channel-width="fixed"><nav className="jmc-fx-nav" aria-label="Vistas de mezcla">{([['console','Consola'],['fx','Native FX'],['dsp','SIGNAL DSP'],['vst','VST3 / VSTi']] as const).map(([id,label])=><button key={id} type="button" aria-pressed={view===id} onClick={()=>setView(id)}>{label}</button>)}<span>SIGNAL LIVE · {view==='console'?'Consola Unificada':view==='fx'?'Native FX':view==='dsp'?'DSP 20 FX, Buses & BS.1770':'VST3 / VSTi Host'}</span>{view==='console'&&<><button type="button" aria-pressed={browserOpen} onClick={()=>setBrowserOpen(v=>!v)}>{browserOpen?'Ocultar navegador':'Navegador Plugins'}</button><button type="button" aria-pressed={inspect} onClick={()=>setInspect(v=>!v)}>{inspect?'Ocultar inspector':'Inspector'}</button></>}</nav><div className="jmc-console-view flex items-stretch" hidden={view!=='console'}><div className="flex-1 min-w-0"><LegacyMixerPanel {...props} catalog={catalog}/></div><PluginBrowserDrawer open={browserOpen} catalog={catalog} targetLabel={channel?.name || 'Pista 1'} locked={props.locked} onCatalogUpdated={setCatalog} onInsertDsp={handleBrowserInsertDsp} onInsertVst={(p,idx)=>void handleBrowserInsertVst(p,idx)} onClose={()=>setBrowserOpen(false)}/>{inspect&&channel&&<aside className="atlas-mix-inspector" aria-label="Inspector de canal"><header><strong>Inspector de canal</strong><button type="button" aria-label="Cerrar inspector" onClick={()=>setInspect(false)}>×</button></header><select aria-label="Canal a inspeccionar" value={channel.id} onChange={e=>setInspectId(Number(e.target.value))}>{props.tracks.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select><div className="atlas-mix-identity" style={{borderLeftColor:channel.accentColor}}><strong>{channel.name}</strong><small>{channel.audioOnly?'Acompañamiento independiente':channel.videoUrl?'Toma disponible':'Sin toma'}</small></div><dl><div><dt>Ganancia</dt><dd>{formatFaderDb(channel.mix.volume)}</dd></div><div><dt>Panorama</dt><dd>{formatPanLabel(channel.mix.pan)}</dd></div><div><dt>Sincronía</dt><dd>{formatMsOffset(channel.mix.syncOffsetMs)}</dd></div><div><dt>Entrada</dt><dd>{channel.mix.stereoInput?'Estéreo':'Mono'}</dd></div></dl><section><h3>EQ · ajustes de canal</h3>{([{key:'eqLow',label:'Graves'},{key:'eqMid',label:'Medios'},{key:'eqHigh',label:'Agudos'}] as const).map(({key,label})=><label key={key}><span>{label}<output>{channel.mix[key]} dB</output></span><input type="range" aria-label={label+' · '+channel.name} min={-12} max={12} step={1} value={channel.mix[key]} disabled={props.locked} onChange={e=>props.onUpdateTrackMix(channel.id,{[key]:Number(e.target.value)})}/></label>)}<label><span>Reverb<output>{channel.mix.reverbSend}%</output></span><input type="range" aria-label={'Reverb · '+channel.name} min={0} max={100} value={channel.mix.reverbSend} disabled={props.locked} onChange={e=>props.onUpdateTrackMix(channel.id,{reverbSend:Number(e.target.value)})}/></label></section><button onClick={()=>setView('dsp')}>Abrir SIGNAL DSP</button></aside>}</div><div hidden={view!=='fx'}><NativeFxPanel {...props} active={view==='fx'}/></div>{view==='dsp'&&<SignalFxRackPanel tracks={props.tracks} master={props.master} locked={Boolean(props.locked)} onUpdateTrackMix={props.onUpdateTrackMix} onUpdateMaster={props.onUpdateMaster}/>}{view==='vst'&&<SignalHostPanel tracks={props.tracks} master={props.master} locked={Boolean(props.locked)} onUpdateTrackMix={props.onUpdateTrackMix} onUpdateMaster={props.onUpdateMaster}/>}</div>;
 }

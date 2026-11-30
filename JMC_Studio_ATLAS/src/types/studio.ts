@@ -89,6 +89,7 @@ export interface MixBusConfig {
   solo: boolean;
   targetBusId: string; // 'master' or parent group id
   physicalOutputPair?: string;
+  inserts?: ChannelInsertItem[];
   dspChain?: SignalDspSlot[];
   vstInserts?: VstPluginSlot[];
   returnEffect?: 'reverb' | 'delay' | 'parallel_comp' | 'custom';
@@ -163,8 +164,14 @@ export interface AdaptiveProfileConfig {
   memoryLimitMiB: number;
 }
 
+export type ChannelInsertItem =
+  | { id: string; kind: 'dsp'; dsp: SignalDspSlot }
+  | { id: string; kind: 'vst3'; vst: VstPluginSlot };
+
 export interface ChannelMixSettings {
   nativeFx?: Partial<import('../audio/nativeFx').NativeFxSettings>;
+  /** Canonical ordered insert chain interleaving JMC SIGNAL DSP and VST3 plugins (LIVE-01). */
+  inserts?: ChannelInsertItem[];
   dspChain?: SignalDspSlot[];
   vstInserts?: VstPluginSlot[];
   vstiInstrument?: VstPluginSlot | null;
@@ -176,6 +183,11 @@ export interface ChannelMixSettings {
   stereoWidth?: number; // 0..200 (100 = normal)
   physicalOutputPair?: string;
   inputMonitorEnabled?: boolean;
+  /** Independent live input monitoring mode: off | on | auto (LIVE-03). */
+  monitorMode?: 'off' | 'on' | 'auto';
+  /** Per-track physical MIDI input routing (LIVE-04). 'all' = All active inputs, null/'' = None. */
+  midiInputDeviceId?: string | null;
+  midiInputChannel?: number; // 0 = Omni, 1..16
   volume: number;       // 0 to 100 (80 = 0 dB unity, 100 = +6 dB)
   pan: number;          // -1 (L) to +1 (R)
   stereoInput?: boolean; // false/undefined: fold to mono before panning; true: preserve stereo
@@ -279,6 +291,7 @@ export interface TrackState {
 
 export interface MasterSettings {
   nativeFx?: Partial<import('../audio/nativeFx').NativeMasterFx>;
+  inserts?: ChannelInsertItem[];
   dspChain?: SignalDspSlot[];
   vstInserts?: VstPluginSlot[];
   buses?: MixBusConfig[];

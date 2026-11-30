@@ -10,14 +10,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  defaultScanRoots,
   hostBinaryPath,
   hostVersion,
   pluginInfo,
   renderThroughPlugin,
-  scanPlugins,
 } from './vst-host.mjs';
-import { validateVstFolder } from './vst-inventory.mjs';
+import { createVstCatalogManager } from './vst-catalog.mjs';
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -60,19 +58,18 @@ function isQaFaultPlugin(pluginPath) {
   return path.basename(pluginPath).toLowerCase().includes('fault_test_plugin');
 }
 
-export function vstHostApi() {
+export function vstHostApi(opts = {}) {
   const instances = new Map(); // instanceId -> { instanceId, pluginPath, classIndex, info, params, bypassed, dryWet, stateBase64, trackId, createdAt }
-  const authorizedCustomRoots = new Set();
+  const catalogDir =
+    opts.catalogDir ||
+    process.env.JMC_LIBRARY_DIR ||
+    process.env.JMC_USER_DATA_DIR ||
+    path.join(os.tmpdir(), 'jmc-vst-catalog');
+  const catalog = createVstCatalogManager(catalogDir);
   let activeOps = 0;
 
   function allowedRoots() {
-    return [...defaultScanRoots(), ...authorizedCustomRoots];
-  }
-
-  function filterScanResults(raw) {
-    const allowFault = process.env.JMC_ALLOW_FAULT_PLUGIN === '1';
-    if (allowFault) return raw;
-    return raw.filter((p) => !isQaFaultPlugin(p.path || ''));
+    return catalog.allRoots();
   }
 
   async function handle(req, res, url) {
@@ -84,20 +81,71 @@ export function vstHostApi() {
         return sendJson(res, 200, hostVersion() || { ok: false, error: 'host_unavailable' });
       }
 
+      if (p === '/api/vst3/catalog' && req.method === 'GET') {
+        return sendJson(res, 200, catalog.getCatalog());
+      }
+
+      if (p === '/api/vst3/catalog/report' && req.method === 'GET') {
+        return sendJson(res, 200, catalog.getReport());
+      }
+
+      if (p === '/api/vst3/scan/status' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, scanJob: catalog.getStatus() });
+      }
+
+      if (p === '/api/vst3/scan/cancel' && req.method === 'POST') {
+        return sendJson(res, 200, catalog.cancelScan());
+      }
+
+      if (p === '/api/vst3/roots' && req.method === 'GET') {
+        const view = catalog.getCatalog();
+        return sendJson(res, 200, { ok: true, roots: view.roots, customRoots: view.customRoots });
+      }
+
+      if (p === '/api/vst3/roots' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
+        try {
+          const added = catalog.addCustomRoot(String(body.folder || ''));
+          return sendJson(res, 200, { ok: true, added, roots: catalog.allRoots() });
+        } catch (e) {
+          return sendJson(res, 400, { ok: false, message: e.message });
+        }
+      }
+
+      if (p === '/api/vst3/roots' && req.method === 'DELETE') {
+        const body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
+        const customRoots = catalog.removeCustomRoot(String(body.folder || ''));
+        return sendJson(res, 200, { ok: true, customRoots, roots: catalog.allRoots() });
+      }
+
+      if (p === '/api/vst3/catalog/favorite' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 32 * 1024)).toString('utf8'));
+        const favorites = catalog.toggleFavorite(String(body.uid || ''));
+        return sendJson(res, 200, { ok: true, favorites });
+      }
+
+      if (p === '/api/vst3/catalog/retry' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 32 * 1024)).toString('utf8'));
+        const target = String(body.path || '');
+        if (!isAuthorizedVstPath(target, allowedRoots())) {
+          return sendJson(res, 403, { ok: false, message: 'Ruta de plugin .vst3 fuera de las carpetas autorizadas.' });
+        }
+        const entry = await catalog.retryModule(target);
+        return sendJson(res, 200, { ok: true, entry, catalog: catalog.getCatalog() });
+      }
+
       if (p === '/api/vst3/scan' && req.method === 'GET') {
-        let extra = null;
         const folderParam = url.searchParams.get('folder');
         if (folderParam) {
           try {
-            extra = validateVstFolder(folderParam);
-            if (extra) authorizedCustomRoots.add(extra);
+            catalog.addCustomRoot(folderParam);
           } catch (e) {
             return sendJson(res, 400, { ok: false, message: e.message });
           }
         }
-        const roots = allowedRoots();
-        const plugins = filterScanResults(await scanPlugins(roots));
-        return sendJson(res, 200, { ok: true, roots, plugins });
+        const forceFull = url.searchParams.get('full') === '1';
+        const result = await catalog.scanAll({ roots: allowedRoots(), forceFull });
+        return sendJson(res, 200, result);
       }
 
       if (p === '/api/vst3/info' && req.method === 'GET') {

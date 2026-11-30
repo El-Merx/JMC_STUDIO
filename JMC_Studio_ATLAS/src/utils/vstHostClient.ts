@@ -56,9 +56,88 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function scanVst3Plugins(folder?: string) {
-  const q = folder ? `?folder=${encodeURIComponent(folder)}` : '';
-  return jsonFetch<{ ok: boolean; roots: string[]; plugins: ScannedVstPlugin[] }>(`/api/vst3/scan${q}`);
+export interface VstCatalogEntry {
+  path: string;
+  format: 'VST3' | 'VST2_OR_DLL';
+  arch: 'x64' | 'x86' | 'arm64' | 'unknown';
+  size: number;
+  mtimeMs: number;
+  status: 'usable' | 'unsupported_format' | 'rejected_arch' | 'invalid_bundle' | 'timeout' | 'crashed' | 'load_failed' | 'rejected_no_classes';
+  reason: string;
+  scannedAt: number;
+  classes: (ScannedVstClass & { uid?: string })[];
+}
+
+export interface VstScanSummary {
+  foundModules: number;
+  usableModules: number;
+  usableClasses: number;
+  rejectedModules: number;
+  unsupportedModules: number;
+  skippedCached: number;
+  cancelled: boolean;
+}
+
+export interface VstCatalogResponse {
+  ok: boolean;
+  roots: string[];
+  customRoots?: string[];
+  favorites?: string[];
+  plugins: ScannedVstPlugin[];
+  catalog?: VstCatalogEntry[];
+  summary?: VstScanSummary;
+}
+
+export function scanVst3Plugins(folder?: string, full = false) {
+  const params = new URLSearchParams();
+  if (folder) params.set('folder', folder);
+  if (full) params.set('full', '1');
+  const q = params.toString() ? `?${params.toString()}` : '';
+  return jsonFetch<VstCatalogResponse>(`/api/vst3/scan${q}`);
+}
+
+export function getVst3Catalog() {
+  return jsonFetch<VstCatalogResponse>('/api/vst3/catalog');
+}
+
+export function addVst3Root(folder: string) {
+  return jsonFetch<{ ok: boolean; added: string; roots: string[] }>('/api/vst3/roots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folder }),
+  });
+}
+
+export function removeVst3Root(folder: string) {
+  return jsonFetch<{ ok: boolean; customRoots: string[]; roots: string[] }>('/api/vst3/roots', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folder }),
+  });
+}
+
+export function toggleVst3Favorite(uid: string) {
+  return jsonFetch<{ ok: boolean; favorites: string[] }>('/api/vst3/catalog/favorite', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uid }),
+  });
+}
+
+export function retryVst3Module(modulePath: string) {
+  return jsonFetch<{ ok: boolean; entry: VstCatalogEntry; catalog: VstCatalogResponse }>('/api/vst3/catalog/retry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: modulePath }),
+  });
+}
+
+export function cancelVst3Scan() {
+  return jsonFetch<{ ok: boolean; cancelled: boolean }>('/api/vst3/scan/cancel', { method: 'POST' });
+}
+
+export function getVst3CatalogReport() {
+  return jsonFetch<Record<string, unknown>>('/api/vst3/catalog/report');
 }
 
 export function listVst3Instances() {
