@@ -1,9 +1,11 @@
 /**
- * JMC SIGNAL HOST — Functional VST3 / VSTi Rack Panel inside MixerPanel.
- * Connects directly to /api/vst3/scan and /api/vst3/instances/* (jmc-vst3-host C++17).
+ * JMC SIGNAL HOST — Production VST3 / VSTi Rack Panel inside MixerPanel.
+ * Inserts real out-of-process VST3 FX onto Tracks, Buses, or Master, and VSTi instruments onto MIDI tracks.
+ * All inserted instances execute directly inside StudioAudioEngine Play & Export via renderMixOfflineAsync.
  */
 import { useEffect, useState } from 'react';
-import type { ChannelMixSettings, TrackState, VstPluginSlot } from '../types/studio';
+import type { ChannelMixSettings, MasterSettings, TrackState, VstPluginSlot } from '../types/studio';
+import { expandMidiClipForVsti } from '../audio/vstGraphBridge';
 import {
   createVst3Instance,
   deleteVst3Instance,
@@ -20,18 +22,45 @@ import { floatMasterWav } from '../utils/nativeVideo';
 
 interface SignalHostPanelProps {
   tracks: TrackState[];
+  master?: MasterSettings;
   locked: boolean;
   onUpdateTrackMix: (trackId: number, patch: Partial<ChannelMixSettings>) => void;
+  onUpdateMaster?: (patch: Partial<MasterSettings>) => void;
 }
 
-export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHostPanelProps) {
+function toVstSlot(i: HostedVstInstance): VstPluginSlot {
+  return {
+    instanceId: i.instanceId,
+    pluginUid: `${i.pluginPath}#${i.classIndex}`,
+    pluginPath: i.pluginPath,
+    pluginName: i.name,
+    vendor: i.vendor,
+    isInstrument: i.instrument,
+    enabled: true,
+    bypassed: i.bypassed,
+    dryWet: i.dryWet,
+    latencySamples: i.latencySamples,
+    parameters: i.params,
+    stateChunkBase64: i.stateBase64 ?? undefined,
+  };
+}
+
+export function SignalHostPanel({
+  tracks,
+  master,
+  locked,
+  onUpdateTrackMix,
+  onUpdateMaster,
+}: SignalHostPanelProps) {
   const [folder, setFolder] = useState('');
   const [scanned, setScanned] = useState<ScannedVstPlugin[]>([]);
   const [instances, setInstances] = useState<HostedVstInstance[]>([]);
-  const [targetTrackId, setTargetTrackId] = useState<number>(() => tracks[0]?.id ?? 1);
+  const [targetScope, setTargetScope] = useState<string>(() => `track:${tracks[0]?.id ?? 1}`);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
+
+  const buses = master?.buses ?? [];
 
   useEffect(() => {
     void refreshInstances();
@@ -44,24 +73,31 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
     } catch { /* server may be starting */ }
   }
 
-  function syncTrackInserts(trackId: number, nextInstances: HostedVstInstance[]) {
-    const slots: VstPluginSlot[] = nextInstances
-      .filter((i) => i.trackId === trackId)
-      .map((i) => ({
-        instanceId: i.instanceId,
-        pluginUid: `${i.pluginPath}#${i.classIndex}`,
-        pluginPath: i.pluginPath,
-        pluginName: i.name,
-        vendor: i.vendor,
-        isInstrument: i.instrument,
-        enabled: true,
-        bypassed: i.bypassed,
-        dryWet: i.dryWet,
-        latencySamples: i.latencySamples,
-        parameters: i.params,
-        stateChunkBase64: i.stateBase64 ?? undefined,
-      }));
-    onUpdateTrackMix(trackId, { vstInserts: slots });
+  function syncScopeSlots(scope: string | number | null, nextInstances: HostedVstInstance[]) {
+    if (scope == null) return;
+    const key = typeof scope === 'number' ? `track:${scope}` : String(scope);
+    const matching = nextInstances.filter((i) => {
+      const ik = typeof i.trackId === 'number' ? `track:${i.trackId}` : String(i.trackId ?? '');
+      return ik === key;
+    });
+    const slots = matching.map(toVstSlot);
+
+    if (key === 'master') {
+      onUpdateMaster?.({ vstInserts: slots });
+      return;
+    }
+    if (key.startsWith('bus:')) {
+      const busId = key.slice(4);
+      onUpdateMaster?.({
+        buses: buses.map((b) => (b.id === busId ? { ...b, vstInserts: slots } : b)),
+      });
+      return;
+    }
+    if (key.startsWith('track:')) {
+      const tid = Number(key.slice(6));
+      const vsti = slots.find((s) => s.isInstrument) ?? null;
+      onUpdateTrackMix(tid, { vstInserts: slots, vstiInstrument: vsti });
+    }
   }
 
   async function handleScan() {
@@ -84,11 +120,17 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
     setBusy(true);
     setError('');
     try {
-      const res = await createVst3Instance({ pluginPath, classIndex, trackId: targetTrackId });
+      const res = await createVst3Instance({
+        pluginPath,
+        classIndex,
+        trackId: targetScope,
+      });
       const next = [...instances, res.instance];
       setInstances(next);
-      syncTrackInserts(targetTrackId, next);
-      setStatus(`Insertado ${res.instance.name} (PDC ${res.instance.latencySamples} muestras) en pista ${targetTrackId}.`);
+      syncScopeSlots(targetScope, next);
+      setStatus(
+        `Insertado ${res.instance.name} (PDC ${res.instance.latencySamples} muestras) en ${targetScope}. Activo en reproducción y exportación.`
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudo instanciar el plugin.');
     } finally {
@@ -103,11 +145,24 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
       const res = await updateVst3Instance(inst.instanceId, { params: { [String(paramId)]: plainValue } });
       setInstances((prev) => {
         const updated = prev.map((x) => (x.instanceId === inst.instanceId ? res.instance : x));
-        if (typeof inst.trackId === 'number') syncTrackInserts(inst.trackId, updated);
+        syncScopeSlots(inst.trackId, updated);
         return updated;
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Error actualizando parámetro.');
+    }
+  }
+
+  async function handleDryWetChange(inst: HostedVstInstance, dryWet: number) {
+    try {
+      const res = await updateVst3Instance(inst.instanceId, { dryWet });
+      setInstances((prev) => {
+        const updated = prev.map((x) => (x.instanceId === inst.instanceId ? res.instance : x));
+        syncScopeSlots(inst.trackId, updated);
+        return updated;
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Error actualizando Dry/Wet.');
     }
   }
 
@@ -116,7 +171,7 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
       const res = await updateVst3Instance(inst.instanceId, { bypassed: !inst.bypassed });
       setInstances((prev) => {
         const updated = prev.map((x) => (x.instanceId === inst.instanceId ? res.instance : x));
-        if (typeof inst.trackId === 'number') syncTrackInserts(inst.trackId, updated);
+        syncScopeSlots(inst.trackId, updated);
         return updated;
       });
     } catch (e) {
@@ -124,45 +179,54 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
     }
   }
 
+  function handleMove(inst: HostedVstInstance, delta: -1 | 1) {
+    const idx = instances.findIndex((x) => x.instanceId === inst.instanceId);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= instances.length) return;
+    const next = [...instances];
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved);
+    setInstances(next);
+    syncScopeSlots(inst.trackId, next);
+  }
+
   async function handleRemove(inst: HostedVstInstance) {
     try {
       await deleteVst3Instance(inst.instanceId);
       const next = instances.filter((x) => x.instanceId !== inst.instanceId);
       setInstances(next);
-      if (typeof inst.trackId === 'number') syncTrackInserts(inst.trackId, next);
+      syncScopeSlots(inst.trackId, next);
       setStatus(`Instancia ${inst.name} eliminada.`);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Error eliminando instancia.');
     }
   }
 
-  async function handleAudition(inst: HostedVstInstance) {
+  async function handlePreviewTrack(inst: HostedVstInstance) {
     setBusy(true);
     setError('');
     try {
+      const key = typeof inst.trackId === 'number' ? `track:${inst.trackId}` : String(inst.trackId ?? '');
+      const tid = key.startsWith('track:') ? Number(key.slice(6)) : null;
+      const track = tid != null ? tracks.find((t) => t.id === tid) : undefined;
       let wavBuf: ArrayBuffer;
       if (inst.instrument) {
-        const r = await renderVst3Midi(
-          inst.instanceId,
-          [
-            { startSec: 0.05, durationSec: 0.45, pitch: 60, velocity: 0.85 },
-            { startSec: 0.05, durationSec: 0.45, pitch: 64, velocity: 0.85 },
-            { startSec: 0.05, durationSec: 0.45, pitch: 67, velocity: 0.85 },
-          ],
-          1.0,
-          48000
-        );
+        if (!track?.midiClip?.notes?.length) {
+          throw new Error('La pista VSTi no tiene notas MIDI cargadas. Añade notas en Piano Roll o SMART ENGINE.');
+        }
+        const notes = expandMidiClipForVsti(track.midiClip);
+        const dur = Math.max(0.5, ...notes.map((n) => n.startSec + n.durationSec + 0.4));
+        const r = await renderVst3Midi(inst.instanceId, notes, dur, 48000);
         wavBuf = r.wav;
-        setStatus(`VSTi ${inst.name} renderizado (acorde C mayor, pico ${r.peak.toFixed(3)}).`);
+        setStatus(`VSTi ${inst.name} renderizado con ${notes.length} notas MIDI reales (pico ${r.peak.toFixed(3)}).`);
       } else {
-        const track = tracks.find((t) => t.id === inst.trackId);
         if (!track?.audioBuffer) {
-          throw new Error('La pista asignada no tiene audio cargado para procesar con este efecto VST3.');
+          throw new Error('La pista asignada no tiene audio cargado. Usa Play o Exportar para escuchar en el grafo completo.');
         }
         const rawWav = floatMasterWav(track.audioBuffer);
         const r = await renderVst3Audio(inst.instanceId, await rawWav.arrayBuffer(), track.audioBuffer.sampleRate, true);
         wavBuf = r.wav;
-        setStatus(`Procesado real por ${inst.name} (PDC ${r.latencySamples} muestras, pico ${r.peak.toFixed(3)}).`);
+        setStatus(`Preescucha ${inst.name} (PDC ${r.latencySamples} smp, pico ${r.peak.toFixed(3)}).`);
       }
       const url = URL.createObjectURL(new Blob([wavBuf], { type: 'audio/wav' }));
       const audio = new Audio(url);
@@ -188,18 +252,22 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
   return (
     <section className="jmc-signal-host-panel" aria-label="SIGNAL HOST VST3 y VSTi">
       <header style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', marginBottom: '10px' }}>
-        <strong>SIGNAL HOST · VST3 / VSTi (Fuera de proceso · PDC)</strong>
+        <strong>SIGNAL HOST · VST3 / VSTi (Grafo Play + Export · PDC)</strong>
         <label style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', fontSize: '12px' }}>
-          Pista destino
+          Destino
           <select
-            aria-label="Pista destino VST3"
-            value={targetTrackId}
+            aria-label="Destino VST3"
+            value={targetScope}
             disabled={locked}
-            onChange={(e) => setTargetTrackId(Number(e.target.value))}
+            onChange={(e) => setTargetScope(e.target.value)}
           >
             {tracks.map((t) => (
-              <option key={t.id} value={t.id}>{t.name}</option>
+              <option key={`track:${t.id}`} value={`track:${t.id}`}>Pista: {t.name}</option>
             ))}
+            {buses.map((b) => (
+              <option key={`bus:${b.id}`} value={`bus:${b.id}`}>Bus: {b.name}</option>
+            ))}
+            <option value="master">Master Bus</option>
           </select>
         </label>
         <input
@@ -232,7 +300,7 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
                     <strong>{c.name}</strong> · <span>{c.vendor}</span> · <span>{c.instrument ? 'VSTi Instrumento' : 'VST3 Efecto'}</span>
                   </div>
                   <button type="button" disabled={locked || busy} onClick={() => void handleInsert(p.path, c.index)}>
-                    Insertar en pista {targetTrackId}
+                    Insertar en {targetScope}
                   </button>
                 </div>
               ))
@@ -245,28 +313,38 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
         <h4 style={{ fontSize: '12px', marginBottom: '6px' }}>Rack de instancias activas ({instances.length})</h4>
         {instances.length === 0 && (
           <p style={{ fontSize: '12px', opacity: 0.75 }}>
-            No hay instancias VST3/VSTi insertadas. Pulsa «Escanear VST3 / VSTi» para cargar plugins instalados o los de referencia MIT.
+            No hay instancias VST3/VSTi insertadas. Pulsa «Escanear VST3 / VSTi» para insertar plugins en pistas, buses o Master.
           </p>
         )}
-        <div style={{ display: 'grid', gap: '10px' }}>
-          {instances.map((inst) => (
-            <article
-              key={inst.instanceId}
-              style={{ padding: '10px', border: '1px solid var(--jmc-border)', borderRadius: '8px', background: 'var(--jmc-panel)' }}
-            >
-              <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+        <div style={{ display: 'grid', gap: '8px' }}>
+          {instances.map((inst, idx) => (
+            <article key={inst.instanceId} style={{ padding: '8px 10px', border: '1px solid var(--jmc-border)', borderRadius: '8px', background: 'var(--jmc-panel)' }}>
+              <header style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '6px', marginBottom: '6px' }}>
                 <div>
-                  <strong>{inst.name}</strong>{' '}
-                  <small>
-                    ({inst.instrument ? 'VSTi' : 'FX'} · Pista {String(inst.trackId ?? 'Master')} · PDC {inst.latencySamples} muestras)
-                  </small>
+                  <strong>{inst.name}</strong> <small>({inst.instrument ? 'VSTi' : 'VST3'} · {String(inst.trackId ?? 'master')} · PDC {inst.latencySamples} smp)</small>
                 </div>
-                <div style={{ display: 'flex', gap: '6px' }}>
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                  {!inst.instrument && (
+                    <label style={{ fontSize: '11px' }}>
+                      Mix {inst.dryWet}%
+                      <input
+                        type="range"
+                        aria-label={`Dry/Wet ${inst.name}`}
+                        min={0}
+                        max={100}
+                        value={inst.dryWet}
+                        disabled={locked}
+                        onChange={(e) => void handleDryWetChange(inst, Number(e.target.value))}
+                      />
+                    </label>
+                  )}
+                  <button type="button" disabled={locked || idx === 0} onClick={() => handleMove(inst, -1)} title="Subir orden">▲</button>
+                  <button type="button" disabled={locked || idx === instances.length - 1} onClick={() => handleMove(inst, 1)} title="Bajar orden">▼</button>
                   <button type="button" disabled={locked} aria-pressed={inst.bypassed} onClick={() => void handleBypass(inst)}>
-                    {inst.bypassed ? 'Bypass ON' : 'Activo'}
+                    {inst.bypassed ? 'Bypassed' : 'Activo'}
                   </button>
-                  <button type="button" disabled={locked || busy} onClick={() => void handleAudition(inst)}>
-                    {inst.instrument ? 'Audicionar VSTi' : 'Procesar y escuchar'}
+                  <button type="button" disabled={locked || busy} onClick={() => void handlePreviewTrack(inst)}>
+                    Preescucha
                   </button>
                   {inst.hasEditor && (
                     <button type="button" disabled={locked} onClick={() => void handleOpenGui(inst)}>
@@ -278,22 +356,21 @@ export function SignalHostPanel({ tracks, locked, onUpdateTrackMix }: SignalHost
                   </button>
                 </div>
               </header>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '8px' }}>
-                {inst.parameters.slice(0, 12).map((pr) => {
-                  const cur = inst.params[String(pr.id)] ?? pr.plain;
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: '6px' }}>
+                {(inst.parameters || []).map((pm) => {
+                  const val = typeof inst.params?.[String(pm.id)] === 'number' ? inst.params[String(pm.id)] : pm.plain;
                   return (
-                    <label key={pr.id} style={{ display: 'flex', flexDirection: 'column', gap: '2px', fontSize: '11px' }}>
-                      <span>
-                        {pr.title}: <strong>{Number(cur).toFixed(2)} {pr.units}</strong>
-                      </span>
+                    <label key={pm.id} style={{ display: 'flex', flexDirection: 'column', fontSize: '11px' }}>
+                      <span>{pm.title}: <strong>{val.toFixed(2)}{pm.units ? ` ${pm.units}` : ''}</strong></span>
                       <input
                         type="range"
-                        min={pr.title === 'Gain' || pr.title === 'Volume' ? -24 : pr.stepCount === 1 ? 0 : 0}
-                        max={pr.title === 'Gain' ? 24 : pr.title === 'Cutoff' ? 20000 : pr.stepCount === 1 ? 1 : 100}
-                        step={pr.stepCount === 1 ? 1 : 0.5}
-                        value={cur}
+                        aria-label={`${pm.title} · ${inst.name}`}
+                        min={pm.title.toLowerCase().includes('gain') ? -24 : 0}
+                        max={pm.title.toLowerCase().includes('gain') ? 24 : 1}
+                        step={pm.title.toLowerCase().includes('gain') ? 0.02 : 0.01}
+                        value={val}
                         disabled={locked}
-                        onChange={(e) => void handleParamChange(inst, pr.id, Number(e.target.value))}
+                        onChange={(e) => void handleParamChange(inst, pm.id, Number(e.target.value))}
                       />
                     </label>
                   );

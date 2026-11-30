@@ -1,10 +1,20 @@
 /**
- * JMC OFFLINE MIX RENDERER — Fast blockwise offline stereo & stem renderer.
- * Runs faster-than-realtime without playing through speakers, applies SIGNAL DSP (20 processors),
- * SIGNAL ROUTING (Buses/Groups/Pre-Post Aux/Sidechain), exact full-graph PDC alignment,
- * and measures BS.1770-4 LUFS / True Peak / Correlation.
+ * JMC OFFLINE MIX RENDERER — Unified blockwise stereo & stem renderer.
+ * Supports:
+ *  - O(blockSize) blockwise source reading and output streaming (60-minute sessions without materializing full arrays)
+ *  - SIGNAL DSP (20 stereo Float32 processors) + Legacy 3-band EQ preservation + Automation lanes
+ *  - SIGNAL HOST (real out-of-process VST3 FX on tracks/buses/master + VSTi MIDI synthesis via renderMixOfflineAsync)
+ *  - SIGNAL ROUTING (Buses/Groups/Pre-Post Aux/Sidechain/cycle check) with exact PDC ONLY for executed plugins
+ *  - BS.1770-4 LUFS / 4x True Peak / Phase Correlation metering
  */
-import type { MixBusConfig, SignalDspSlot } from '../types/studio';
+import type {
+  AutomationLane,
+  MidiTrackClip,
+  MixBusConfig,
+  SignalDspSlot,
+  VstPluginSlot,
+} from '../types/studio';
+import { evaluateAutomationLane as evaluateAutomation } from '../utils/clipEditing';
 import { SignalMeterSuite, type SignalMeterSnapshot } from './lufsCorrelationMeter';
 import { SignalDspRack } from './signalDspRack';
 import {
@@ -16,9 +26,18 @@ import {
 } from './signalRoutingGraph';
 
 export interface OfflineTrackSource extends TrackRouteInput {
-  /** Planar stereo source buffers (L, R) already aligned to project timeline [0..totalFrames]. */
-  left: Float32Array;
-  right: Float32Array;
+  /** Planar stereo source buffers (L, R) aligned to project timeline [0..totalFrames]. Optional if readBlock is provided. */
+  left?: Float32Array;
+  right?: Float32Array;
+  /** Blockwise source reader for O(blockSize) streaming on long sessions. */
+  readBlock?: (startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void;
+  /** Optional legacy 3-band EQ preserved when rendering through SIGNAL graph. */
+  legacyEq?: { lowDb: number; midDb: number; highDb: number };
+  /** Optional automation lanes (volume/pan) evaluated per block. */
+  automationLanes?: readonly AutomationLane[];
+  /** Optional MIDI clip & VSTi slot for virtual instrument synthesis. */
+  midiClip?: MidiTrackClip;
+  vstiInstrument?: VstPluginSlot | null;
 }
 
 export interface OfflineMixOptions {
@@ -29,8 +48,41 @@ export interface OfflineMixOptions {
   buses?: readonly MixBusConfig[];
   masterVolume?: number;
   masterDsp?: readonly SignalDspSlot[];
+  masterVst?: readonly VstPluginSlot[];
   compensateMasterLatency?: boolean;
   onProgress?: (fraction: number) => void;
+  /** Optional streaming output sink for O(blockSize) long-session export. */
+  onOutputBlock?: (left: Float32Array, right: Float32Array, frameOffset: number) => void;
+  /** If true (with onOutputBlock), skips allocating full outL/outR arrays. */
+  skipOutputBuffer?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface VstChainProcessResult {
+  left: Float32Array;
+  right: Float32Array;
+  /** Actual latency in samples introduced by the executed chain (0 if host already trimmed latency). */
+  appliedLatencySamples: number;
+}
+
+export interface AsyncOfflineMixOptions extends Omit<OfflineMixOptions, 'onOutputBlock'> {
+  onOutputBlock?: (left: Float32Array, right: Float32Array, frameOffset: number) => void | Promise<void>;
+  /** Execute active VST3 FX slots on a planar stereo buffer (tracks, buses, master). */
+  processVstChain?: (
+    scopeKey: string,
+    slots: readonly VstPluginSlot[],
+    left: Float32Array,
+    right: Float32Array,
+    sampleRate: number,
+    signal?: AbortSignal
+  ) => Promise<VstChainProcessResult>;
+  /** Synthesize a MIDI track through its VSTi instrument. */
+  renderVstiTrack?: (
+    track: OfflineTrackSource,
+    totalFrames: number,
+    sampleRate: number,
+    signal?: AbortSignal
+  ) => Promise<{ left: Float32Array; right: Float32Array } | null>;
 }
 
 export interface OfflineMixResult {
@@ -42,8 +94,57 @@ export interface OfflineMixResult {
   elapsedMs: number;
 }
 
+function readTrackSource(
+  t: OfflineTrackSource,
+  pos: number,
+  n: number,
+  outL: Float32Array,
+  outR: Float32Array
+): void {
+  if (t.readBlock) {
+    t.readBlock(pos, n, outL, outR);
+    return;
+  }
+  const srcL = t.left;
+  const srcR = t.right ?? t.left;
+  const srcLen = srcL ? Math.min(srcL.length, srcR!.length) : 0;
+  for (let i = 0; i < n; i++) {
+    const idx = pos + i;
+    outL[i] = idx < srcLen ? srcL![idx] : 0;
+    outR[i] = idx < srcLen ? srcR![idx] : 0;
+  }
+}
+
+function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
+  const slots: SignalDspSlot[] = [];
+  if (t.legacyEq && (t.legacyEq.lowDb !== 0 || t.legacyEq.midDb !== 0 || t.legacyEq.highDb !== 0)) {
+    slots.push({
+      id: `__legacy_eq_${t.id}`,
+      type: 'parametric_eq',
+      enabled: true,
+      dryWet: 100,
+      params: {
+        lowGainDb: t.legacyEq.lowDb,
+        midGainDb: t.legacyEq.midDb,
+        highGainDb: t.legacyEq.highDb,
+        lowFreq: 160,
+        midFreq: 1000,
+        highFreq: 4200,
+      },
+    });
+  }
+  for (const s of t.dspSlots) slots.push(s);
+  return slots;
+}
+
+function activeFxVstSlots(slots: readonly VstPluginSlot[] | undefined): VstPluginSlot[] {
+  return (slots ?? []).filter((v) => v.enabled && !v.bypassed && !v.missingOnSystem && !v.isInstrument);
+}
+
 /**
- * Render the complete mix offline in fixed blocks with exact PDC delay lines and master latency trim.
+ * Synchronous blockwise offline mix renderer (SIGNAL DSP + Routing + Buses + Aux + Sidechain + Master DSP).
+ * NOTE: Does NOT execute out-of-process VST3 plugins; accordingly, VST3 latency is NOT added to PDC here
+ * so phantom latency compensation can never occur. Use `renderMixOfflineAsync` when VST3/VSTi are active.
  */
 export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -55,7 +156,8 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
   const masterGain = opts.masterVolume ?? 1;
   const compensate = opts.compensateMasterLatency !== false;
 
-  const plan = buildRoutingPlan(opts.tracks, buses, masterDsp, []);
+  // Never include VST latency when VSTs are not executed in synchronous mode
+  const plan = buildRoutingPlan(opts.tracks, buses, masterDsp, [], { includeVstLatency: false });
   if (!plan.valid) {
     throw new Error(`Ciclo de ruteo detectado en buses: ${plan.cycleNodes.join(', ')}`);
   }
@@ -66,18 +168,21 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
   const masterLat = plan.totalMasterLatency;
   const renderFrames = totalFrames + (compensate ? masterLat : 0);
 
-  const outL = new Float32Array(totalFrames);
-  const outR = new Float32Array(totalFrames);
+  const allocateOut = !(opts.skipOutputBuffer && opts.onOutputBlock);
+  const outL = allocateOut ? new Float32Array(totalFrames) : new Float32Array(0);
+  const outR = allocateOut ? new Float32Array(totalFrames) : new Float32Array(0);
   const meters = new SignalMeterSuite(fs);
 
-  // One DSP rack per track, per bus, and master
   const trackRacks = new Map<number, SignalDspRack>();
-  for (const t of activeTracks) trackRacks.set(t.id, new SignalDspRack(fs));
+  const trackEffectiveDsp = new Map<number, SignalDspSlot[]>();
+  for (const t of activeTracks) {
+    trackRacks.set(t.id, new SignalDspRack(fs));
+    trackEffectiveDsp.set(t.id, buildEffectiveTrackDsp(t));
+  }
   const busRacks = new Map<string, SignalDspRack>();
   for (const b of buses) busRacks.set(b.id, new SignalDspRack(fs));
   const masterRack = new SignalDspRack(fs);
 
-  // Delay lines per edge
   const delays = new Map<string, StereoDelayLine>();
   const getDelay = (key: string) => {
     let d = delays.get(key);
@@ -91,13 +196,14 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
   const busMap = new Map<string, MixBusConfig>();
   for (const b of buses) busMap.set(b.id, b);
 
-  // Reusable block scratch buffers
   const blkL = new Float32Array(blockSize);
   const blkR = new Float32Array(blockSize);
   const preL = new Float32Array(blockSize);
   const preR = new Float32Array(blockSize);
   const dlyL = new Float32Array(blockSize);
   const dlyR = new Float32Array(blockSize);
+  const scL = new Float32Array(blockSize);
+  const scR = new Float32Array(blockSize);
   const scMono = new Float32Array(blockSize);
 
   const busAccumL = new Map<string, Float32Array>();
@@ -113,46 +219,54 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
   const skip = compensate ? masterLat : 0;
 
   for (let pos = 0; pos < renderFrames; pos += blockSize) {
+    opts.signal?.throwIfAborted();
     const n = Math.min(blockSize, renderFrames - pos);
     for (const key of plan.order) {
       busAccumL.get(key)!.fill(0, 0, n);
       busAccumR.get(key)!.fill(0, 0, n);
     }
 
+    const blockTimeSec = pos / fs;
+
     // 1. Process each active track -> destination bus / master + aux sends
     for (const t of activeTracks) {
-      const srcLen = Math.min(t.left.length, t.right.length);
-      for (let i = 0; i < n; i++) {
-        const idx = pos + i;
-        const l = idx < srcLen ? t.left[idx] : 0;
-        const r = idx < srcLen ? t.right[idx] : 0;
-        preL[i] = l;
-        preR[i] = r;
-        blkL[i] = l;
-        blkR[i] = r;
-      }
+      readTrackSource(t, pos, n, blkL, blkR);
+      preL.set(blkL.subarray(0, n));
+      preR.set(blkR.subarray(0, n));
 
-      // Optional sidechain mono detector
       let sc: Float32Array | undefined;
       if (t.sidechainSourceTrackId != null) {
         const scTrack = trackSourceMap.get(t.sidechainSourceTrackId);
         if (scTrack) {
-          const scLen = Math.min(scTrack.left.length, scTrack.right.length);
-          for (let i = 0; i < n; i++) {
-            const idx = pos + i;
-            scMono[i] = idx < scLen ? 0.5 * (scTrack.left[idx] + scTrack.right[idx]) : 0;
-          }
+          readTrackSource(scTrack, pos, n, scL, scR);
+          for (let i = 0; i < n; i++) scMono[i] = 0.5 * (scL[i] + scR[i]);
           sc = scMono.subarray(0, n);
         }
       }
 
-      if (t.dspSlots.length > 0) {
-        trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), t.dspSlots, sc);
+      const effDsp = trackEffectiveDsp.get(t.id)!;
+      if (effDsp.length > 0) {
+        trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
       }
 
-      const [panL, panR] = equalPowerPanGains(t.pan);
-      const gainL = t.volume * panL;
-      const gainR = t.volume * panR;
+      let trackVol = t.volume;
+      let trackPan = t.pan;
+      if (t.automationLanes?.length) {
+        for (const lane of t.automationLanes) {
+          if (!lane.enabled || !lane.points.length) continue;
+          if (lane.target === 'volume') {
+            const v = evaluateAutomation(lane, blockTimeSec);
+            if (v !== null) trackVol = v > 2 ? v / 80 : v;
+          } else if (lane.target === 'pan') {
+            const v = evaluateAutomation(lane, blockTimeSec);
+            if (v !== null) trackPan = Math.max(-1, Math.min(1, v));
+          }
+        }
+      }
+
+      const [panL, panR] = equalPowerPanGains(trackPan);
+      const gainL = trackVol * panL;
+      const gainR = trackVol * panR;
 
       // Pre-fader and post-fader aux sends
       for (const send of t.auxSends ?? []) {
@@ -163,14 +277,14 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
         getDelay(edgeKey).process(srcL.subarray(0, n), srcR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
         const accL = busAccumL.get(send.busId)!;
         const accR = busAccumR.get(send.busId)!;
-        const lvl = send.level * (send.preFader ? 1 : t.volume);
+        const sendNorm = send.level > 1 ? send.level / 100 : send.level;
+        const lvl = sendNorm * (send.preFader ? 1 : trackVol);
         for (let i = 0; i < n; i++) {
           accL[i] += dlyL[i] * lvl;
           accR[i] += dlyR[i] * lvl;
         }
       }
 
-      // Apply fader + pan to main output
       for (let i = 0; i < n; i++) {
         blkL[i] *= gainL;
         blkR[i] *= gainR;
@@ -216,7 +330,7 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
       }
     }
 
-    // 3. Master DSP + gain + output copy with PDC latency trim
+    // 3. Master DSP + gain + output copy/stream with PDC latency trim
     const mL = busAccumL.get('master')!.subarray(0, n);
     const mR = busAccumR.get('master')!.subarray(0, n);
     if (masterDsp.length > 0) {
@@ -227,18 +341,22 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
       const r = mR[i] * masterGain;
       mL[i] = Number.isFinite(l) ? l : 0;
       mR[i] = Number.isFinite(r) ? r : 0;
-      const outIdx = pos + i - skip;
-      if (outIdx >= 0 && outIdx < totalFrames) {
-        outL[outIdx] = mL[i];
-        outR[outIdx] = mR[i];
-      }
     }
 
     if (pos + n > skip) {
       const validStart = Math.max(0, skip - pos);
       const validEnd = Math.min(n, skip + totalFrames - pos);
-      if (validEnd > validStart) {
-        meters.analyzeBlock(mL.subarray(validStart, validEnd), mR.subarray(validStart, validEnd));
+      const validCount = validEnd - validStart;
+      if (validCount > 0) {
+        const outOffset = pos + validStart - skip;
+        const sliceL = mL.subarray(validStart, validEnd);
+        const sliceR = mR.subarray(validStart, validEnd);
+        if (allocateOut) {
+          outL.set(sliceL, outOffset);
+          outR.set(sliceR, outOffset);
+        }
+        opts.onOutputBlock?.(sliceL, sliceR, outOffset);
+        meters.analyzeBlock(sliceL, sliceR);
       }
     }
 
@@ -257,3 +375,475 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
     elapsedMs,
   };
 }
+
+/**
+ * Asynchronous unified mix renderer that executes real VSTi MIDI synthesis and real VST3 FX chains
+ * on tracks, buses, and master with exact full-graph PDC (zero double-compensation, zero phantom PDC).
+ */
+export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promise<OfflineMixResult> {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const fs = opts.sampleRate || 48000;
+  const totalFrames = Math.max(0, Math.floor(opts.totalFrames));
+  const buses = opts.buses ?? [];
+  const masterDsp = opts.masterDsp ?? [];
+  const masterVst = opts.masterVst ?? [];
+  const masterGain = opts.masterVolume ?? 1;
+  const compensate = opts.compensateMasterLatency !== false;
+  const anySolo = opts.tracks.some((t) => t.solo);
+
+  const hasBusVst = buses.some((b) => !b.muted && activeFxVstSlots(b.vstInserts).length > 0);
+  const hasMasterVst = activeFxVstSlots(masterVst).length > 0;
+  const hasTrackVst = opts.tracks.some(
+    (t) => !t.muted && (!anySolo || t.solo) && activeFxVstSlots(t.vstSlots).length > 0
+  );
+  const hasVsti = opts.tracks.some(
+    (t) =>
+      !t.muted &&
+      (!anySolo || t.solo) &&
+      Boolean(t.midiClip?.notes?.length) &&
+      Boolean(t.vstiInstrument || t.vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed))
+  );
+
+  // Fast path: if no VST3/VSTi is active and no async output sink, run synchronous O(blockSize) engine directly
+  if (!hasTrackVst && !hasBusVst && !hasMasterVst && !hasVsti) {
+    return renderMixOffline({
+      ...opts,
+      masterVst: [],
+      onOutputBlock: opts.onOutputBlock
+        ? (l, r, off) => {
+            void opts.onOutputBlock!(l, r, off);
+          }
+        : undefined,
+    });
+  }
+
+  if ((hasTrackVst || hasBusVst || hasMasterVst) && !opts.processVstChain) {
+    throw new Error('Hay plugins VST3 activos en el grafo pero no se proporcionó procesador SIGNAL HOST.');
+  }
+  if (hasVsti && !opts.renderVstiTrack) {
+    throw new Error('Hay pistas MIDI con VSTi activas pero no se proporcionó sintetizador SIGNAL HOST.');
+  }
+
+  // Stage 1: Synthesize VSTi tracks & process per-track VST3 FX chains (recording actual applied latency)
+  const preparedTracks: OfflineTrackSource[] = [];
+  for (const t of opts.tracks) {
+    opts.signal?.throwIfAborted();
+    const isActive = !t.muted && (!anySolo || t.solo);
+    if (!isActive) {
+      preparedTracks.push(t);
+      continue;
+    }
+
+    let workL: Float32Array | null = t.left ? new Float32Array(t.left) : null;
+    let workR: Float32Array | null = t.right ? new Float32Array(t.right) : workL ? new Float32Array(workL) : null;
+
+    // 1a. Synthesize VSTi if track has MIDI notes and a VSTi instrument
+    const trackHasVsti =
+      Boolean(t.midiClip?.notes?.length) &&
+      Boolean(t.vstiInstrument || t.vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed));
+    if (trackHasVsti && opts.renderVstiTrack) {
+      const synth = await opts.renderVstiTrack(t, totalFrames, fs, opts.signal);
+      if (synth) {
+        if (!workL || !workR) {
+          workL = synth.left;
+          workR = synth.right;
+        } else {
+          const len = Math.max(workL.length, synth.left.length);
+          const mixL = new Float32Array(len);
+          const mixR = new Float32Array(len);
+          mixL.set(workL);
+          mixR.set(workR);
+          for (let i = 0; i < synth.left.length; i++) {
+            mixL[i] += synth.left[i];
+            mixR[i] += synth.right[i];
+          }
+          workL = mixL;
+          workR = mixR;
+        }
+      }
+    }
+
+    // 1b. Execute per-track VST3 FX chain in strict order
+    const fxSlots = activeFxVstSlots(t.vstSlots);
+    let updatedVstSlots = t.vstSlots;
+    if (fxSlots.length > 0 && opts.processVstChain) {
+      if (!workL || !workR) {
+        workL = new Float32Array(totalFrames);
+        workR = new Float32Array(totalFrames);
+        if (t.readBlock) t.readBlock(0, totalFrames, workL, workR);
+      }
+      const processed = await opts.processVstChain(
+        `track:${t.id}`,
+        fxSlots,
+        workL,
+        workR,
+        fs,
+        opts.signal
+      );
+      workL = processed.left;
+      workR = processed.right;
+      // Record exact applied latency (0 if host already compensated, >0 if uncompensated for DAG PDC)
+      updatedVstSlots = fxSlots.map((slot, idx) => ({
+        ...slot,
+        latencySamples: idx === 0 ? processed.appliedLatencySamples : 0,
+      }));
+    }
+
+    preparedTracks.push({
+      ...t,
+      left: workL ?? t.left,
+      right: workR ?? t.right,
+      readBlock: workL ? undefined : t.readBlock,
+      vstSlots: updatedVstSlots,
+    });
+  }
+
+  // Stage 2: Build routing plan with exact executed VST latencies
+  const plan = buildRoutingPlan(preparedTracks, buses, masterDsp, masterVst, {
+    includeVstLatency: true,
+  });
+  if (!plan.valid) {
+    throw new Error(`Ciclo de ruteo detectado en buses: ${plan.cycleNodes.join(', ')}`);
+  }
+
+  // If no bus/master VST3 is active, we can evaluate the entire DAG with exact PDC in one pass!
+  // Otherwise, evaluate buses in topological order with bus VST3 chains, then master DSP + master VST3.
+  const busMap = new Map<string, MixBusConfig>();
+  for (const b of buses) busMap.set(b.id, b);
+
+  const activeTracks = preparedTracks.filter((t) => !t.muted && (!anySolo || t.solo));
+  const masterLat = plan.totalMasterLatency;
+  const renderFrames = totalFrames + (compensate ? masterLat : 0);
+  const skip = compensate ? masterLat : 0;
+
+  // Allocate per-node planar accumulators when buses or master have VST3, else use standard blockwise pass
+  if (!hasBusVst && !hasMasterVst) {
+    // Evaluate tracks -> buses -> master with exact PDC including track VST latencies
+    const outL = new Float32Array(totalFrames);
+    const outR = new Float32Array(totalFrames);
+    const meters = new SignalMeterSuite(fs);
+    const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+
+    const trackRacks = new Map<number, SignalDspRack>();
+    const trackEffectiveDsp = new Map<number, SignalDspSlot[]>();
+    for (const t of activeTracks) {
+      trackRacks.set(t.id, new SignalDspRack(fs));
+      trackEffectiveDsp.set(t.id, buildEffectiveTrackDsp(t));
+    }
+    const busRacks = new Map<string, SignalDspRack>();
+    for (const b of buses) busRacks.set(b.id, new SignalDspRack(fs));
+    const masterRack = new SignalDspRack(fs);
+
+    const delays = new Map<string, StereoDelayLine>();
+    const getDelay = (key: string) => {
+      let d = delays.get(key);
+      if (!d) {
+        d = new StereoDelayLine(plan.pathDelayCompensation[key] ?? 0);
+        delays.set(key, d);
+      }
+      return d;
+    };
+
+    const blkL = new Float32Array(blockSize);
+    const blkR = new Float32Array(blockSize);
+    const preL = new Float32Array(blockSize);
+    const preR = new Float32Array(blockSize);
+    const dlyL = new Float32Array(blockSize);
+    const dlyR = new Float32Array(blockSize);
+    const scL = new Float32Array(blockSize);
+    const scR = new Float32Array(blockSize);
+    const scMono = new Float32Array(blockSize);
+    const busAccumL = new Map<string, Float32Array>();
+    const busAccumR = new Map<string, Float32Array>();
+    for (const nodeId of plan.order) {
+      busAccumL.set(nodeId, new Float32Array(blockSize));
+      busAccumR.set(nodeId, new Float32Array(blockSize));
+    }
+    const trackSourceMap = new Map<number, OfflineTrackSource>();
+    for (const t of preparedTracks) trackSourceMap.set(t.id, t);
+
+    for (let pos = 0; pos < renderFrames; pos += blockSize) {
+      opts.signal?.throwIfAborted();
+      const n = Math.min(blockSize, renderFrames - pos);
+      for (const key of plan.order) {
+        busAccumL.get(key)!.fill(0, 0, n);
+        busAccumR.get(key)!.fill(0, 0, n);
+      }
+      const blockTimeSec = pos / fs;
+
+      for (const t of activeTracks) {
+        readTrackSource(t, pos, n, blkL, blkR);
+        preL.set(blkL.subarray(0, n));
+        preR.set(blkR.subarray(0, n));
+        let sc: Float32Array | undefined;
+        if (t.sidechainSourceTrackId != null) {
+          const scTrack = trackSourceMap.get(t.sidechainSourceTrackId);
+          if (scTrack) {
+            readTrackSource(scTrack, pos, n, scL, scR);
+            for (let i = 0; i < n; i++) scMono[i] = 0.5 * (scL[i] + scR[i]);
+            sc = scMono.subarray(0, n);
+          }
+        }
+        const effDsp = trackEffectiveDsp.get(t.id)!;
+        if (effDsp.length > 0) {
+          trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
+        }
+        let trackVol = t.volume;
+        let trackPan = t.pan;
+        if (t.automationLanes?.length) {
+          for (const lane of t.automationLanes) {
+            if (!lane.enabled || !lane.points.length) continue;
+            if (lane.target === 'volume') {
+              const v = evaluateAutomation(lane, blockTimeSec);
+              if (v !== null) trackVol = v > 2 ? v / 80 : v;
+            } else if (lane.target === 'pan') {
+              const v = evaluateAutomation(lane, blockTimeSec);
+              if (v !== null) trackPan = Math.max(-1, Math.min(1, v));
+            }
+          }
+        }
+        const [panL, panR] = equalPowerPanGains(trackPan);
+        const gainL = trackVol * panL;
+        const gainR = trackVol * panR;
+
+        for (const send of t.auxSends ?? []) {
+          if (!send.enabled || !busMap.has(send.busId) || send.level <= 0) continue;
+          const srcL = send.preFader ? preL : blkL;
+          const srcR = send.preFader ? preR : blkR;
+          const edgeKey = `track:${t.id}:aux->${send.busId}`;
+          getDelay(edgeKey).process(srcL.subarray(0, n), srcR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
+          const accL = busAccumL.get(send.busId)!;
+          const accR = busAccumR.get(send.busId)!;
+          const sendNorm = send.level > 1 ? send.level / 100 : send.level;
+          const lvl = sendNorm * (send.preFader ? 1 : trackVol);
+          for (let i = 0; i < n; i++) {
+            accL[i] += dlyL[i] * lvl;
+            accR[i] += dlyR[i] * lvl;
+          }
+        }
+
+        for (let i = 0; i < n; i++) {
+          blkL[i] *= gainL;
+          blkR[i] *= gainR;
+        }
+        const dest = t.outputBusId && busMap.has(t.outputBusId) ? t.outputBusId : 'master';
+        const edgeKey = `track:${t.id}->${dest}`;
+        getDelay(edgeKey).process(blkL.subarray(0, n), blkR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
+        const accL = busAccumL.get(dest)!;
+        const accR = busAccumR.get(dest)!;
+        for (let i = 0; i < n; i++) {
+          accL[i] += dlyL[i];
+          accR[i] += dlyR[i];
+        }
+      }
+
+      for (const nodeId of plan.order) {
+        if (nodeId === 'master') continue;
+        const b = busMap.get(nodeId)!;
+        if (b.muted) continue;
+        const bL = busAccumL.get(nodeId)!.subarray(0, n);
+        const bR = busAccumR.get(nodeId)!.subarray(0, n);
+        if (b.dspChain?.length) busRacks.get(nodeId)!.processBlock(bL, bR, b.dspChain);
+        const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
+        const busGain = b.volume > 2 ? b.volume / 80 : b.volume;
+        const gL = (busGain ?? 1) * pL;
+        const gR = (busGain ?? 1) * pR;
+        for (let i = 0; i < n; i++) { bL[i] *= gL; bR[i] *= gR; }
+        const dest = b.targetBusId && busMap.has(b.targetBusId) ? b.targetBusId : 'master';
+        const edgeKey = `bus:${nodeId}->${dest}`;
+        getDelay(edgeKey).process(bL, bR, dlyL.subarray(0, n), dlyR.subarray(0, n));
+        const accL = busAccumL.get(dest)!;
+        const accR = busAccumR.get(dest)!;
+        for (let i = 0; i < n; i++) { accL[i] += dlyL[i]; accR[i] += dlyR[i]; }
+      }
+
+      const mL = busAccumL.get('master')!.subarray(0, n);
+      const mR = busAccumR.get('master')!.subarray(0, n);
+      if (masterDsp.length > 0) masterRack.processBlock(mL, mR, masterDsp);
+      for (let i = 0; i < n; i++) {
+        const l = mL[i] * masterGain;
+        const r = mR[i] * masterGain;
+        mL[i] = Number.isFinite(l) ? l : 0;
+        mR[i] = Number.isFinite(r) ? r : 0;
+      }
+
+      if (pos + n > skip) {
+        const validStart = Math.max(0, skip - pos);
+        const validEnd = Math.min(n, skip + totalFrames - pos);
+        const validCount = validEnd - validStart;
+        if (validCount > 0) {
+          const outOffset = pos + validStart - skip;
+          const sliceL = mL.subarray(validStart, validEnd);
+          const sliceR = mR.subarray(validStart, validEnd);
+          outL.set(sliceL, outOffset);
+          outR.set(sliceR, outOffset);
+          if (opts.onOutputBlock) await opts.onOutputBlock(sliceL, sliceR, outOffset);
+          meters.analyzeBlock(sliceL, sliceR);
+        }
+      }
+      opts.onProgress?.(Math.min(1, (pos + n) / Math.max(1, renderFrames)));
+    }
+
+    return {
+      sampleRate: fs,
+      left: outL,
+      right: outR,
+      meters: meters.snapshot,
+      routing: plan,
+      elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+    };
+  }
+
+  // Full bus/master VST3 path: render node-by-node in topological order with bus & master VST3 chains
+  const nodeBufL = new Map<string, Float32Array>();
+  const nodeBufR = new Map<string, Float32Array>();
+  for (const nodeId of plan.order) {
+    nodeBufL.set(nodeId, new Float32Array(renderFrames));
+    nodeBufR.set(nodeId, new Float32Array(renderFrames));
+  }
+
+  const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+  const trackSourceMap = new Map<number, OfflineTrackSource>();
+  for (const t of preparedTracks) trackSourceMap.set(t.id, t);
+
+  // Accumulate all tracks into their destination bus / master / aux buffers
+  for (const t of activeTracks) {
+    opts.signal?.throwIfAborted();
+    const rack = new SignalDspRack(fs);
+    const effDsp = buildEffectiveTrackDsp(t);
+    const mainDest = t.outputBusId && busMap.has(t.outputBusId) ? t.outputBusId : 'master';
+    const mainDelay = new StereoDelayLine(plan.pathDelayCompensation[`track:${t.id}->${mainDest}`] ?? 0);
+    const auxDelays = (t.auxSends ?? []).map(
+      (s) => new StereoDelayLine(plan.pathDelayCompensation[`track:${t.id}:aux->${s.busId}`] ?? 0)
+    );
+    const blkL = new Float32Array(blockSize);
+    const blkR = new Float32Array(blockSize);
+    const preL = new Float32Array(blockSize);
+    const preR = new Float32Array(blockSize);
+    const dlyL = new Float32Array(blockSize);
+    const dlyR = new Float32Array(blockSize);
+    const scL = new Float32Array(blockSize);
+    const scR = new Float32Array(blockSize);
+    const scMono = new Float32Array(blockSize);
+
+    for (let pos = 0; pos < renderFrames; pos += blockSize) {
+      const n = Math.min(blockSize, renderFrames - pos);
+      readTrackSource(t, pos, n, blkL, blkR);
+      preL.set(blkL.subarray(0, n));
+      preR.set(blkR.subarray(0, n));
+      let sc: Float32Array | undefined;
+      if (t.sidechainSourceTrackId != null) {
+        const scTrack = trackSourceMap.get(t.sidechainSourceTrackId);
+        if (scTrack) {
+          readTrackSource(scTrack, pos, n, scL, scR);
+          for (let i = 0; i < n; i++) scMono[i] = 0.5 * (scL[i] + scR[i]);
+          sc = scMono.subarray(0, n);
+        }
+      }
+      if (effDsp.length > 0) rack.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
+      const [panL, panR] = equalPowerPanGains(t.pan);
+      const gainL = t.volume * panL;
+      const gainR = t.volume * panR;
+
+      (t.auxSends ?? []).forEach((send, idx) => {
+        if (!send.enabled || !busMap.has(send.busId) || send.level <= 0) return;
+        const srcL = send.preFader ? preL : blkL;
+        const srcR = send.preFader ? preR : blkR;
+        auxDelays[idx].process(srcL.subarray(0, n), srcR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
+        const accL = nodeBufL.get(send.busId)!;
+        const accR = nodeBufR.get(send.busId)!;
+        const sendNorm = send.level > 1 ? send.level / 100 : send.level;
+        const lvl = sendNorm * (send.preFader ? 1 : t.volume);
+        for (let i = 0; i < n; i++) { accL[pos + i] += dlyL[i] * lvl; accR[pos + i] += dlyR[i] * lvl; }
+      });
+
+      for (let i = 0; i < n; i++) { blkL[i] *= gainL; blkR[i] *= gainR; }
+      mainDelay.process(blkL.subarray(0, n), blkR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
+      const accL = nodeBufL.get(mainDest)!;
+      const accR = nodeBufR.get(mainDest)!;
+      for (let i = 0; i < n; i++) { accL[pos + i] += dlyL[i]; accR[pos + i] += dlyR[i]; }
+    }
+  }
+
+  // Evaluate each bus in topological order (Bus DSP -> Bus VST3 -> gain/pan -> PDC delay -> parent/master)
+  for (const nodeId of plan.order) {
+    if (nodeId === 'master') continue;
+    opts.signal?.throwIfAborted();
+    const b = busMap.get(nodeId)!;
+    if (b.muted) continue;
+    let bL = nodeBufL.get(nodeId)!;
+    let bR = nodeBufR.get(nodeId)!;
+    if (b.dspChain?.length) {
+      const rack = new SignalDspRack(fs);
+      for (let pos = 0; pos < renderFrames; pos += blockSize) {
+        const n = Math.min(blockSize, renderFrames - pos);
+        rack.processBlock(bL.subarray(pos, pos + n), bR.subarray(pos, pos + n), b.dspChain);
+      }
+    }
+    const busVst = activeFxVstSlots(b.vstInserts);
+    if (busVst.length > 0 && opts.processVstChain) {
+      const proc = await opts.processVstChain(`bus:${nodeId}`, busVst, bL, bR, fs, opts.signal);
+      bL = proc.left;
+      bR = proc.right;
+    }
+    const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
+    const busGain = b.volume > 2 ? b.volume / 80 : b.volume;
+    const gL = (busGain ?? 1) * pL;
+    const gR = (busGain ?? 1) * pR;
+    for (let i = 0; i < renderFrames; i++) { bL[i] *= gL; bR[i] *= gR; }
+    const dest = b.targetBusId && busMap.has(b.targetBusId) ? b.targetBusId : 'master';
+    const dly = new StereoDelayLine(plan.pathDelayCompensation[`bus:${nodeId}->${dest}`] ?? 0);
+    const outTmpL = new Float32Array(renderFrames);
+    const outTmpR = new Float32Array(renderFrames);
+    dly.process(bL, bR, outTmpL, outTmpR);
+    const accL = nodeBufL.get(dest)!;
+    const accR = nodeBufR.get(dest)!;
+    for (let i = 0; i < renderFrames; i++) { accL[i] += outTmpL[i]; accR[i] += outTmpR[i]; }
+  }
+
+  // Master DSP -> Master VST3 -> Master Gain -> Latency trim + BS.1770 metering
+  let mL = nodeBufL.get('master')!;
+  let mR = nodeBufR.get('master')!;
+  if (masterDsp.length > 0) {
+    const masterRack = new SignalDspRack(fs);
+    for (let pos = 0; pos < renderFrames; pos += blockSize) {
+      const n = Math.min(blockSize, renderFrames - pos);
+      masterRack.processBlock(mL.subarray(pos, pos + n), mR.subarray(pos, pos + n), masterDsp);
+    }
+  }
+  const activeMasterVst = activeFxVstSlots(masterVst);
+  if (activeMasterVst.length > 0 && opts.processVstChain) {
+    const proc = await opts.processVstChain('master', activeMasterVst, mL, mR, fs, opts.signal);
+    mL = proc.left;
+    mR = proc.right;
+  }
+
+  const outL = new Float32Array(totalFrames);
+  const outR = new Float32Array(totalFrames);
+  const meters = new SignalMeterSuite(fs);
+  for (let i = 0; i < totalFrames; i++) {
+    const srcIdx = i + skip;
+    const l = srcIdx < mL.length ? mL[srcIdx] * masterGain : 0;
+    const r = srcIdx < mR.length ? mR[srcIdx] * masterGain : 0;
+    outL[i] = Number.isFinite(l) ? l : 0;
+    outR[i] = Number.isFinite(r) ? r : 0;
+  }
+  for (let pos = 0; pos < totalFrames; pos += blockSize) {
+    const n = Math.min(blockSize, totalFrames - pos);
+    const sL = outL.subarray(pos, pos + n);
+    const sR = outR.subarray(pos, pos + n);
+    if (opts.onOutputBlock) await opts.onOutputBlock(sL, sR, pos);
+    meters.analyzeBlock(sL, sR);
+  }
+  opts.onProgress?.(1);
+
+  return {
+    sampleRate: fs,
+    left: outL,
+    right: outR,
+    meters: meters.snapshot,
+    routing: plan,
+    elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+  };
+}
+

@@ -527,6 +527,30 @@ export default function App() {
       anchorAudioTime: number,
       excludeTrackId: number | null
     ) => {
+      const candidates = activeTracksRef.current.filter((t) => t.id !== excludeTrackId);
+      if (studioAudioEngine.usesSignalGraph(candidates)) {
+        let maxEndSec = fromTimeSec + 1;
+        for (const t of candidates) {
+          const baseEnd = (t.startSec ?? 0) + (t.audioBuffer?.duration ?? t.durationSec ?? 0);
+          if (baseEnd > maxEndSec) maxEndSec = baseEnd;
+          for (const reg of t.clipRegions ?? []) {
+            const re = (reg.timelineStart ?? reg.start) + (reg.end - reg.start);
+            if (re > maxEndSec) maxEndSec = re;
+          }
+          for (const n of t.midiClip?.notes ?? []) {
+            const ne = n.startSec + n.durationSec + 0.5;
+            if (ne > maxEndSec) maxEndSec = ne;
+          }
+        }
+        const remaining = Math.max(0.25, maxEndSec - fromTimeSec);
+        void studioAudioEngine
+          .startSignalGraphPlayback(candidates, fromTimeSec, remaining, anchorAudioTime)
+          .catch((e) => {
+            console.error('SIGNAL Graph playback error:', e);
+            setBannerNotice(e instanceof Error ? e.message : 'Error reproduciendo grafo SIGNAL/VST3.');
+          });
+        return;
+      }
       for(const {track,audible,buffer,plan} of sessionPlaybackPlan(activeTracksRef.current,fromTimeSec,excludeTrackId)){
         if(track.id===excludeTrackId)continue;
         studioAudioEngine.updateTrackMix(track.id,track.mix,audible);

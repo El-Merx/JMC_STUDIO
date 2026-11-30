@@ -25,13 +25,20 @@ export interface RoutingValidationResult {
   nodeLatency: Record<string, number>;
   pathDelayCompensation: Record<string, number>; // extra delay samples inserted on each track/bus input to align at master
   totalMasterLatency: number;
+  warnings: string[];
 }
 
-function slotLatency(dsp: readonly SignalDspSlot[] = [], vst: readonly VstPluginSlot[] = []): number {
+function slotLatency(
+  dsp: readonly SignalDspSlot[] = [],
+  vst: readonly VstPluginSlot[] = [],
+  includeVstLatency = true
+): number {
   let lat = SignalDspRack.totalLatencySamples(dsp);
-  for (const v of vst) {
-    if (v.enabled && !v.bypassed && typeof v.latencySamples === 'number' && v.latencySamples > 0) {
-      lat += Math.round(v.latencySamples);
+  if (includeVstLatency) {
+    for (const v of vst) {
+      if (v.enabled && !v.bypassed && !v.missingOnSystem && typeof v.latencySamples === 'number' && v.latencySamples > 0) {
+        lat += Math.round(v.latencySamples);
+      }
     }
   }
   return lat;
@@ -45,8 +52,11 @@ export function buildRoutingPlan(
   tracks: readonly TrackRouteInput[],
   buses: readonly MixBusConfig[],
   masterDsp: readonly SignalDspSlot[] = [],
-  masterVst: readonly VstPluginSlot[] = []
+  masterVst: readonly VstPluginSlot[] = [],
+  opts?: { includeVstLatency?: boolean }
 ): RoutingValidationResult {
+  const includeVst = opts?.includeVstLatency !== false;
+  const warnings: string[] = [];
   const busMap = new Map<string, MixBusConfig>();
   for (const b of buses) busMap.set(b.id, b);
 
@@ -60,6 +70,9 @@ export function buildRoutingPlan(
   }
 
   for (const b of buses) {
+    if (b.targetBusId && b.targetBusId !== 'master' && !busMap.has(b.targetBusId)) {
+      warnings.push(`Bus "${b.name}" apunta a bus inexistente "${b.targetBusId}".`);
+    }
     const dest = b.targetBusId && busMap.has(b.targetBusId) ? b.targetBusId : 'master';
     if (dest !== b.id) {
       edges.get(b.id)!.add(dest);
@@ -72,6 +85,7 @@ export function buildRoutingPlan(
         nodeLatency: {},
         pathDelayCompensation: {},
         totalMasterLatency: 0,
+        warnings,
       };
     }
   }
@@ -102,18 +116,19 @@ export function buildRoutingPlan(
       nodeLatency: {},
       pathDelayCompensation: {},
       totalMasterLatency: 0,
+      warnings,
     };
   }
 
-  // Own latency per node
+  // Own latency per node (only includes VST latency if VSTs are actually executed)
   const nodeLatency: Record<string, number> = {
-    master: slotLatency(masterDsp, masterVst),
+    master: slotLatency(masterDsp, masterVst, includeVst),
   };
   for (const b of buses) {
-    nodeLatency[b.id] = slotLatency(b.dspChain, b.vstInserts);
+    nodeLatency[b.id] = slotLatency(b.dspChain, b.vstInserts, includeVst);
   }
   for (const t of tracks) {
-    nodeLatency[`track:${t.id}`] = slotLatency(t.dspSlots, t.vstSlots);
+    nodeLatency[`track:${t.id}`] = slotLatency(t.dspSlots, t.vstSlots, includeVst);
   }
 
   // Compute maximum cumulative latency arriving at each bus and master
@@ -124,10 +139,17 @@ export function buildRoutingPlan(
   for (const t of tracks) {
     const tLat = nodeLatency[`track:${t.id}`] ?? 0;
     trackOwnExit[t.id] = tLat;
+    if (t.outputBusId && t.outputBusId !== 'master' && !busMap.has(t.outputBusId)) {
+      warnings.push(`Pista "${t.name}" apunta a bus inexistente "${t.outputBusId}".`);
+    }
     const dest = t.outputBusId && busMap.has(t.outputBusId) ? t.outputBusId : 'master';
     if (tLat > maxArrival[dest]) maxArrival[dest] = tLat;
     for (const send of t.auxSends ?? []) {
-      if (!send.enabled || !busMap.has(send.busId)) continue;
+      if (!send.enabled) continue;
+      if (!busMap.has(send.busId)) {
+        warnings.push(`Envío aux de pista "${t.name}" apunta a bus inexistente "${send.busId}".`);
+        continue;
+      }
       const sendLat = send.preFader ? 0 : tLat;
       if (sendLat > maxArrival[send.busId]) maxArrival[send.busId] = sendLat;
     }
@@ -166,6 +188,7 @@ export function buildRoutingPlan(
     nodeLatency,
     pathDelayCompensation,
     totalMasterLatency,
+    warnings,
   };
 }
 

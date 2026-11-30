@@ -3,7 +3,8 @@ import {actualChannels} from "../utils/desktopU1.mjs";
 import {midiMeterAt,type MeterBeatGrid} from '../utils/tempoAnalysis';
 import {countInPhase} from '../utils/avAlign';
 import { jmcResolveFx, jmcApplyNativeFx, jmcCreatePeak, jmcGateTarget, jmcCreatePeakGuard, jmcApplyPeakGuard, jmcReadFxAnalysis, type NativeFxSettings } from './nativeFx';
-import { renderMixOffline } from './offlineMixRenderer';
+import { renderMixOfflineAsync, type OfflineTrackSource } from './offlineMixRenderer';
+import { processVstChainViaHost, renderVstiTrackViaHost } from './vstGraphBridge';
 import type { SignalMeterSnapshot } from './lufsCorrelationMeter';
 import type {
   ChannelMixSettings,
@@ -14,6 +15,7 @@ import type {
   MixBusConfig,
   ReverbRoomType,
   SignalDspSlot,
+  VstPluginSlot,
 } from '../types/studio';
 import {
   clamp,
@@ -340,7 +342,12 @@ export class StudioAudioEngine {
     this.reverbConvolver.buffer = buffer;
   }
 
+  private lastMasterSettings: MasterSettings | null = null;
+  private signalMixSource: AudioBufferSourceNode | null = null;
+  private signalMixEnvelope: GainNode | null = null;
+
   public updateMasterSettings(settings: MasterSettings): void {
+    this.lastMasterSettings = settings;
     if (settings.reverbRoom !== this.currentReverbRoom) {
       this.loadImpulseResponse(settings.reverbRoom);
     }
@@ -649,7 +656,28 @@ export class StudioAudioEngine {
     this.trackGraphs.delete(trackId);this.ensureGateLoop();
   }
   public retainTrackGraphs(ids:ReadonlySet<number>):void {for(const id of this.trackGraphs.keys())if(!ids.has(id))this.releaseTrackGraph(id);}
+  public stopSignalGraphPlayback(): void {
+    const src = this.signalMixSource;
+    const env = this.signalMixEnvelope;
+    this.signalMixSource = null;
+    this.signalMixEnvelope = null;
+    if (!src) return;
+    try {
+      if (env && this.ctx) {
+        const now = this.ctx.currentTime;
+        const p = env.gain;
+        if (typeof p.cancelAndHoldAtTime === 'function') p.cancelAndHoldAtTime(now);
+        else { const v = p.value; p.cancelScheduledValues(now); p.setValueAtTime(v, now); }
+        p.linearRampToValueAtTime(0, now + TRANSPORT_FADE_SEC);
+        src.stop(now + TRANSPORT_FADE_SEC);
+      } else {
+        src.stop();
+      }
+    } catch { /* already stopped */ }
+  }
+
   public stopAllTrackBuffers(): void {
+    this.stopSignalGraphPlayback();
     for (const trackId of this.trackGraphs.keys()) {
       this.stopTrackBuffer(trackId);
     }
@@ -983,10 +1011,107 @@ export class StudioAudioEngine {
   // ==================== EXPORT SESSION (FRESH STREAM + SILENT KEEP-ALIVE) ====================
 
   public lastSignalMeters: SignalMeterSnapshot | null = null;
+  public lastRoutingWarnings: string[] = [];
 
   /**
-   * Fast blockwise offline mix renderer using SIGNAL DSP (20 FX), SIGNAL ROUTING (Buses/Aux/Sidechain/PDC)
-   * and BS.1770-4 LUFS / True Peak / Correlation metering without playing through speakers at 1x realtime.
+   * Single source-of-truth predicate deciding whether the session uses SIGNAL DSP, SIGNAL HOST (VST3/VSTi),
+   * MIDI instrument synthesis, Buses/Aux/Sidechain, Master DSP/VST, ClipRegions, or Automation.
+   */
+  public usesSignalGraph(
+    tracks: readonly import('../types/studio').TrackState[],
+    master: MasterSettings | null = this.lastMasterSettings
+  ): boolean {
+    if (
+      (master?.buses?.length ?? 0) > 0 ||
+      (master?.dspChain?.some((s) => s.enabled) ?? false) ||
+      (master?.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false)
+    ) {
+      return true;
+    }
+    return tracks.some(
+      (t) =>
+        (t.mix.dspChain?.some((s) => s.enabled) ?? false) ||
+        (t.mix.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false) ||
+        Boolean(t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed && t.midiClip?.notes?.length) ||
+        (t.mix.auxSends?.some((a) => a.enabled) ?? false) ||
+        Boolean(t.mix.busId && t.mix.busId !== 'master') ||
+        (t.clipRegions?.length ?? 0) > 0 ||
+        (t.automationLanes?.some((l) => l.enabled && l.points.length > 0) ?? false)
+    );
+  }
+
+  /**
+   * Build O(blockSize) blockwise track source reader respecting ClipRegions (trim/split/move/fades/clipGain)
+   * or sessionPlaybackPlan offsets without allocating totalFrames per track.
+   */
+  private buildBlockwiseTrackReader(
+    track: import('../types/studio').TrackState,
+    buffer: AudioBuffer | null,
+    delayBeforePlaySec: number,
+    mediaTimeSec: number,
+    rangeStart: number,
+    sr: number
+  ): ((startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void) | undefined {
+    if (!buffer) return undefined;
+    const srcL = buffer.getChannelData(0);
+    const srcR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : srcL;
+    const srcLen = srcL.length;
+    const regions = track.clipRegions;
+
+    if (regions && regions.length > 0) {
+      return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
+        outL.fill(0, 0, count);
+        outR.fill(0, 0, count);
+        const blkStartSec = rangeStart + startFrame / sr;
+        const blkEndSec = rangeStart + (startFrame + count) / sr;
+        for (const reg of regions) {
+          const regTlStart = reg.timelineStart ?? reg.start;
+          const regDur = Math.max(0, reg.end - reg.start);
+          const regEnd = regTlStart + regDur;
+          if (regDur <= 0 || regEnd <= blkStartSec || regTlStart >= blkEndSec) continue;
+          const gainLin = Math.pow(10, (reg.gainDb || 0) / 20);
+          for (let i = 0; i < count; i++) {
+            const tSec = rangeStart + (startFrame + i) / sr;
+            if (tSec < regTlStart || tSec >= regEnd) continue;
+            const localSec = tSec - regTlStart;
+            const srcIdx = Math.round((reg.start + localSec) * sr);
+            if (srcIdx < 0 || srcIdx >= srcLen) continue;
+            let env = gainLin;
+            if (reg.fadeIn > 0 && localSec < reg.fadeIn) {
+              env *= localSec / reg.fadeIn;
+            }
+            const rem = regDur - localSec;
+            if (reg.fadeOut > 0 && rem < reg.fadeOut) {
+              env *= Math.max(0, rem / reg.fadeOut);
+            }
+            outL[i] += srcL[srcIdx] * env;
+            outR[i] += srcR[srcIdx] * env;
+          }
+        }
+      };
+    }
+
+    const dstOffset = Math.max(0, Math.round(delayBeforePlaySec * sr));
+    const srcOffset = Math.max(0, Math.round(mediaTimeSec * sr));
+    return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
+      for (let i = 0; i < count; i++) {
+        const tlFrame = startFrame + i;
+        if (tlFrame < dstOffset) {
+          outL[i] = 0;
+          outR[i] = 0;
+        } else {
+          const idx = srcOffset + (tlFrame - dstOffset);
+          outL[i] = idx >= 0 && idx < srcLen ? srcL[idx] : 0;
+          outR[i] = idx >= 0 && idx < srcLen ? srcR[idx] : 0;
+        }
+      }
+    };
+  }
+
+  /**
+   * Unified offline/live mix renderer executing SIGNAL DSP (20 FX), SIGNAL HOST (real out-of-process VST3 FX + VSTi MIDI),
+   * SIGNAL ROUTING (Buses/Groups/Pre-Post Aux/Sidechain/PDC), legacy 3-band EQ, ClipRegions, Automation,
+   * and BS.1770-4 LUFS / 4x True Peak / Correlation metering.
    */
   public async renderOfflineSignalMix(
     tracks: import('../types/studio').TrackState[],
@@ -995,70 +1120,114 @@ export class StudioAudioEngine {
     opts?: {
       buses?: readonly MixBusConfig[];
       masterDsp?: readonly SignalDspSlot[];
+      masterVst?: readonly VstPluginSlot[];
       masterVolume?: number;
       signal?: AbortSignal;
       progress?: (n: number) => void;
+      onOutputBlock?: (left: Float32Array, right: Float32Array, frameOffset: number) => void | Promise<void>;
+      skipOutputBuffer?: boolean;
     }
   ): Promise<AudioBuffer> {
     const ctx = await this.ensureContextAsync();
     const sr = ctx.sampleRate;
     const totalFrames = Math.max(1, Math.round(duration * sr));
-    if (totalFrames * 8 > 512 * 1024 * 1024) throw Error('Mezcla PCM supera 512 MiB. Exporta por fragmentos.');
+    const streamingOnly = Boolean(opts?.skipOutputBuffer && opts?.onOutputBlock);
+    if (!streamingOnly && totalFrames * 8 > 512 * 1024 * 1024) {
+      throw Error('Mezcla PCM en memoria supera 512 MiB. Usa exportación streaming por bloques.');
+    }
 
     const prepared: import('../types/studio').TrackState[] = [];
     for (const t of tracks) {
       opts?.signal?.throwIfAborted();
-      if (!t.videoUrl && !t.blob && !t.audioBuffer) { prepared.push(t); continue; }
+      if (!t.videoUrl && !t.blob && !t.audioBuffer) {
+        prepared.push(t);
+        continue;
+      }
       const b = t.audioBuffer ?? (t.blob ? await this.decodeAudioBlob(t.blob) : null);
       if (!b) throw Error('No se pudo preparar el audio de ' + t.name);
       prepared.push({ ...t, audioBuffer: b });
     }
 
     const planned = sessionPlaybackPlan(prepared, rangeStart);
-    const offlineSources = planned
-      .filter((p) => p.buffer && p.plan?.shouldPlay)
-      .map(({ track, buffer, plan }) => {
-        const L = new Float32Array(totalFrames);
-        const R = new Float32Array(totalFrames);
-        const srcL = buffer!.getChannelData(0);
-        const srcR = buffer!.numberOfChannels > 1 ? buffer!.getChannelData(1) : srcL;
-        const dstOffset = Math.max(0, Math.round((plan!.delayBeforePlaySec ?? 0) * sr));
-        const srcOffset = Math.max(0, Math.round((plan!.mediaTimeSec ?? 0) * sr));
-        const copyLen = Math.max(0, Math.min(totalFrames - dstOffset, srcL.length - srcOffset));
-        if (copyLen > 0) {
-          L.set(srcL.subarray(srcOffset, srcOffset + copyLen), dstOffset);
-          R.set(srcR.subarray(srcOffset, srcOffset + copyLen), dstOffset);
-        }
-        return {
-          id: track.id,
-          name: track.name,
-          muted: track.mix.muted,
-          solo: track.mix.solo,
-          volume: faderToGain(track.mix.volume),
-          pan: track.mix.pan,
-          outputBusId: track.mix.busId || 'master',
-          auxSends: track.mix.auxSends ?? [],
-          dspSlots: track.mix.dspChain ?? [],
-          vstSlots: track.mix.vstInserts ?? [],
-          left: L,
-          right: R,
-        };
-      });
+    const offlineSources: OfflineTrackSource[] = [];
 
-    const rendered = renderMixOffline({
+    for (const { track, buffer, plan } of planned) {
+      const hasVstiMidi = Boolean(
+        track.midiClip?.notes?.length &&
+          (track.mix.vstiInstrument ||
+            track.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed))
+      );
+      const hasAudio = Boolean(buffer && (plan?.shouldPlay || (track.clipRegions?.length ?? 0) > 0));
+      if (!hasAudio && !hasVstiMidi) continue;
+
+      const reader = hasAudio
+        ? this.buildBlockwiseTrackReader(
+            track,
+            buffer,
+            plan?.delayBeforePlaySec ?? 0,
+            plan?.mediaTimeSec ?? 0,
+            rangeStart,
+            sr
+          )
+        : undefined;
+
+      offlineSources.push({
+        id: track.id,
+        name: track.name,
+        muted: track.mix.muted,
+        solo: track.mix.solo,
+        volume: faderToGain(track.mix.volume),
+        pan: track.mix.pan,
+        outputBusId: track.mix.busId || 'master',
+        auxSends: track.mix.auxSends ?? [],
+        dspSlots: track.mix.dspChain ?? [],
+        vstSlots: track.mix.vstInserts ?? [],
+        sidechainSourceTrackId: track.mix.sidechainSourceTrackId ?? null,
+        readBlock: reader,
+        legacyEq:
+          track.mix.eqLow || track.mix.eqMid || track.mix.eqHigh
+            ? { lowDb: track.mix.eqLow, midDb: track.mix.eqMid, highDb: track.mix.eqHigh }
+            : undefined,
+        automationLanes: track.automationLanes,
+        midiClip: track.midiClip,
+        vstiInstrument: track.mix.vstiInstrument ?? null,
+      });
+    }
+
+    const master = this.lastMasterSettings;
+    const buses = opts?.buses ?? master?.buses ?? [];
+    const masterDsp = opts?.masterDsp ?? master?.dspChain ?? [];
+    const masterVst = opts?.masterVst ?? master?.vstInserts ?? [];
+    const masterVolume =
+      opts?.masterVolume ?? (master ? faderToGain(master.volume) : 1);
+
+    const rendered = await renderMixOfflineAsync({
       sampleRate: sr,
       totalFrames,
       tracks: offlineSources,
-      buses: opts?.buses ?? [],
-      masterDsp: opts?.masterDsp ?? [],
-      masterVolume: opts?.masterVolume ?? 1,
+      buses,
+      masterDsp,
+      masterVst,
+      masterVolume,
       compensateMasterLatency: true,
+      signal: opts?.signal,
+      onOutputBlock: opts?.onOutputBlock,
+      skipOutputBuffer: opts?.skipOutputBuffer,
       onProgress: (f) => opts?.progress?.(Math.min(99, Math.round(f * 100))),
+      processVstChain: processVstChainViaHost,
+      renderVstiTrack: (t, frames, rate, sig) =>
+        renderVstiTrackViaHost(t, frames, rate, sig, rangeStart),
     });
 
     this.lastSignalMeters = rendered.meters;
+    this.lastRoutingWarnings = rendered.routing.warnings ?? [];
     const peakLin = Math.pow(10, Math.max(rendered.meters.peakLeftDb, rendered.meters.peakRightDb) / 20);
     this.lastMasterExport = { peak: peakLin, overs: rendered.meters.clipping ? 1 : 0 };
+
+    if (streamingOnly) {
+      opts?.progress?.(100);
+      return ctx.createBuffer(2, 1, sr);
+    }
 
     const out = ctx.createBuffer(2, totalFrames, sr);
     out.getChannelData(0).set(rendered.left);
@@ -1068,20 +1237,54 @@ export class StudioAudioEngine {
   }
 
   /**
+   * Live monitor/playback parity: renders the unified SIGNAL/VST3/VSTi/Bus/Master graph
+   * and plays the resulting stereo mix through the master bus so Play output matches Export sample-for-sample.
+   */
+  public async startSignalGraphPlayback(
+    tracks: import('../types/studio').TrackState[],
+    rangeStart: number,
+    duration: number,
+    whenAudioTime: number,
+    master?: MasterSettings | null
+  ): Promise<AudioBuffer> {
+    if (master) this.lastMasterSettings = master;
+    const ctx = await this.ensureContextAsync();
+    const safeDur = Math.max(0.1, duration);
+    const rendered = await this.renderOfflineSignalMix(tracks, rangeStart, safeDur, {
+      buses: master?.buses,
+      masterDsp: master?.dspChain,
+      masterVst: master?.vstInserts,
+      masterVolume: master ? faderToGain(master.volume) : 1,
+    });
+    this.stopSignalGraphPlayback();
+    const src = ctx.createBufferSource();
+    src.buffer = rendered;
+    const env = ctx.createGain();
+    src.connect(env);
+    env.connect(this.masterGain ?? ctx.destination);
+    this.signalMixSource = src;
+    this.signalMixEnvelope = env;
+    src.onended = () => {
+      if (this.signalMixSource === src) {
+        this.signalMixSource = null;
+        this.signalMixEnvelope = null;
+      }
+      try { src.disconnect(); env.disconnect(); } catch {}
+    };
+    const startAt = Math.max(ctx.currentTime, whenAudioTime);
+    scheduleTransportEnvelope(env.gain, startAt, rendered.duration);
+    src.start(startAt, 0);
+    return rendered;
+  }
+
+  /**
    * Creates a fresh MediaStreamAudioDestinationNode connected to `masterGain` plus
    * an inaudible -100 dB continuous audio carrier so Chromium's MediaRecorder muxer
    * ALWAYS receives fresh, continuous audio packets on every export (even during silence).
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
-    // Use fast offline SIGNAL DSP / Routing renderer when any track has active SIGNAL DSP slots or custom bus routing
-    const usesSignalGraph = tracks.some(
-      (t) =>
-        (t.mix.dspChain?.some((s) => s.enabled) ?? false) ||
-        (t.mix.auxSends?.some((a) => a.enabled) ?? false) ||
-        Boolean(t.mix.busId && t.mix.busId !== 'master')
-    );
-    if (usesSignalGraph) {
+    if (this.usesSignalGraph(tracks, this.lastMasterSettings)) {
       return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
     }
     const ctx=await this.ensureContextAsync();if(ctx.state!=='running'||!ctx.audioWorklet||!this.masterGain)throw Error('Captura maestra PCM no disponible.');
