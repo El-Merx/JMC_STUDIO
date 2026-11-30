@@ -14,9 +14,9 @@ test('3.4.0 WorkspaceLayoutManager defines clean defaults and prevents duplicate
   assert.match(src, /home:\s*\{[\s\S]*?defaults:\s*\{\s*browser:\s*false,\s*inspector:\s*false,\s*dock:\s*false\s*\}/);
 });
 
-test('3.4.0 CSS enforces horizontal flex-direction:row on atlas-shell-body and preserves .jmc-workarea inside atlas-shell-main', () => {
+test('3.4.0 CSS enforces 1-col row-3 placement and horizontal flex-direction:row on atlas-shell-body', () => {
   const css = fs.readFileSync(path.join(APP_DIR, 'src/index.css'), 'utf8');
-  assert.match(css, /\.jmc-workspace-layout\s+\.atlas-shell-body\{[^}]*display:flex!important;flex-direction:row!important/);
+  assert.match(css, /\.jmc-workspace-layout\s+\.atlas-shell-body\{grid-column:1;grid-row:3;display:flex!important;flex-direction:row!important/);
   assert.match(css, /\.jmc-workspace-layout\s+\.atlas-shell-main>+\.jmc-workarea/);
 });
 

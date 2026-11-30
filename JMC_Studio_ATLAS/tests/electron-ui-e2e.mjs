@@ -164,11 +164,22 @@ try {
       const h1 = document.querySelector('#atlas-home-title');
       const shell = document.querySelector('[data-testid="atlas-workspace-shell"]');
       const home = document.querySelector('.atlas-home');
-      if (!h1 || !shell || !home) return null;
+      const topbar = document.querySelector('.studio-topbar-shell');
+      const nav = document.querySelector('.jmc-workspaces');
+      if (!h1 || !shell || !home || !topbar || !nav) return null;
       const rect = home.getBoundingClientRect();
+      const tr = topbar.getBoundingClientRect();
+      const nr = nav.getBoundingClientRect();
+      const sr = shell.getBoundingClientRect();
       return {
         title: h1.textContent?.trim(),
         hero: document.querySelector('.atlas-home-hero small')?.textContent?.trim(),
+        viewportW: window.innerWidth,
+        topbarW: Math.round(tr.width),
+        navW: Math.round(nr.width),
+        shellW: Math.round(sr.width),
+        navBelowTopbar: nr.top >= tr.bottom - 2,
+        shellBelowNav: sr.top >= nr.bottom - 2,
         homeWidth: Math.round(rect.width),
         homeHeight: Math.round(rect.height),
         browserOpen: Boolean(document.querySelector('[data-testid="atlas-browser-dock"]')),
@@ -178,8 +189,18 @@ try {
     })()`,
     'Home screen & ATLAS 3.4.0 clean workspace'
   );
-  if (homeInfo.browserOpen || homeInfo.inspectorOpen || homeInfo.dockOpen || homeInfo.homeHeight < 300) {
-    throw new Error('3.4.0 Home layout regression detected: ' + JSON.stringify(homeInfo));
+  if (
+    homeInfo.browserOpen ||
+    homeInfo.inspectorOpen ||
+    homeInfo.dockOpen ||
+    homeInfo.homeHeight < 300 ||
+    homeInfo.topbarW < homeInfo.viewportW - 10 ||
+    homeInfo.navW < homeInfo.viewportW - 10 ||
+    homeInfo.shellW < homeInfo.viewportW - 10 ||
+    !homeInfo.navBelowTopbar ||
+    !homeInfo.shellBelowNav
+  ) {
+    throw new Error('3.4.0 Home/Grid layout regression detected: ' + JSON.stringify(homeInfo));
   }
   recordStep('home_render_clean_340', homeInfo);
   const homeCleanShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
