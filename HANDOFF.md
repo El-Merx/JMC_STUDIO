@@ -11,5 +11,8 @@
   - [x] **A06**: `offlineMixRenderer.ts` + `StudioAudioEngine.ts` (lectores O(blockSize) `readBlock` + `ClipRegion` + streaming `skipOutputBuffer`).
   - [x] **A07**: `SmartEnginePanel.tsx` + `ReferencePanel.tsx` + `App.tsx` (aplicación directa de pista MIDI, pista Wiener A/B no destructiva y marcadores de estructura).
   - [x] **A08**: `tests/atlas-321-acceptance.test.mjs` + `tests/electron-ui-e2e.mjs` (CDP nativo contra `electron.exe` instalado en CI Windows).
-- **Próximo paso inmediato**: ejecutar CI Windows x64 `3.2.1`, verificar `atlas-3.2.1-candidate-setup-<run_id>` + `electron-ui-e2e.png/json` y registrar hashes finales.
-- **Pendiente físico (NO-GO Producción)**: GTX 1050 3 GB NVENC 1080p60/4K, Behringer UMC1820 ASIO/WASAPI físico, GUI Win32 VST3 comercial externa, firma Authenticode.
+- **CI Windows x64 Verde (3.2.1)**: Run [`46434526998`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46434526998) (código compilado `03d1ffc6e925`, `15m03s`, 157/157 pruebas Node, 0 fallos, 0 omitidas, `smoke-deploy.ps1` OK, `Real Electron UI E2E (A08)` OK con `electron-ui-e2e.png` + `electron-ui-e2e.json`).
+  - Artefacto privado: `atlas-3.2.1-candidate-setup-46434526998` (ID `15387502688`, `683,579,150` bytes, ZIP SHA-256 `05dfb828ba9935f0790d71533b70016d237d0a4ef7cb6e394f7bc73390c821cf`).
+  - **`JMC_Studio_ATLAS_3.2.1_Setup.exe` SHA-256**: `F34DEF7C2453D1560D7D09DBBEC7CD09019715D9FF0E8F0DE87DFD3BA7E3853C`.
+  - Evidencia CI: `atlas-3.2.1-ci-evidence-46434526998` (ID `15386674640`).
+- **Dictámenes**: **GO PARA VALIDACIÓN PRIVADA** / **NO-GO PARA PRODUCCIÓN** (GTX 1050 3 GB NVENC 1080p60/4K, Behringer UMC1820 ASIO/WASAPI físico, GUI Win32 VST3 comercial externa, firma Authenticode).

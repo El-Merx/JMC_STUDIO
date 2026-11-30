@@ -1,11 +1,12 @@
 # JMC Studio ATLAS 3.2.1 — Estado de Ingeniería y Continuidad (`STATUS.md`)
 
 - **Rama activa**: `engineering/atlas-native-complete` (protegiendo `main`=`6c5fec6d`, `baseline-3.0.1`=`6c5fec6d` y `audit/3.1.0`=`e50e256d`).
-- **Versión consolidada**: `3.2.1` (candidato de ingeniería precompilado Windows x64; el candidato previo `3.2.0` y su evidencia `46421440716` se conservan íntegros).
+- **Versión consolidada**: `3.2.1` (candidato de ingeniería precompilado Windows x64; código compilado `03d1ffc6e925`, CI Windows verde [`46434526998`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46434526998) en `15m03s`; candidato previo `3.2.0` y evidencia `46421440716` conservados).
+- **Artefacto privado descargable**: `atlas-3.2.1-candidate-setup-46434526998` (ID `15387502688`, `683,579,150` bytes, ZIP SHA-256 `05dfb828ba9935f0790d71533b70016d237d0a4ef7cb6e394f7bc73390c821cf`, **`JMC_Studio_ATLAS_3.2.1_Setup.exe` SHA-256** `F34DEF7C2453D1560D7D09DBBEC7CD09019715D9FF0E8F0DE87DFD3BA7E3853C`). Evidencia CI (incluye `electron-ui-e2e.json` y `electron-ui-e2e.png`): `atlas-3.2.1-ci-evidence-46434526998` (ID `15386674640`).
 - **Trazabilidad detallada**: ver [INTEGRATION_TRACEABILITY.md](./INTEGRATION_TRACEABILITY.md) y [HANDOFF.md](./HANDOFF.md).
 - **Dictámenes**:
-  - **Validación privada (instalación controlada con respaldo previo)**: pendiente de confirmación verde del run CI Windows `3.2.1` (incluyendo Electron UI E2E instalado).
-  - **Producción**: **NO-GO (Hardware Físico Pendiente)** — requiere validación física real del propietario en HP Pavilion Gaming 15 (GTX 1050 3 GB + Behringer UMC1820 + plugins VST3 de terceros + firma Authenticode).
+  - **GO PARA VALIDACIÓN PRIVADA**: Aprobado (A01–A08 cerrados en alcance software, 157/157 pruebas Node, `smoke-deploy.ps1` 3.0.1→3.2.1 + rollback + `Real Electron UI E2E` en verde en CI Windows `46434526998`, `Setup.exe` verificable con respaldo previo; sin firma Authenticode comercial).
+  - **NO-GO PARA PRODUCCIÓN**: Pendiente validación física real del propietario en HP Pavilion Gaming 15 (GTX 1050 3 GB + Behringer UMC1820 + plugins VST3 de terceros + firma Authenticode).
 
 ## 1. Cierre de Hallazgos A01–A08 en ATLAS 3.2.1
 
