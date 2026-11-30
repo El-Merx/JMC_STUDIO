@@ -403,11 +403,27 @@ static int cmdStream() {
 }
 
 #if defined(_WIN32)
+#include <shellapi.h>
 int cmdGui(Hosted& h);  // host_gui_win32.cpp
 #endif
 
 int main(int argc, char** argv) {
     installCrashHandlers();
+#if defined(_WIN32)
+    std::vector<std::string> utf8Args;
+    std::vector<char*> utf8Ptrs;
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv && wargc > 0) {
+        utf8Args.reserve(static_cast<size_t>(wargc));
+        for (int i = 0; i < wargc; ++i) utf8Args.push_back(Module::wideToUtf8(wargv[i]));
+        LocalFree(wargv);
+        utf8Ptrs.reserve(utf8Args.size());
+        for (std::string& s : utf8Args) utf8Ptrs.push_back(&s[0]);
+        argc = static_cast<int>(utf8Ptrs.size());
+        argv = utf8Ptrs.data();
+    }
+#endif
     if (argc < 2) return fail("uso: jmc-vst3-host <scan|info|render|stream|gui> [opciones]");
     std::string cmd = argv[1];
     parseArgs(argc, argv, 2);

@@ -153,14 +153,60 @@ struct Module {
         // The shared object is intentionally kept loaded until process exit (plugin threads may outlive release()).
     }
 
+#if defined(_WIN32)
+    static std::wstring utf8ToWide(const std::string& s) {
+        if (s.empty()) return L"";
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return L"";
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &w[0], n);
+        return w;
+    }
+    static std::string wideToUtf8(const std::wstring& w) {
+        if (w.empty()) return "";
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return "";
+        std::string s(static_cast<size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &s[0], n, nullptr, nullptr);
+        return s;
+    }
+#endif
+
+    static bool endsWithVst3(const std::string& s) {
+        if (s.size() <= 5) return false;
+        std::string tail = s.substr(s.size() - 5);
+        for (char& c : tail) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return tail == ".vst3";
+    }
+
     static std::string resolveBinary(const std::string& p) {
 #if defined(_WIN32)
-        DWORD attr = GetFileAttributesA(p.c_str());
+        std::wstring wp = utf8ToWide(p);
+        DWORD attr = GetFileAttributesW(wp.c_str());
         if (attr == INVALID_FILE_ATTRIBUTES) return "";
         if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return p;
         std::string stem = baseName(p);
         std::string cand = p + "\\Contents\\x86_64-win\\" + stem;
-        if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        if (GetFileAttributesW(utf8ToWide(cand).c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        // Fallback: some third-party VST3 bundles name the inner .vst3 differently from the outer folder
+        std::string archDir = p + "\\Contents\\x86_64-win";
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(utf8ToWide(archDir + "\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            std::string found;
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::string fn = wideToUtf8(fd.cFileName);
+                if (endsWithVst3(fn)) {
+                    found = archDir + "\\" + fn;
+                    break;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            if (!found.empty()) return found;
+        }
         return "";
 #else
         struct stat st;
@@ -185,17 +231,16 @@ struct Module {
 inline void walkVst3(const std::string& dir, int depth, std::vector<std::string>& out) {
     if (depth > 4) return;
 #if defined(_WIN32)
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Module::utf8ToWide(dir + "\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        std::string n = fd.cFileName;
+        std::string n = Module::wideToUtf8(fd.cFileName);
         if (n == "." || n == "..") continue;
         std::string full = dir + "\\" + n;
-        bool isVst3 = n.size() > 5 && n.compare(n.size() - 5, 5, ".vst3") == 0;
-        if (isVst3) out.push_back(full);
+        if (Module::endsWithVst3(n)) out.push_back(full);
         else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) walkVst3(full, depth + 1, out);
-    } while (FindNextFileA(h, &fd));
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     DIR* d = opendir(dir.c_str());
@@ -204,9 +249,8 @@ inline void walkVst3(const std::string& dir, int depth, std::vector<std::string>
         std::string n = e->d_name;
         if (n == "." || n == "..") continue;
         std::string full = dir + "/" + n;
-        bool isVst3 = n.size() > 5 && n.compare(n.size() - 5, 5, ".vst3") == 0;
         struct stat st;
-        if (isVst3) out.push_back(full);
+        if (Module::endsWithVst3(n)) out.push_back(full);
         else if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) walkVst3(full, depth + 1, out);
     }
     closedir(d);
@@ -215,7 +259,7 @@ inline void walkVst3(const std::string& dir, int depth, std::vector<std::string>
 
 inline std::vector<std::string> findVst3Modules(const std::string& root) {
     std::vector<std::string> out;
-    if (root.size() > 5 && root.compare(root.size() - 5, 5, ".vst3") == 0) out.push_back(root);
+    if (Module::endsWithVst3(root)) out.push_back(root);
     else walkVst3(root, 0, out);
     std::sort(out.begin(), out.end());
     return out;
