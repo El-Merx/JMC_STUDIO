@@ -20,6 +20,29 @@ function Get-AtlasSha256([string]$file){
   finally {$sha.Dispose()}
  } finally {$stream.Dispose()}
 }
+function Get-AtlasFolderSize([string]$root){
+ if(!(Test-Path -LiteralPath $root -PathType Container)){return [int64]0}
+ $sum=[int64]0
+ foreach($entry in @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction SilentlyContinue)){
+  if(!($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)){$sum+=[int64]$entry.Length}
+ }
+ return $sum
+}
+function Get-AtlasFreeDiskBytes([string]$anyPath){
+ $full=[IO.Path]::GetFullPath($anyPath)
+ $driveRoot=[IO.Path]::GetPathRoot($full)
+ if(!$driveRoot){throw "No se pudo determinar la unidad para: $anyPath"}
+ $drive=New-Object System.IO.DriveInfo($driveRoot)
+ return [int64]$drive.AvailableFreeSpace
+}
+function Assert-AtlasFreeDiskSpace([string]$anyPath,[int64]$requiredBytes,[string]$label='Instalacion'){
+ $avail=Get-AtlasFreeDiskBytes $anyPath
+ if($avail -lt $requiredBytes){
+  $reqMb=[Math]::Ceiling($requiredBytes / 1MB)
+  $availMb=[Math]::Floor($avail / 1MB)
+  throw ("Espacio en disco insuficiente para "+$label+" en "+([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($anyPath)))+": requerido "+$reqMb+" MiB, disponible "+$availMb+" MiB.")
+ }
+}
 function Get-AtlasTreeManifest([string]$root){
  if(!(Test-Path -LiteralPath $root -PathType Container)){throw "Carpeta ausente: $root"}
  $root=[IO.Path]::GetFullPath($root).TrimEnd('\')

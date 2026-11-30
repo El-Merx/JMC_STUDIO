@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -15,11 +14,60 @@ import (
 	"strings"
 )
 
-//go:embed payload.zip
-var payload []byte
+const installerVersion = "3.2.0"
 
-func unpack(dst string) error {
-	zr, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
+type setupOptions struct {
+	verifyOnly bool
+	silent     bool
+	mode       string
+	components string
+}
+
+func parseSetupArgs(args []string) (setupOptions, error) {
+	opts := setupOptions{
+		mode:       "Complete",
+		components: "CompatNVENC,ReferenceVST3,SmartTools",
+	}
+	for _, raw := range args {
+		a := strings.TrimSpace(raw)
+		switch {
+		case a == "--verify-only":
+			opts.verifyOnly = true
+		case a == "--silent" || a == "/S":
+			opts.silent = true
+		case strings.HasPrefix(a, "--mode="):
+			val := strings.TrimPrefix(a, "--mode=")
+			switch strings.ToLower(val) {
+			case "essential", "esencial":
+				opts.mode = "Essential"
+			case "complete", "completa":
+				opts.mode = "Complete"
+			case "custom", "personalizada":
+				opts.mode = "Custom"
+			default:
+				return opts, fmt.Errorf("modalidad no reconocida: %s (usa essential, complete o custom)", val)
+			}
+		case strings.HasPrefix(a, "--components="):
+			val := strings.TrimPrefix(a, "--components=")
+			for _, part := range strings.Split(val, ",") {
+				p := strings.TrimSpace(part)
+				if p == "" {
+					continue
+				}
+				if p != "CompatNVENC" && p != "ReferenceVST3" && p != "SmartTools" && p != "None" {
+					return opts, fmt.Errorf("componente opcional desconocido: %s", p)
+				}
+			}
+			opts.components = val
+		default:
+			return opts, fmt.Errorf("argumento no admitido: %s", a)
+		}
+	}
+	return opts, nil
+}
+
+func unpackBytes(archive []byte, dst string) error {
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
 	if err != nil {
 		return err
 	}
@@ -59,63 +107,89 @@ func unpack(dst string) error {
 	}
 	return nil
 }
-func verify(dst string) error {
-	manifest, err := os.ReadFile(filepath.Join(dst, "SHA256_FUENTE.txt"))
+
+func verifyManifestTree(manifestFile, root string, checkComplete bool) (int, error) {
+	manifest, err := os.ReadFile(manifestFile)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	root := filepath.Join(dst, "JMC_Studio_ATLAS")
 	seen := map[string]bool{}
-	for _, line := range strings.Split(strings.TrimSpace(string(manifest)), "\n") {
+	lines := strings.Split(strings.TrimSpace(string(manifest)), "\n")
+	if len(lines) == 1 && lines[0] == "" {
+		return 0, fmt.Errorf("manifiesto vacio")
+	}
+	for _, line := range lines {
 		parts := strings.SplitN(strings.TrimSuffix(line, "\r"), "  ", 2)
 		if len(parts) != 2 || len(parts[0]) != 64 || !filepath.IsLocal(filepath.FromSlash(parts[1])) || strings.ContainsAny(parts[1], "\\:") {
-			return fmt.Errorf("manifiesto invalido")
+			return 0, fmt.Errorf("manifiesto invalido")
 		}
 		key := strings.ToLower(parts[1])
 		if seen[key] {
-			return fmt.Errorf("duplicado %s", parts[1])
+			return 0, fmt.Errorf("duplicado %s", parts[1])
 		}
 		f, e := os.Open(filepath.Join(root, filepath.FromSlash(parts[1])))
 		if e != nil {
-			return e
+			return 0, e
 		}
 		h := sha256.New()
 		_, e = io.Copy(h, f)
 		ce := f.Close()
 		if e != nil {
-			return e
+			return 0, e
 		}
 		if ce != nil {
-			return ce
+			return 0, ce
 		}
 		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), parts[0]) {
-			return fmt.Errorf("archivo alterado: %s", parts[1])
+			return 0, fmt.Errorf("archivo alterado: %s", parts[1])
 		}
 		seen[key] = true
 	}
-	err = filepath.WalkDir(root, func(p string, d os.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if d.IsDir() {
+	if checkComplete {
+		err = filepath.WalkDir(root, func(p string, d os.DirEntry, e error) error {
+			if e != nil {
+				return e
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, e := filepath.Rel(root, p)
+			if e != nil {
+				return e
+			}
+			if !seen[strings.ToLower(filepath.ToSlash(rel))] {
+				return fmt.Errorf("archivo no incluido: %s", rel)
+			}
 			return nil
+		})
+		if err != nil {
+			return 0, err
 		}
-		rel, e := filepath.Rel(root, p)
-		if e != nil {
-			return e
-		}
-		if !seen[strings.ToLower(filepath.ToSlash(rel))] {
-			return fmt.Errorf("archivo no incluido: %s", rel)
-		}
-		return nil
-	})
-	if err == nil {
-		fmt.Printf("Integridad payload OK: %d archivos\n", len(seen))
 	}
-	return err
+	return len(seen), nil
 }
+
+func verify(dst string) error {
+	count, err := verifyManifestTree(filepath.Join(dst, "SHA256_FUENTE.txt"), filepath.Join(dst, "JMC_Studio_ATLAS"), true)
+	if err != nil {
+		return err
+	}
+	scriptsManifest := filepath.Join(dst, "SHA256_SCRIPTS.txt")
+	if _, statErr := os.Stat(scriptsManifest); statErr == nil {
+		if _, err = verifyManifestTree(scriptsManifest, dst, false); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Integridad payload OK: %d archivos verificados por SHA-256\n", count)
+	return nil
+}
+
 func run() error {
-	fmt.Println("JMC Studio ATLAS 3.1.0 precompiled - Instalador")
+	opts, err := parseSetupArgs(os.Args[1:])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("JMC Studio ATLAS %s precompiled - Instalador Profesional (%s)\n", installerVersion, opts.mode)
 	dir, err := os.MkdirTemp("", "JMC-ATLAS-Setup-")
 	if err != nil {
 		return err
@@ -129,22 +203,27 @@ func run() error {
 			fmt.Println("Staging preservado:", dir)
 		}
 	}()
-	if err = unpack(dir); err != nil {
+	if err = unpackBytes(payload, dir); err != nil {
 		return err
 	}
 	if err = verify(dir); err != nil {
 		return err
 	}
-	if len(os.Args) == 2 && os.Args[1] == "--verify-only" {
+	if opts.verifyOnly {
 		success = true
 		return nil
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		return fmt.Errorf("este instalador requiere Windows x64")
 	}
 	ps := filepath.Join(os.Getenv("WINDIR"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	args := []string{"-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(dir, "Instalar_ATLAS.ps1")}
-	if len(os.Args) == 2 && os.Args[1] == "--silent" {
+	args := []string{
+		"-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+		"-File", filepath.Join(dir, "Instalar_ATLAS.ps1"),
+		"-Mode", opts.mode,
+		"-Components", opts.components,
+	}
+	if opts.silent {
 		args = append(args, "-Silent")
 	}
 	cmd := exec.Command(ps, args...)
@@ -156,11 +235,13 @@ func run() error {
 	success = err == nil
 	return err
 }
+
 func main() {
+	opts, _ := parseSetupArgs(os.Args[1:])
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "ERROR:", err)
 		fmt.Println("Consulta %LOCALAPPDATA%\\JMCStudioAtlas-SetupLogs. Presiona Enter para cerrar.")
-		if runtime.GOOS == "windows" && !(len(os.Args) == 2 && (os.Args[1] == "--silent" || os.Args[1] == "--verify-only")) {
+		if runtime.GOOS == "windows" && !opts.silent && !opts.verifyOnly {
 			fmt.Scanln()
 		}
 		os.Exit(1)
