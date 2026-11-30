@@ -35,7 +35,13 @@ export interface SavedTrackRecord {
   mix: ChannelMixSettings;
 }
 
+export const PROJECT_SCHEMA_VERSION = 1;
+export function assertProjectSchema(record: { schemaVersion?: number }): void {
+  if ((record.schemaVersion ?? 1) !== PROJECT_SCHEMA_VERSION) throw Error('Esquema de proyecto incompatible. El original se conserva.');
+}
+
 export interface SavedProjectRecord {
+  schemaVersion?: number;
   id: string;
   name: string;
   updatedAt: number;
@@ -96,11 +102,12 @@ export async function listSavedProjects():Promise<SavedProjectSummary[]> {
   });}finally{db.close();}
 }
 export async function saveProjectToDb(record:SavedProjectRecord):Promise<void> {
+  assertProjectSchema(record);
   const db=await openStudioDb();
   try{await new Promise<void>((resolve,reject)=>{
     const tx=db.transaction([STORE_NAME,META_STORE],'readwrite',{durability:'strict'});
     tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Guardado cancelado.'));
-    try{tx.objectStore(STORE_NAME).put(record);tx.objectStore(META_STORE).put(summarizeProject(record));}catch(e){tx.abort();reject(e);}
+    try{tx.objectStore(STORE_NAME).put({...record,schemaVersion:PROJECT_SCHEMA_VERSION});tx.objectStore(META_STORE).put(summarizeProject(record));}catch(e){tx.abort();reject(e);}
   });}finally{db.close();}
 }
 
@@ -111,7 +118,7 @@ export async function loadProjectFromDb(id: string): Promise<SavedProjectRecord 
     const req = tx.objectStore(STORE_NAME).get(id);
     let record: SavedProjectRecord | null = null;
     req.onsuccess = () => { record = req.result ?? null; };
-    tx.oncomplete = () => resolve(record);
+    tx.oncomplete = () => { try { if(record) assertProjectSchema(record); resolve(record); } catch(e) { reject(e); } };
     tx.onabort = () => reject(tx.error ?? Error('Lectura cancelada.'));
     req.onerror = () => reject(req.error ?? Error('No se pudo cargar la sesión.'));
   }); } finally { db.close(); }

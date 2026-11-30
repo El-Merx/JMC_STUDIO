@@ -75,12 +75,20 @@ func verify(dst string) error {
 		if seen[key] {
 			return fmt.Errorf("duplicado %s", parts[1])
 		}
-		data, e := os.ReadFile(filepath.Join(root, filepath.FromSlash(parts[1])))
+		f, e := os.Open(filepath.Join(root, filepath.FromSlash(parts[1])))
 		if e != nil {
 			return e
 		}
-		h := sha256.Sum256(data)
-		if !strings.EqualFold(hex.EncodeToString(h[:]), parts[0]) {
+		h := sha256.New()
+		_, e = io.Copy(h, f)
+		ce := f.Close()
+		if e != nil {
+			return e
+		}
+		if ce != nil {
+			return ce
+		}
+		if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), parts[0]) {
 			return fmt.Errorf("archivo alterado: %s", parts[1])
 		}
 		seen[key] = true
@@ -102,17 +110,25 @@ func verify(dst string) error {
 		return nil
 	})
 	if err == nil {
-		fmt.Printf("Integridad fuente OK: %d archivos\n", len(seen))
+		fmt.Printf("Integridad payload OK: %d archivos\n", len(seen))
 	}
 	return err
 }
 func run() error {
-	fmt.Println("JMC Studio ATLAS Beta 3.0.1 Native Engine - Instalador")
+	fmt.Println("JMC Studio ATLAS 3.1.0 precompiled - Instalador")
 	dir, err := os.MkdirTemp("", "JMC-ATLAS-Setup-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	// Retain extracted payload on failure for diagnosis; successful run removes staging.
+	success := false
+	defer func() {
+		if success {
+			_ = os.RemoveAll(dir)
+		} else {
+			fmt.Println("Staging preservado:", dir)
+		}
+	}()
 	if err = unpack(dir); err != nil {
 		return err
 	}
@@ -120,24 +136,31 @@ func run() error {
 		return err
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--verify-only" {
+		success = true
 		return nil
 	}
 	if runtime.GOOS != "windows" {
 		return fmt.Errorf("este instalador requiere Windows x64")
 	}
 	ps := filepath.Join(os.Getenv("WINDIR"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	cmd := exec.Command(ps, "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(dir, "Instalar_ATLAS.ps1"))
+	args := []string{"-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", filepath.Join(dir, "Instalar_ATLAS.ps1")}
+	if len(os.Args) == 2 && os.Args[1] == "--silent" {
+		args = append(args, "-Silent")
+	}
+	cmd := exec.Command(ps, args...)
 	cmd.Dir = dir
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	err = cmd.Run()
+	success = err == nil
+	return err
 }
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "ERROR:", err)
-		fmt.Println("Consulta %LOCALAPPDATA%\\JMCStudioAtlas\\logs\\setup-atlas-detail.log. Presiona Enter para cerrar.")
-		if runtime.GOOS == "windows" {
+		fmt.Println("Consulta %LOCALAPPDATA%\\JMCStudioAtlas-SetupLogs. Presiona Enter para cerrar.")
+		if runtime.GOOS == "windows" && !(len(os.Args) == 2 && (os.Args[1] == "--silent" || os.Args[1] == "--verify-only")) {
 			fmt.Scanln()
 		}
 		os.Exit(1)

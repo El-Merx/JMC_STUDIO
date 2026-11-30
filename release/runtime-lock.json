@@ -1,0 +1,12 @@
+{
+  "node": "22.16.0",
+  "npm": "10.9.2",
+  "go": "1.23.2",
+  "electron": "45.5.0",
+  "typescript": "7.0.2",
+  "vite": "8.3.8",
+  "ffmpeg": [
+    {"version":"8.1.2","sha256":"b8cdefab5f50590a076c27c2b56b0294a0e6154faded28ba1ba05ebc4f801f57"},
+    {"version":"8.0.1","sha256":"467cde100a47ed4b03a897988aeb4a296890c1e2b2d2864204657d002bc5fb90"}
+  ]
+}

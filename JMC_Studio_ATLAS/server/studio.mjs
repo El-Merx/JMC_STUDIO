@@ -1,5 +1,6 @@
 import {systemReport,nativeWav} from './system-center.mjs';
 import {nativeRenderApi,probeEncoders} from './native-render.mjs';
+import {traceProcess} from './render-telemetry.mjs';
 import { inventoryVst, standardVstRoots, validateVstFolder } from './vst-inventory.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -35,12 +36,13 @@ function json(res,status,data){res.writeHead(status,{'Content-Type':'application
 function command(program,args,cwd,job){
  if(job?.cancelled)return Promise.reject(Error("Proceso cancelado."));
  return new Promise((resolve,reject)=>{
+  const trace=traceProcess(program,args,{jobId:job?.id||'music'});
   const child=spawn(program,args,{cwd,windowsHide:true,env:{...process.env,...musicConfig(),JMC_DESKTOP_TOKEN:'',TORCH_HOME:path.join(cache,'torch-models'),PIP_NO_CACHE_DIR:'1',PYTHONUTF8:'1'},stdio:['ignore','pipe','pipe']});
   if(job)job.child=child;
   let tail='';const log=data=>{tail=(tail+data.toString()).slice(-1500);process.stdout.write(data);if(job){const line=data.toString().replace(/\r/g,'\n').trim().split('\n').filter(Boolean).at(-1);if(line)job.detail=line.slice(-240);}};
-  child.stdout.on('data',log);child.stderr.on('data',log);
-  child.on('error',e=>reject(Error(e.code==='ENOENT'?'Instala Python 3.11 de 64 bits con el lanzador py para separar stems.':e.message)));
-  child.on('close',code=>{if(job)job.child=null;job?.cancelled?reject(Error('Proceso cancelado.')):code===0?resolve():reject(Error('El proceso terminó con error. '+tail.slice(-800)));});
+  child.stdout.on('data',d=>{trace.write('stdout',d);log(d);});child.stderr.on('data',d=>{trace.write('stderr',d);log(d);});
+  let spawnError=null;child.on('error',e=>{spawnError=e;});
+  child.on('close',async(code,signal)=>{if(job)job.child=null;try{await trace.finish(code,signal,spawnError?.message);if(spawnError)reject(Error(spawnError.code==='ENOENT'?'Instala Python 3.11 de 64 bits con el lanzador py para separar stems.':spawnError.message));else job?.cancelled?reject(Error('Proceso cancelado.')):code===0?resolve():reject(Error('El proceso terminó con error. '+tail.slice(-800)));}catch(e){reject(e);}});
  });
 }
 async function separate(job){
@@ -107,7 +109,7 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'ATLAS-1.1',active:!!active||nativeRender.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.1.0',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||systemBusy,pid:process.pid});
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!process.env.JMC_DESKTOP_TOKEN || req.headers['x-jmc-desktop-token']!==process.env.JMC_DESKTOP_TOKEN)return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
