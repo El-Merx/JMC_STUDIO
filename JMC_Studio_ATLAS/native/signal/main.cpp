@@ -339,9 +339,9 @@ int main(int argc, char** argv) {
     if (argc < 2) return fail("uso: jmc-signal-engine <devices|record|version>");
     std::string cmd = argv[1];
     parseArgs(argc, argv, 2);
-    if (cmd == "devices") return cmdDevices();
+    if (cmd == "devices" || cmd == "enumerate") return cmdDevices();
     if (cmd == "record") return cmdRecord();
-    if (cmd == "version") {
+    if (cmd == "version" || cmd == "--version") {
         JsonValue o = JsonValue::makeObject();
         o.set("ok", JsonValue::makeBool(true));
         o.set("name", JsonValue::makeString("jmc-signal-engine"));

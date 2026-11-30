@@ -425,7 +425,7 @@ int main(int argc, char** argv) {
         return fail("gui_requires_windows");
 #endif
     }
-    if (cmd == "version") {
+    if (cmd == "version" || cmd == "--version") {
         JsonValue o = JsonValue::makeObject();
         o.set("ok", JsonValue::makeBool(true));
         o.set("name", JsonValue::makeString("jmc-vst3-host"));
