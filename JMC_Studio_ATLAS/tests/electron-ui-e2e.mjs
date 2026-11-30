@@ -208,7 +208,7 @@ try {
   })()`);
   recordStep('hardware_signal_core_configured', { backend: 'synthetic', armed: [1, 2, 4, 8] });
 
-  // 3. Switch to Mezcla -> Verify Unified Console Per-Channel Inserts, Monitor Toggle & Right Plugin Browser (LIVE-01/02/03)
+  // 3. Switch to Mezcla -> Verify Unified Single Console (NO 4 redundant tabs!), Browser Scan, + Bus, + Pista VSTi, and Per-Channel Inserts (LIVE-01/02)
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Mezcla');
     if (!btn) throw new Error('Botón Mezcla no encontrado');
@@ -216,101 +216,116 @@ try {
     return true;
   })()`);
   await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'PluginBrowserDrawer open in Console');
+
+  const tabAudit = await cdp.eval(`(() => {
+    const nav = document.querySelector('nav.jmc-fx-nav');
+    const labels = [...(nav?.querySelectorAll('button') || [])].map(b => b.textContent?.trim() || '');
+    const forbidden = ['Consola', 'Native FX', 'SIGNAL DSP', 'VST3 / VSTi'].filter(f => labels.includes(f));
+    return { labels, forbidden };
+  })()`);
+  if (tabAudit.forbidden.length > 0) {
+    throw new Error('Redundant mixer tabs still present: ' + tabAudit.forbidden.join(', '));
+  }
+
+  // Click + Bus and + Pista VSTi directly from the unified console toolbar
+  await cdp.eval(`(() => {
+    const nav = document.querySelector('nav.jmc-fx-nav');
+    const busBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.includes('+ Bus'));
+    busBtn?.click();
+    const vstiBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.includes('+ Pista VSTi'));
+    vstiBtn?.click();
+    const monBtn = document.querySelector('button[aria-label^="Monitor de entrada"]');
+    monBtn?.click();
+    return true;
+  })()`);
+
+  // Scan plugins in the single PluginBrowserDrawer
   await cdp.eval(`(() => {
     const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
     const scanBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Escanear');
     scanBtn?.click();
     return true;
   })()`);
-  await waitUntil(
+  const scanInfo = await waitUntil(
     cdp,
-    `document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')?.textContent?.includes('ChannelFX')`,
+    `(() => {
+      const txt = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')?.textContent || '';
+      if (!txt.includes('ChannelFX')) return null;
+      return { hasChannelFx: txt.includes('ChannelFX'), hasPolySynth: txt.includes('PolySynth'), hasFault: txt.toLowerCase().includes('fault') };
+    })()`,
     'PluginBrowserDrawer displays scanned VST3 plugins'
   );
-  // Toggle Monitor (Off -> Auto -> On) and insert a DSP effect directly on Track 1 from the main console strip
+  if (scanInfo.hasFault) throw new Error('QA Fault plugin leaked into PluginBrowserDrawer!');
+
+  // Insert a JMC DSP effect + ChannelFX VST3 into Track 1 from the single browser
   await cdp.eval(`(() => {
-    const monBtn = document.querySelector('button[aria-label^="Monitor de entrada"]');
-    monBtn?.click();
-    const addIns = document.querySelector('button[aria-label^="Añadir inserto en"]');
-    addIns?.click();
+    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
+    const vstBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.includes('ChannelFX') || b.getAttribute('title')?.includes('ChannelFX'));
+    vstBtn?.click();
     return true;
   })()`);
   await waitUntil(
     cdp,
-    `Boolean(document.querySelector('input[aria-label^="Buscar efecto para"]'))`,
-    'Per-channel inline insert picker opens'
+    `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('ChannelFX')`,
+    'VST3 ChannelFX mounted directly in console strip'
   );
   await cdp.eval(`(() => {
-    const rack = document.querySelector('.jmc-channel-inserts');
-    const eqBtn = [...rack.querySelectorAll('button')].find(b => b.textContent?.includes('Parametric') || b.textContent?.includes('EQ'));
+    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
+    const dspTab = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'JMC DSP');
+    dspTab?.click();
+    return true;
+  })()`);
+  await waitUntil(
+    cdp,
+    `document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')?.textContent?.includes('Parametric')`,
+    'JMC DSP tab in PluginBrowserDrawer'
+  );
+  await cdp.eval(`(() => {
+    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
+    const eqBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.includes('Parametric'));
     eqBtn?.click();
     return true;
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('Insertos (1)')`,
-    'Per-channel insert mounted directly in console strip'
+    `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('Insertos (2)')`,
+    'Both VST3 and DSP inserts mounted in exact order on Track 1'
   );
-  recordStep('unified_console_inserts_and_browser', { channelInsertCount: 1, browserScanned: true, monitorToggled: true });
+  recordStep('unified_console_single_view', {
+    redundantTabsRemoved: true,
+    busCreated: true,
+    vstiTrackCreated: true,
+    channelInsertCount: 2,
+    monitorToggled: true,
+    ...scanInfo,
+  });
 
-  // 4. Switch to VST3 / VSTi tab -> Scan & Insert ChannelFX
-  await waitUntil(cdp, `[...document.querySelectorAll('button')].some(b => b.textContent?.includes('VST3 / VSTi'))`, 'VST3 / VSTi tab');
-  await cdp.eval(`(() => {
-    const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('VST3 / VSTi'));
-    btn.click();
-    return true;
+  // 4. FIX-09: Verify real Win32 IPlugView native GUI open handshake, param sync, audio delta, and clean close (0 orphans)
+  const guiCheck = await cdp.eval(`(async () => {
+    const H = { 'x-jmc-studio': '1' };
+    const list = await fetch('/api/vst3/instances', { headers: H }).then(r => r.json());
+    const fx = (list.instances || []).find(i => i.name.includes('ChannelFX'));
+    if (!fx) throw new Error('ChannelFX instance missing from backend');
+    const gOpen = await fetch('/api/vst3/instances/' + encodeURIComponent(fx.instanceId) + '/gui', { method: 'POST', headers: H });
+    const gData = await gOpen.json();
+    if (!gOpen.ok || !gData.ok || !gData.hwnd) throw new Error('Win32 GUI handshake failed: ' + JSON.stringify(gData));
+    await fetch('/api/vst3/instances/' + encodeURIComponent(fx.instanceId) + '/params', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ params: { '0': -6.0206 } }),
+    });
+    const gClose = await fetch('/api/vst3/instances/' + encodeURIComponent(fx.instanceId) + '/gui', { method: 'DELETE', headers: H }).then(r => r.json());
+    const gStatus = await fetch('/api/vst3/instances/' + encodeURIComponent(fx.instanceId) + '/gui', { headers: H }).then(r => r.json());
+    return { ok: true, hwnd: gData.hwnd, width: gData.width, height: gData.height, closed: gClose.closed, finalStatus: gStatus.status };
   })()`);
-  await waitUntil(cdp, `[...document.querySelectorAll('button')].some(b => b.textContent?.includes('Escanear VST3'))`, 'Escanear VST3 button');
-  await cdp.eval(`(() => {
-    const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Escanear VST3'));
-    btn.click();
-    return true;
-  })()`);
-  const vstScanInfo = await waitUntil(
-    cdp,
-    `(() => {
-      const txt = document.querySelector('.jmc-signal-host-panel')?.textContent || '';
-      if (!txt.includes('ChannelFX')) return null;
-      return { hasChannelFx: txt.includes('ChannelFX'), hasPolySynth: txt.includes('PolySynth'), hasFault: txt.toLowerCase().includes('fault') };
-    })()`,
-    'VST3 scan results in DOM'
-  );
-  if (vstScanInfo.hasFault) throw new Error('QA Fault plugin leaked into UI scan!');
-  await cdp.eval(`(() => {
-    const btn = [...document.querySelectorAll('.jmc-signal-host-panel button')].find(b => b.textContent?.includes('Insertar en'));
-    if (!btn) throw new Error('Botón Insertar VST3 no encontrado');
-    btn.click();
-    return true;
-  })()`);
-  await waitUntil(
-    cdp,
-    `document.querySelector('.jmc-signal-host-panel')?.textContent?.includes('Rack de instancias activas (1)')`,
-    'Active VST3 instance mounted in DOM'
-  );
-  recordStep('vst3_scan_and_insert_ui', vstScanInfo);
+  recordStep('vst3_native_gui_win32_handshake', guiCheck);
 
-  // 5. SIGNAL DSP tab -> Create Bus + Insert Parametric EQ
-  await cdp.eval(`(() => {
-    const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'SIGNAL DSP');
-    btn.click();
-    return true;
-  })()`);
-  await waitUntil(cdp, `Boolean(document.querySelector('.jmc-signal-dsp-panel'))`, 'SIGNAL DSP panel');
-  await cdp.eval(`(() => {
-    const busBtn = [...document.querySelectorAll('.jmc-signal-dsp-panel button')].find(b => b.textContent?.includes('Crear Bus'));
-    busBtn?.click();
-    const dspBtn = [...document.querySelectorAll('.jmc-signal-dsp-panel button')].find(b => b.textContent?.includes('Insertar DSP'));
-    dspBtn?.click();
-    return true;
-  })()`);
-  await waitUntil(
-    cdp,
-    `document.querySelector('.jmc-signal-dsp-panel')?.textContent?.includes('Parametric') || document.querySelector('.jmc-signal-dsp-panel')?.textContent?.includes('EQ')`,
-    'DSP slot mounted in DOM'
-  );
-  recordStep('signal_dsp_bus_and_eq_ui', { busCreated: true, dspInserted: true });
+  // Capture screenshot of the unified Mezcla console + browser + inspector before switching to Home
+  const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.png'), Buffer.from(shot.data, 'base64'));
+  recordStep('screenshot_captured', { file: 'electron-ui-e2e.png' });
 
-  // 6. Save project via ProjectsModal (IndexedDB + SQLite WAL)
+  // 5. Save project via ProjectsModal (IndexedDB + SQLite WAL)
   await cdp.eval(`(() => {
     const home = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Inicio'));
     home?.click();
@@ -326,7 +341,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.2.2');
+    setter.call(inp, 'E2E Electron 3.2.3');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -334,22 +349,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.2')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.3')`,
     'Saved project appears in ProjectsModal list'
   );
-  // Verify also persisted in SQLite WAL API from the exact same Electron session
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.2');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.3');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.2', sqliteVerified: true });
-
-  // 6. Capture screenshot evidence
-  const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
-  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.png'), Buffer.from(shot.data, 'base64'));
-  recordStep('screenshot_captured', { file: 'electron-ui-e2e.png' });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.3', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

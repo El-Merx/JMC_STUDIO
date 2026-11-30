@@ -117,7 +117,7 @@ for (const [pkgPath, info] of Object.entries(packages)) {
 components.sort((a, b) => a['bom-ref'].localeCompare(b['bom-ref']));
 
 const serialSeed = createHash('sha256')
-  .update(JSON.stringify({ version: '3.2.2', components: components.map((c) => c['bom-ref']) }))
+  .update(JSON.stringify({ version: '3.2.3', components: components.map((c) => c['bom-ref']) }))
   .digest('hex');
 const deterministicUuid = `${serialSeed.slice(0, 8)}-${serialSeed.slice(8, 12)}-4${serialSeed.slice(13, 16)}-a${serialSeed.slice(17, 20)}-${serialSeed.slice(20, 32)}`;
 
@@ -129,11 +129,11 @@ const sbom = {
   metadata: {
     component: {
       type: 'application',
-      'bom-ref': 'pkg:generic/jmc-studio-atlas@3.2.2',
+      'bom-ref': 'pkg:generic/jmc-studio-atlas@3.2.3',
       name: 'JMC Studio ATLAS',
-      version: '3.2.2',
+      version: '3.2.3',
     },
-    tools: [{ vendor: 'JMC Studio', name: 'atlas-sbom-generator', version: '3.2.2' }],
+    tools: [{ vendor: 'JMC Studio', name: 'atlas-sbom-generator', version: '3.2.3' }],
   },
   components,
 };
