@@ -1,19 +1,32 @@
 /**
- * JMC MIDI STUDIO — Native Multitrack Editable SMF (Format 0 & 1) Parser & Exporter (MIDI-01..MIDI-07).
+ * JMC MIDI STUDIO — Native Multitrack Editable SMF Adapter (Section 06 & 29, HN-01..HN-12).
  *
- * Keeps MIDI as the editable source of truth (never forces WAV conversion, zero Python/FluidSynth required).
- * Preserves PPQ, variable tempo map, variable time signatures (e.g. 3/4 -> 4/4), per-track/channel separation,
- * percussion channel 10 detection, GM family hints, notes, velocity, CC1/2/7/10/11/64, PitchBend 14-bit,
- * and Program Change, and exports edited session MIDI tracks back to standard `.mid` SMF files.
+ * Uses the canonical binary SMF parser (`smfCanonical.ts`) directly on raw MTrk chunks
+ * so physical track identity is NEVER split into 24 spurious channels by @tonejs/midi.
+ * Supports 3 non-destructive import modes:
+ *  - 'preserve_physical' (default recommended): 1 musical track per physical MTrk with notes, retaining all internal lanes.
+ *  - 'expand_lanes': 1 track per active (port, channel, program) lane when the user explicitly requests lane expansion.
+ *  - 'manual': user selects/renames individual tracks or lanes before importing.
  */
-import { Midi } from '@tonejs/midi';
-import type { MidiControlEvent, MidiNoteEvent, MidiTrackClip } from '../types/studio';
+import type { MidiTrackClip } from '../types/studio';
 import type { ReferenceGrid } from './reference';
+import {
+  exportCanonicalSmf,
+  parseCanonicalSmf,
+  suggestInstrumentFamily,
+  type CanonicalSmfAnalysis,
+  type CanonicalTempoPoint,
+  type CanonicalTimeSigPoint,
+  type MidiEventLane,
+} from './smfCanonical.ts';
+
+export type MidiImportMode = 'preserve_physical' | 'expand_lanes' | 'manual';
 
 export interface ParsedTempoPoint {
   ticks: number;
   timeSec: number;
   bpm: number;
+  microsecondsPerBeat?: number;
 }
 
 export interface ParsedTimeSigPoint {
@@ -25,251 +38,215 @@ export interface ParsedTimeSigPoint {
 
 export interface ParsedMidiTrack {
   index: number;
+  physicalTrackId: number;
   name: string;
-  channel: number; // 0..15
+  instrumentName: string;
+  channel: number; // primary 0..15
+  channelsUsed: number[]; // human 1..16
   isPercussion: boolean;
   gmProgram: number;
   suggestedFamily: string;
   noteCount: number;
   controlCount: number;
+  pitchBendCount: number;
+  activeLanes: MidiEventLane[];
   clip: MidiTrackClip;
 }
 
 export interface ParsedNativeMidiFile {
   fileName: string;
+  format: 0 | 1 | 2;
   ppq: number;
   durationSec: number;
+  lastTick: number;
+  physicalTrackCount: number;
+  musicalTrackCount: number;
+  activeLaneCount: number;
+  controlOnlyLaneCount: number;
+  totalNoteOn: number;
+  totalControlChanges: number;
+  totalPitchBends: number;
   tempos: ParsedTempoPoint[];
   timeSignatures: ParsedTimeSigPoint[];
   grid: ReferenceGrid;
   tracks: ParsedMidiTrack[];
+  expandedLaneTracks: ParsedMidiTrack[];
+  warnings: string[];
+  canonical: CanonicalSmfAnalysis;
 }
 
-export function suggestInstrumentFamily(program: number, isPercussion: boolean): string {
-  if (isPercussion) return 'Batería / Percusión';
-  if (program >= 0 && program <= 7) return 'Piano';
-  if (program >= 8 && program <= 15) return 'Percusión Cromática';
-  if (program >= 16 && program <= 23) return 'Órgano';
-  if (program >= 24 && program <= 31) return 'Guitarra';
-  if (program >= 32 && program <= 39) return 'Bajo';
-  if (program >= 40 && program <= 55) return 'Cuerdas / Orquesta';
-  if (program >= 56 && program <= 63) return 'Metales (Trompeta / Trombón)';
-  if (program >= 64 && program <= 71) return 'Maderas (Saxofón / Clarinete)';
-  if (program >= 72 && program <= 79) return 'Flautas / Vientos';
-  if (program >= 80 && program <= 95) return 'Sintetizador';
-  return 'Instrumento VSTi';
-}
+export { suggestInstrumentFamily };
 
 /**
- * Parse a `.mid`/`.midi` binary directly into editable multitrack MIDI clips + tempo/meter map.
- * Never renders a WAV file.
+ * Parse a `.mid`/`.midi` binary natively via canonical MTrk binary parsing (zero WAV, zero FluidSynth).
  */
 export function parseMidiFileToNativeTracks(
   binary: Uint8Array,
   fileName: string,
-  { splitFormat0ByChannel = true, maxNotesPerTrack = 50000 } = {}
+  { maxBytes = 64 * 1024 * 1024, maxTotalNotes = 250_000 } = {}
 ): ParsedNativeMidiFile {
-  if (binary.byteLength > 20 * 1024 * 1024) {
-    throw new Error('Archivo MIDI demasiado grande (>20 MB).');
-  }
-  const midi = new Midi(binary);
-  const ppq = midi.header.ppq || 480;
+  const analysis = parseCanonicalSmf(binary, fileName, { maxBytes, maxTotalNotes });
+  const musicalTracks = analysis.tracks.filter((t) => t.noteCount > 0);
 
-  if (!midi.header.tempos.some((t) => t.ticks === 0)) {
-    midi.header.tempos.unshift({ ticks: 0, bpm: 120 });
-    midi.header.update();
-  }
-  if (midi.header.tempos.some((t) => !Number.isFinite(t.bpm) || t.bpm < 20 || t.bpm > 400)) {
-    throw new Error('Tempo MIDI fuera del rango permitido (20–400 BPM).');
-  }
-
-  const tempos: ParsedTempoPoint[] = midi.header.tempos.map((t) => ({
-    ticks: t.ticks,
-    timeSec: midi.header.ticksToSeconds(t.ticks),
-    bpm: Number(t.bpm),
-  }));
-
-  const timeSignatures: ParsedTimeSigPoint[] =
-    midi.header.timeSignatures.length > 0
-      ? midi.header.timeSignatures.map((ts) => ({
-          ticks: ts.ticks,
-          timeSec: midi.header.ticksToSeconds(ts.ticks),
-          numerator: ts.timeSignature[0] || 4,
-          denominator: ts.timeSignature[1] || 4,
-        }))
-      : [{ ticks: 0, timeSec: 0, numerator: 4, denominator: 4 }];
-
-  const beatTimesSec: number[] = [];
-  const maxTick = Math.max(midi.durationTicks, ppq * 4);
-  for (let tick = 0; tick <= maxTick + ppq; tick += ppq) {
-    beatTimesSec.push(midi.header.ticksToSeconds(tick));
-  }
-  const initialBpm = tempos.filter((t) => t.ticks === 0).at(-1)?.bpm ?? 120;
-  const grid: ReferenceGrid = {
-    bpm: initialBpm,
-    confidence: 1,
-    beatIntervalSec: 60 / initialBpm,
-    phaseOffsetSec: 0,
-    beatTimesSec,
-  };
-
-  const parsedTracks: ParsedMidiTrack[] = [];
-  let seqIdx = 0;
-
-  // Detect SMF Format 0 (single track containing multiple channels) and split cleanly if requested
-  const nonEmptyTracks = midi.tracks.filter((t) => t.notes.length > 0);
-  const shouldSplitChannels =
-    splitFormat0ByChannel && nonEmptyTracks.length === 1 && midi.tracks.length <= 2;
-
-  for (const t of nonEmptyTracks) {
-    const channelsPresent = new Set<number>();
-    if (shouldSplitChannels) {
-      channelsPresent.add(t.channel ?? 0);
-    } else {
-      channelsPresent.add(t.channel ?? 0);
+  // For SMF Format 0 (single physical MTrk containing multiple channels), propose 1 track per active channel if >1 channel
+  let topLevelTracks: ParsedMidiTrack[] = [];
+  if (analysis.format === 0 && musicalTracks.length === 1 && musicalTracks[0].activeLanes.length > 1) {
+    const src = musicalTracks[0];
+    const byChannel = new Map<number, MidiEventLane[]>();
+    for (const lane of src.activeLanes) {
+      const list = byChannel.get(lane.channel) ?? [];
+      list.push(lane);
+      byChannel.set(lane.channel, list);
     }
-
-    for (const ch of channelsPresent) {
-      const isPerc = ch === 9 || Boolean(t.instrument?.percussion);
-      const gmProgram = Number(t.instrument?.number ?? 0);
-      const family = suggestInstrumentFamily(gmProgram, isPerc);
-      const baseName =
-        (t.name && t.name.trim()) ||
-        (t.instrument?.name && t.instrument.name.trim()) ||
-        `${family} (Ch ${ch + 1})`;
-
-      const notes: MidiNoteEvent[] = t.notes.slice(0, maxNotesPerTrack).map((n, ni) => ({
-        id: `smf-${seqIdx}-n${ni}`,
-        pitch: Math.max(0, Math.min(127, Math.round(n.midi))),
-        startSec: Math.max(0, n.time),
-        durationSec: Math.max(0.015, n.duration),
-        velocity: Math.max(1, Math.min(127, Math.round((n.velocity ?? 0.8) * 127))),
+    let idx = 0;
+    for (const [ch, chLanes] of [...byChannel.entries()].sort((a, b) => a[0] - b[0])) {
+      const chNotes = src.clip.notes.filter((n) => n.channel === ch);
+      const chControls = src.clip.controls.filter((c) => c.channel === ch);
+      const isPerc = ch === 9;
+      const prog = chLanes[0]?.program ?? 0;
+      const family = suggestInstrumentFamily(prog, isPerc);
+      const name = isPerc ? 'Batería (Ch 10)' : `${family} (Ch ${ch + 1})`;
+      topLevelTracks.push({
+        index: idx++,
+        physicalTrackId: src.physicalTrackId,
+        name,
+        instrumentName: src.instrumentName,
         channel: ch,
-      }));
-
-      const controls: MidiControlEvent[] = [];
-      let ci = 0;
-      for (const [ccKey, events] of Object.entries(t.controlChanges || {})) {
-        const ccNum = Number(ccKey);
-        if (!Number.isInteger(ccNum) || ccNum < 0 || ccNum > 127) continue;
-        for (const ev of events) {
-          controls.push({
-            id: `smf-${seqIdx}-cc${ci++}`,
-            type: 'cc',
-            timeSec: Math.max(0, ev.time),
-            controller: ccNum,
-            value: Math.max(0, Math.min(127, Math.round((ev.value ?? 0) * 127))),
-            channel: ch,
-          });
-        }
-      }
-      for (const pb of t.pitchBends || []) {
-        controls.push({
-          id: `smf-${seqIdx}-pb${ci++}`,
-          type: 'pitch_bend',
-          timeSec: Math.max(0, pb.time),
-          value: Math.max(-8192, Math.min(8191, Math.round((pb.value ?? 0) * 8191))),
-          channel: ch,
-        });
-      }
-      controls.sort((a, b) => a.timeSec - b.timeSec);
-
-      parsedTracks.push({
-        index: seqIdx,
-        name: baseName,
-        channel: ch,
+        channelsUsed: [ch + 1],
         isPercussion: isPerc,
-        gmProgram,
+        gmProgram: prog,
         suggestedFamily: family,
-        noteCount: notes.length,
-        controlCount: controls.length,
+        noteCount: chNotes.length,
+        controlCount: chControls.filter((c) => c.type === 'cc').length,
+        pitchBendCount: chControls.filter((c) => c.type === 'pitch_bend').length,
+        activeLanes: chLanes,
         clip: {
-          name: baseName,
-          ppq,
-          notes,
-          controls,
+          ...src.clip,
+          name,
+          notes: chNotes,
+          controls: chControls,
           isPercussion: isPerc,
+          soundfontProgram: prog,
+          activeLaneCount: chLanes.length,
         },
       });
-      seqIdx++;
     }
+  } else {
+    // SMF Format 1 & 2: preserve exact physical MTrk musical tracks (e.g. 6 physical tracks for Historia Negra!)
+    topLevelTracks = musicalTracks.map((pt, idx) => {
+      const channelsUsed = [...new Set(pt.activeLanes.map((l) => l.channel + 1))].sort((a, b) => a - b);
+      return {
+        index: idx,
+        physicalTrackId: pt.physicalTrackId,
+        name: pt.displayName,
+        instrumentName: pt.instrumentName,
+        channel: pt.primaryChannel,
+        channelsUsed,
+        isPercussion: pt.isPercussion,
+        gmProgram: pt.primaryProgram,
+        suggestedFamily: pt.suggestedFamily,
+        noteCount: pt.noteCount,
+        controlCount: pt.controlCount,
+        pitchBendCount: pt.pitchBendCount,
+        activeLanes: pt.activeLanes,
+        clip: pt.clip,
+      };
+    });
   }
 
-  if (parsedTracks.length === 0) {
-    throw new Error('El archivo MIDI no contiene notas reproducibles.');
+  // Also precompute expanded per-lane tracks for optional 'expand_lanes' mode (e.g. 24 lanes)
+  const expandedLaneTracks: ParsedMidiTrack[] = [];
+  let expIdx = 0;
+  for (const pt of musicalTracks) {
+    for (const lane of pt.activeLanes) {
+      const laneNotes = pt.clip.notes.filter(
+        (n) => n.channel === lane.channel && (n.port ?? 0) === lane.port && (n.program ?? lane.program) === lane.program
+      );
+      const laneControls = pt.clip.controls.filter(
+        (c) => c.channel === lane.channel && (c.port ?? 0) === lane.port
+      );
+      const label = `${pt.displayName} · Ch ${lane.channel + 1}`;
+      expandedLaneTracks.push({
+        index: expIdx++,
+        physicalTrackId: pt.physicalTrackId,
+        name: label,
+        instrumentName: pt.instrumentName,
+        channel: lane.channel,
+        channelsUsed: [lane.channel + 1],
+        isPercussion: lane.isPercussion,
+        gmProgram: lane.program,
+        suggestedFamily: suggestInstrumentFamily(lane.program, lane.isPercussion),
+        noteCount: laneNotes.length,
+        controlCount: lane.controlCount,
+        pitchBendCount: lane.pitchBendCount,
+        activeLanes: [lane],
+        clip: {
+          ...pt.clip,
+          name: label,
+          notes: laneNotes,
+          controls: laneControls,
+          isPercussion: lane.isPercussion,
+          soundfontProgram: lane.program,
+          activeLaneCount: 1,
+        },
+      });
+    }
   }
 
   return {
     fileName,
-    ppq,
-    durationSec: Math.max(0.5, midi.duration),
-    tempos,
-    timeSignatures,
-    grid,
-    tracks: parsedTracks,
+    format: analysis.format,
+    ppq: analysis.ppq,
+    durationSec: analysis.durationSec,
+    lastTick: analysis.lastTick,
+    physicalTrackCount: analysis.physicalTrackCount,
+    musicalTrackCount: analysis.musicalTrackCount,
+    activeLaneCount: analysis.activeLaneCount,
+    controlOnlyLaneCount: analysis.controlOnlyLaneCount,
+    totalNoteOn: analysis.totalNoteOn,
+    totalControlChanges: analysis.totalControlChanges,
+    totalPitchBends: analysis.totalPitchBends,
+    tempos: analysis.tempos.map((t: CanonicalTempoPoint) => ({
+      ticks: t.ticks,
+      timeSec: t.timeSec,
+      bpm: t.bpm,
+      microsecondsPerBeat: t.microsecondsPerBeat,
+    })),
+    timeSignatures: analysis.timeSignatures.map((ts: CanonicalTimeSigPoint) => ({
+      ticks: ts.ticks,
+      timeSec: ts.timeSec,
+      numerator: ts.numerator,
+      denominator: ts.denominator,
+    })),
+    grid: analysis.grid,
+    tracks: topLevelTracks,
+    expandedLaneTracks,
+    warnings: analysis.warnings,
+    canonical: analysis,
   };
 }
 
 /**
- * Export editable session MIDI tracks back to a standard SMF Type 1 `.mid` binary (MIDI-07).
+ * Lossless SMF Type 1 exporter preserving exact PPQ, tempo/meter maps, ticks, canonical velocity (1..127), CC, and PitchBend.
  */
 export function exportClipsToSmf(
   tracks: { name: string; channel?: number; clip: MidiTrackClip }[],
   {
+    ppq,
     bpm = 120,
     tempos,
     timeSignatures,
   }: {
+    ppq?: number;
     bpm?: number;
-    tempos?: { ticks: number; bpm: number }[];
+    tempos?: { ticks: number; bpm?: number; microsecondsPerBeat?: number }[];
     timeSignatures?: { ticks: number; numerator: number; denominator: number }[];
   } = {}
 ): Uint8Array {
-  const midi = new Midi();
-  if (tempos && tempos.length > 0) {
-    for (const t of tempos) {
-      midi.header.tempos.push({ ticks: t.ticks, bpm: t.bpm });
-    }
-  } else {
-    midi.header.setTempo(bpm);
-  }
-  if (timeSignatures && timeSignatures.length > 0) {
-    for (const ts of timeSignatures) {
-      midi.header.timeSignatures.push({
-        ticks: ts.ticks,
-        timeSignature: [ts.numerator, ts.denominator],
-      });
-    }
-  }
-  midi.header.update();
-
-  for (const tr of tracks) {
-    const outTrack = midi.addTrack();
-    outTrack.name = tr.name || tr.clip.name || 'MIDI Track';
-    outTrack.channel = tr.clip.isPercussion ? 9 : Math.max(0, Math.min(15, tr.channel ?? 0));
-    for (const n of tr.clip.notes ?? []) {
-      outTrack.addNote({
-        midi: Math.max(0, Math.min(127, Math.round(n.pitch))),
-        time: Math.max(0, n.startSec),
-        duration: Math.max(0.015, n.durationSec),
-        velocity: Math.max(0.01, Math.min(1, n.velocity > 1 ? n.velocity / 127 : n.velocity)),
-      });
-    }
-    for (const c of tr.clip.controls ?? []) {
-      if (c.type === 'cc' && c.controller != null) {
-        outTrack.addCC({
-          number: Math.max(0, Math.min(127, Math.round(c.controller))),
-          time: Math.max(0, c.timeSec),
-          value: Math.max(0, Math.min(1, c.value > 1 ? c.value / 127 : c.value)),
-        });
-      } else if (c.type === 'pitch_bend') {
-        outTrack.addPitchBend({
-          time: Math.max(0, c.timeSec),
-          value: Math.max(-1, Math.min(1, c.value / 8192)),
-        });
-      }
-    }
-  }
-
-  return midi.toArray();
+  return exportCanonicalSmf(tracks, {
+    ppq: ppq ?? tracks[0]?.clip?.ppq ?? 480,
+    bpm,
+    tempos,
+    timeSignatures,
+  });
 }

@@ -8,7 +8,8 @@ import { SmartEnginePanel } from './SmartEnginePanel';
 
 export interface NativeMidiTrackSelection {
   parsedTrack: ParsedMidiTrack;
-  vstiPlugin?: { uid: string; name: string; path: string; vendor?: string; category?: string } | null;
+  customName?: string;
+  vstiPlugin?: { uid: string; name: string; path: string; index?: number; vendor?: string; category?: string } | null;
 }
 
 interface Props {
@@ -45,17 +46,19 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
  const meterChanges=(tempoTrack?.referenceInfo?.grid?.meterBeats??[]).filter((m,i,a)=>i===0||m.numerator!==a[i-1].numerator||m.denominator!==a[i-1].denominator);
  const [busy,setBusy]=useState(false),[message,setMessage]=useState(''),[tempo,setTempo]=useState(String(tempoTrack?.referenceInfo?.grid?.bpm??bpm));
  const [start,setStart]=useState(time.toFixed(3));
- // Native multitrack MIDI import state (MIDI-01..MIDI-03)
+ // Canonical Native Multitrack MIDI Import Assistant (Section 06.4 & 29.3)
  const [pendingMidiFile,setPendingMidiFile]=useState<File|null>(null);
  const [parsedMidi,setParsedMidi]=useState<ParsedNativeMidiFile|null>(null);
+ const [midiImportMode,setMidiImportMode]=useState<'preserve_physical'|'expand_lanes'>('preserve_physical');
  const [selectedMidiTracks,setSelectedMidiTracks]=useState<Record<number,boolean>>({});
+ const [customMidiNames,setCustomMidiNames]=useState<Record<number,string>>({});
  const [trackVstiMap,setTrackVstiMap]=useState<Record<number,string>>({});
  const [adoptMidiTempo,setAdoptMidiTempo]=useState<boolean>(true);
- const [vstiCatalog,setVstiCatalog]=useState<{uid:string;name:string;path:string;vendor?:string;category?:string}[]>([]);
+ const [vstiCatalog,setVstiCatalog]=useState<{uid:string;name:string;path:string;index?:number;vendor?:string;category?:string}[]>([]);
  useEffect(()=>{
   fetch('/api/vst/catalog',{headers}).then(r=>r.ok?r.json():null).then(data=>{
    const plugins=Array.isArray(data?.plugins)?data.plugins:[];
-   const insts=plugins.filter((p:{isInstrument?:boolean;category?:string;name?:string})=>p.isInstrument||/instrument|synth/i.test(String(p.category||'')));
+   const insts=plugins.filter((p:{isInstrument?:boolean;instrument?:boolean;category?:string})=>p.isInstrument||p.instrument||/instrument|synth/i.test(String(p.category||'')));
    setVstiCatalog(insts);
   }).catch(()=>{});
  },[]);
@@ -81,31 +84,34 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
    return await onImport(files,false,setMessage,neural);
   }finally{setCancelUrl(null);await request(url,{method:'DELETE'}).catch(()=>{});}
  }
+ const activeMidiList=parsedMidi?(midiImportMode==='expand_lanes'?parsedMidi.expandedLaneTracks:parsedMidi.tracks):[];
  const choose=(files:File[],guideMode:boolean)=>run(async()=>{
   const first=files[0];
   if(guideMode&&first&&/\.midi?$/i.test(first.name)&&onImportNativeMidi){
-   setMessage('Analizando pistas MIDI nativas (sin conversión a WAV)…');
+   setMessage('Analizando pistas físicas MIDI y carriles internos (sin conversión a WAV)…');
    const bytes=new Uint8Array(await first.arrayBuffer());
    const parsed=parseMidiFileToNativeTracks(bytes,first.name);
    setPendingMidiFile(first);
    setParsedMidi(parsed);
+   setMidiImportMode('preserve_physical');
    const sel:Record<number,boolean>={};
-   const vMap:Record<number,string>={};
-   const defaultVsti=vstiCatalog[0]?.uid??'';
-   for(const tr of parsed.tracks){sel[tr.index]=true;if(defaultVsti)vMap[tr.index]=defaultVsti;}
+   const namesMap:Record<number,string>={};
+   for(const tr of parsed.tracks){sel[tr.index]=true;namesMap[tr.index]=tr.name;}
    setSelectedMidiTracks(sel);
-   setTrackVstiMap(vMap);
+   setCustomMidiNames(namesMap);
+   // Never silently assign the first catalog VSTi to all tracks (Section 29.3)
+   setTrackVstiMap({});
    setAdoptMidiTempo(true);
-   return `MIDI "${first.name}" listo: ${parsed.tracks.length} pista(s) editable(s) (${parsed.grid.bpm.toFixed(1)} BPM). Elige VSTi o importa directamente.`;
+   return `MIDI "${first.name}" analizado: ${parsed.tracks.length} pista(s) musical(es) (${parsed.activeLaneCount} carriles internos · ${parsed.totalNoteOn} notas · PPQ ${parsed.ppq} · ${parsed.grid.bpm.toFixed(1)} BPM).`;
   }
   setMessage('Leyendo las pistas…');
   return onImport(files,guideMode,setMessage,neural);
  });
  const confirmNativeMidiImport=()=>run(async()=>{
   if(!parsedMidi||!onImportNativeMidi)return '';
-  const selections:NativeMidiTrackSelection[]=parsedMidi.tracks
+  const selections:NativeMidiTrackSelection[]=activeMidiList
    .filter(tr=>selectedMidiTracks[tr.index]!==false)
-   .map(tr=>({parsedTrack:tr,vstiPlugin:vstiCatalog.find(v=>v.uid===trackVstiMap[tr.index])??null}));
+   .map(tr=>({parsedTrack:tr,customName:(customMidiNames[tr.index]??tr.name).trim()||tr.name,vstiPlugin:vstiCatalog.find(v=>v.uid===trackVstiMap[tr.index])??null}));
   if(selections.length===0)throw Error('Selecciona al menos una pista MIDI para importar.');
   const res=await onImportNativeMidi(parsedMidi,selections,adoptMidiTempo);
   setParsedMidi(null);
@@ -130,35 +136,43 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
   {locked&&<p className="jmc-smart-lock">Pausa o detén el transporte para importar audio o modificar el mapa de tempo.</p>}
   <fieldset disabled={busy||locked}><legend>Guía de grabación y MIDI Nativo</legend>
    <label className="file-pick">Cargar canción o MIDI<input aria-label="Cargar canción o MIDI" data-testid="smart-file-input" type="file" accept="audio/*,.mid,.midi" onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void choose([f],true);}}/></label>
-   {parsedMidi&&<div className="rounded-lg border border-purple-500/40 bg-purple-950/20 p-3 my-2 space-y-2" data-testid="native-midi-import-dialog">
+   {parsedMidi&&<div className="rounded-lg border border-purple-500/40 bg-purple-950/20 p-3 my-2 space-y-2.5" data-testid="native-midi-import-dialog">
     <div className="flex items-center justify-between gap-2 flex-wrap">
      <div>
-      <strong className="text-sm text-purple-200">Importar MIDI Nativo Editable · {parsedMidi.fileName}</strong>
-      <p className="text-xs text-zinc-400">
-       {parsedMidi.tracks.length} pista(s) · {parsedMidi.grid.bpm.toFixed(1)} BPM · {parsedMidi.timeSignatures.map(ts=>`${ts.numerator}/${ts.denominator}`).join(' → ')} · PPQ {parsedMidi.ppq} · Sin conversión obligatoria a WAV
+      <strong className="text-sm text-purple-200">Asistente MIDI Inteligente · {parsedMidi.fileName}</strong>
+      <p className="text-xs text-zinc-400" data-testid="midi-analysis-summary">
+       SMF Formato {parsedMidi.format} · {parsedMidi.musicalTrackCount} pista(s) física(s) musical(es) · {parsedMidi.activeLaneCount} carriles internos · {parsedMidi.totalNoteOn} notas · {parsedMidi.grid.bpm.toFixed(1)} BPM · {parsedMidi.timeSignatures.map(ts=>`${ts.numerator}/${ts.denominator}`).join(' → ')} · PPQ {parsedMidi.ppq}
       </p>
      </div>
      <button type="button" onClick={()=>{setParsedMidi(null);setPendingMidiFile(null);}} className="text-xs px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700">Cancelar</button>
     </div>
-    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
-     {parsedMidi.tracks.map(tr=><div key={tr.index} className="flex items-center justify-between gap-2 text-xs bg-zinc-900/80 border border-zinc-800 rounded px-2 py-1.5 flex-wrap">
-      <label className="flex items-center gap-2 font-medium text-zinc-100">
+    {parsedMidi.warnings.length>0&&<div className="text-xs text-amber-300 bg-amber-950/40 border border-amber-500/40 rounded px-2.5 py-1.5">{parsedMidi.warnings.join(' ')}</div>}
+    <div className="flex items-center gap-2 flex-wrap text-xs">
+     <span className="text-zinc-400 font-semibold">Organización:</span>
+     <button type="button" data-testid="midi-mode-physical" onClick={()=>{setMidiImportMode('preserve_physical');const s:Record<number,boolean>={};for(const t of parsedMidi.tracks)s[t.index]=true;setSelectedMidiTracks(s);}} className={`px-2 py-1 rounded border ${midiImportMode==='preserve_physical'?'bg-purple-600 text-white border-purple-400':'bg-zinc-900 text-zinc-300 border-zinc-700'}`}>Preservar estructura física ({parsedMidi.tracks.length} pistas · Recomendado)</button>
+     <button type="button" data-testid="midi-mode-lanes" onClick={()=>{setMidiImportMode('expand_lanes');const s:Record<number,boolean>={};for(const t of parsedMidi.expandedLaneTracks)s[t.index]=true;setSelectedMidiTracks(s);}} className={`px-2 py-1 rounded border ${midiImportMode==='expand_lanes'?'bg-purple-600 text-white border-purple-400':'bg-zinc-900 text-zinc-300 border-zinc-700'}`}>Expandir por carril/voz ({parsedMidi.expandedLaneTracks.length} carriles)</button>
+    </div>
+    <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1" data-testid="midi-import-track-list">
+     {activeMidiList.map(tr=><div key={`${midiImportMode}-${tr.index}`} className="flex items-center justify-between gap-2 text-xs bg-zinc-900/80 border border-zinc-800 rounded px-2 py-1.5 flex-wrap">
+      <div className="flex items-center gap-2 flex-wrap min-w-0">
        <input type="checkbox" checked={selectedMidiTracks[tr.index]!==false} onChange={e=>setSelectedMidiTracks(prev=>({...prev,[tr.index]:e.target.checked}))}/>
-       <span>{tr.name}</span>
-       <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">{tr.isPercussion?'Ch 10 Percusión':`Ch ${tr.channel+1}`} · {tr.noteCount} notas · {tr.suggestedFamily}</span>
-      </label>
-      <select aria-label={`Instrumento VSTi para ${tr.name}`} value={trackVstiMap[tr.index]??''} onChange={e=>setTrackVstiMap(prev=>({...prev,[tr.index]:e.target.value}))} className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-200 max-w-[200px]">
-       <option value="">Asignar VSTi después en Mezcla</option>
+       <input type="text" aria-label={`Nombre de pista ${tr.index+1}`} value={customMidiNames[tr.index]??tr.name} onChange={e=>setCustomMidiNames(prev=>({...prev,[tr.index]:e.target.value}))} className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-xs font-semibold text-zinc-100 w-36"/>
+       <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+        {tr.isPercussion?'Ch 10 Percusión':`Ch ${tr.channelsUsed.join(',')}`} · {tr.activeLanes.length} carril(es) · {tr.noteCount} notas · {tr.suggestedFamily}
+       </span>
+      </div>
+      <select aria-label={`Instrumento VSTi para ${tr.name}`} value={trackVstiMap[tr.index]??''} onChange={e=>setTrackVstiMap(prev=>({...prev,[tr.index]:e.target.value}))} className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-200 max-w-[220px]">
+       <option value="">Sin asignar (elegir VSTi luego · {tr.suggestedFamily})</option>
        {vstiCatalog.map(v=><option key={v.uid} value={v.uid}>{v.name}{v.vendor?` (${v.vendor})`:''}</option>)}
       </select>
      </div>)}
     </div>
     <label className="flex items-center gap-2 text-xs text-zinc-300">
      <input type="checkbox" checked={adoptMidiTempo} onChange={e=>setAdoptMidiTempo(e.target.checked)}/>
-     Adoptar mapa de tempo y compás del archivo MIDI ({parsedMidi.grid.bpm.toFixed(1)} BPM)
+     Adoptar mapa de tempo y compás del archivo MIDI ({parsedMidi.grid.bpm.toFixed(1)} BPM · {parsedMidi.timeSignatures.map(ts=>`${ts.numerator}/${ts.denominator}`).join(' → ')})
     </label>
     <div className="flex items-center gap-2 flex-wrap pt-1">
-     <button type="button" data-testid="import-midi-native-btn" onClick={()=>void confirmNativeMidiImport()} className="jmc-smart-action">Importar como pistas MIDI editables (VSTi · sin WAV)</button>
+     <button type="button" data-testid="import-midi-native-btn" onClick={()=>void confirmNativeMidiImport()} className="jmc-smart-action">Importar {activeMidiList.filter(t=>selectedMidiTracks[t.index]!==false).length} pista(s) MIDI editables (sin WAV)</button>
      <button type="button" onClick={()=>void confirmSynthMidiWav()} className="text-xs px-2.5 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300">Sintetizar copia opcional a audio (WAV · FluidSynth)</button>
     </div>
    </div>}

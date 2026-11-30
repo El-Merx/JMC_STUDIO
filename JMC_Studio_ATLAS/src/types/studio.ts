@@ -125,18 +125,24 @@ export interface MidiNoteEvent {
   pitch: number;       // 0..127
   startSec: number;
   durationSec: number;
-  velocity: number;    // 1..127
+  velocity: number;    // canonical 1..127
   channel: number;     // 0..15
   aftertouch?: number; // 0..127
+  startTick?: number;
+  durationTicks?: number;
+  port?: number;
+  program?: number;
 }
 
 export interface MidiControlEvent {
   id: string;
   type: 'cc' | 'pitch_bend' | 'program_change' | 'channel_pressure';
   timeSec: number;
+  tick?: number;
   controller?: number; // 0..127 for CC
-  value: number;       // 0..127 or -8192..8191 for pitch_bend
+  value: number;       // canonical 0..127 or -8192..8191 for pitch_bend
   channel: number;     // 0..15
+  port?: number;
 }
 
 export interface MidiTrackClip {
@@ -147,6 +153,8 @@ export interface MidiTrackClip {
   soundfontProgram?: number;
   isPercussion?: boolean;
   targetVstiInstanceId?: string | null;
+  physicalTrackId?: number;
+  activeLaneCount?: number;
 }
 
 export type AdaptiveProfileName = 'Performance' | 'Balanced' | 'Studio' | 'Custom';

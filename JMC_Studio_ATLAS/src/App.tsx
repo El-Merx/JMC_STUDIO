@@ -2178,83 +2178,86 @@ export default function App() {
         onImport={addSessionAudio}
         onImportNativeMidi={async (parsed: ParsedNativeMidiFile, selections: NativeMidiTrackSelection[], adoptTempo: boolean) => {
           const palette = ['#c084fc', '#38bdf8', '#34d399', '#fbbf24', '#f472b6', '#a78bfa'];
-          const createdTracks: TrackState[] = [];
+          const baseNextId = tracks.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+          const nowTs = Date.now();
+          const additions: TrackState[] = selections.map((sel, idx) => {
+            const trId = baseNextId + idx;
+            const trackTitle = (sel.customName || sel.parsedTrack.name).trim() || sel.parsedTrack.name;
+            const vsti = sel.vstiPlugin
+              ? {
+                  instanceId: `vsti-${trId}-${nowTs}`,
+                  pluginUid: sel.vstiPlugin.uid,
+                  pluginName: sel.vstiPlugin.name,
+                  pluginPath: sel.vstiPlugin.path,
+                  vendor: sel.vstiPlugin.vendor,
+                  category: sel.vstiPlugin.category || 'Instrument',
+                  isInstrument: true,
+                  enabled: true,
+                  bypassed: false,
+                  latencySamples: 0,
+                  parameters: {},
+                  midiChannel: sel.parsedTrack.channel + 1,
+                }
+              : null;
+            return {
+              id: trId,
+              name: trackTitle,
+              accentColor: palette[idx % palette.length],
+              mirrored: false,
+              fitMode: 'cover',
+              zoom: 1,
+              blob: null,
+              videoUrl: null,
+              audioBuffer: null,
+              durationSec: parsed.durationSec,
+              trimStartSec: 0,
+              startSec: 0,
+              source: 'uploaded',
+              audioOnly: true,
+              isInstrumentTrack: true,
+              midiClip: {
+                ...sel.parsedTrack.clip,
+                name: trackTitle,
+                targetVstiInstanceId: vsti?.instanceId ?? null,
+              },
+              referenceInfo:
+                idx === 0
+                  ? {
+                      role: 'master',
+                      midi: true,
+                      source: 'manual',
+                      grid: parsed.grid,
+                    }
+                  : undefined,
+              mix: {
+                ...createDefaultMixSettings(),
+                vstiInstrument: vsti,
+                monitorMode: 'auto',
+                inputMonitorEnabled: true,
+                midiInputDeviceId: 'all',
+                midiInputChannel: 0, // Omni by default so all internal lanes of this physical track play cleanly
+              },
+            };
+          });
           setTracks((prev) => {
-            let nextId = prev.reduce((m, t) => Math.max(m, t.id), 7) + 1;
-            const additions: TrackState[] = selections.map((sel, idx) => {
-              const trId = nextId++;
-              const vsti = sel.vstiPlugin
-                ? {
-                    instanceId: `vsti-${trId}-${Date.now()}`,
-                    pluginUid: sel.vstiPlugin.uid,
-                    pluginName: sel.vstiPlugin.name,
-                    pluginPath: sel.vstiPlugin.path,
-                    vendor: sel.vstiPlugin.vendor,
-                    category: sel.vstiPlugin.category || 'Instrument',
-                    isInstrument: true,
-                    enabled: true,
-                    bypassed: false,
-                    latencySamples: 0,
-                    parameters: {},
-                    midiChannel: sel.parsedTrack.channel + 1,
-                  }
-                : null;
-              const t: TrackState = {
-                id: trId,
-                name: sel.parsedTrack.name,
-                accentColor: palette[idx % palette.length],
-                mirrored: false,
-                fitMode: 'cover',
-                zoom: 1,
-                blob: null,
-                videoUrl: null,
-                audioBuffer: null,
-                durationSec: parsed.durationSec,
-                trimStartSec: 0,
-                startSec: 0,
-                source: 'uploaded',
-                audioOnly: true,
-                isInstrumentTrack: true,
-                midiClip: {
-                  ...sel.parsedTrack.clip,
-                  targetVstiInstanceId: vsti?.instanceId ?? null,
-                },
-                referenceInfo:
-                  idx === 0
-                    ? {
-                        role: 'master',
-                        midi: true,
-                        source: 'manual',
-                        grid: parsed.grid,
-                      }
-                    : undefined,
-                mix: {
-                  ...createDefaultMixSettings(),
-                  vstiInstrument: vsti,
-                  monitorMode: 'auto',
-                  inputMonitorEnabled: true,
-                  midiInputDeviceId: 'all',
-                  midiInputChannel: sel.parsedTrack.channel + 1,
-                },
-              };
-              createdTracks.push(t);
-              return t;
-            });
-            return [...prev, ...additions];
+            const existingIds = new Set(prev.map((t) => t.id));
+            return [...prev, ...additions.filter((a) => !existingIds.has(a.id))];
           });
           if (adoptTempo && Number.isFinite(parsed.grid.bpm)) {
             updateMetronomeFromControl({ bpm: Math.max(40, Math.min(240, Math.round(parsed.grid.bpm))) });
           }
-          // Best-effort sync to SIGNAL LIVE MIDI router & clip sequencer
-          for (const tr of createdTracks) {
+          for (let i = 0; i < additions.length; i++) {
+            const tr = additions[i];
+            const classIndex = selections[i]?.vstiPlugin?.index ?? 0;
             fetch('/api/live/midi/route', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
               body: JSON.stringify({
                 trackId: tr.id,
                 deviceId: 'all',
-                channel: tr.mix.midiInputChannel ?? 0,
+                channel: 0,
                 vstiPluginPath: tr.mix.vstiInstrument?.pluginPath ?? null,
+                vstiClassIndex: classIndex,
                 armed: true,
                 monitorMode: 'auto',
               }),
@@ -2268,7 +2271,7 @@ export default function App() {
               )
               .catch(() => {});
           }
-          const msg = `MIDI nativo "${parsed.fileName}" importado: ${selections.length} pista(s) editable(s) sin WAV (${parsed.grid.bpm.toFixed(1)} BPM).`;
+          const msg = `MIDI nativo "${parsed.fileName}" importado: ${additions.length} pista(s) musical(es) (${parsed.activeLaneCount} carriles internos · ${parsed.grid.bpm.toFixed(1)} BPM · PPQ ${parsed.ppq}).`;
           setBannerNotice(msg);
           return msg;
         }}

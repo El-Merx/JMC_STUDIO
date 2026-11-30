@@ -386,16 +386,20 @@ export function createSignalLiveEngine() {
     const ch = Number(ev.channel ?? 0);
     if (ev.type === 'cc' && ev.controller != null) {
       const ctrlNum = Math.max(0, Math.min(127, Math.round(Number(ev.controller))));
-      if (ctrlNum === 64) route.sustainDown = Number(ev.value) >= 64;
-      const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
+      const rawVal = Number(ev.value) || 0;
+      const cc127 = ev.normalized ? Math.round(Math.max(0, Math.min(1, rawVal)) * 127) : Math.max(0, Math.min(127, Math.round(rawVal)));
+      if (ctrlNum === 64) route.sustainDown = cc127 >= 64;
+      const normVal = cc127 / 127;
       route.pendingEvents.push({ type: 'cc', kind: 2, pitch: ((ch & 0x0f) << 16) | ctrlNum, velocity: normVal, sampleOffset });
     } else if (ev.type === 'pitch_bend') {
       const raw = Number(ev.value) || 0;
-      const normVal = Math.max(0, Math.min(1, (raw + 8192) / 16383));
+      const clamped = Math.max(-8192, Math.min(8191, Math.round(raw)));
+      const normVal = (clamped + 8192) / 16383;
       route.pendingEvents.push({ type: 'pitch_bend', kind: 2, pitch: ((ch & 0x0f) << 16) | 129, velocity: normVal, sampleOffset });
     } else if (ev.type === 'channel_pressure') {
-      const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
-      route.pendingEvents.push({ type: 'channel_pressure', kind: 2, pitch: ((ch & 0x0f) << 16) | 128, velocity: normVal, sampleOffset });
+      const rawVal = Number(ev.value) || 0;
+      const val127 = ev.normalized ? Math.round(Math.max(0, Math.min(1, rawVal)) * 127) : Math.max(0, Math.min(127, Math.round(rawVal)));
+      route.pendingEvents.push({ type: 'channel_pressure', kind: 2, pitch: ((ch & 0x0f) << 16) | 128, velocity: val127 / 127, sampleOffset });
     }
   }
 
@@ -499,8 +503,10 @@ export function createSignalLiveEngine() {
 
       if (ev.type === 'noteOn' && Number(ev.velocity) > 0) {
         const velRaw = Number(ev.velocity);
-        const velNorm = velRaw > 1 ? Math.min(1, velRaw / 127) : Math.min(1, velRaw);
-        const vel127 = velRaw > 1 ? Math.round(velRaw) : Math.max(1, Math.round(velRaw * 127));
+        const vel127 = ev.normalized
+          ? Math.max(1, Math.min(127, Math.round(velRaw * 127)))
+          : Math.max(1, Math.min(127, Math.round(velRaw)));
+        const velNorm = vel127 / 127;
         const pitch = Math.max(0, Math.min(127, Math.round(Number(ev.pitch))));
         const noteKey = `${deviceId}:${ch}:${pitch}`;
         route.activeNotes.set(noteKey, { pitch, startSec: timeSec, velocity: vel127, channel: ch, deviceId });

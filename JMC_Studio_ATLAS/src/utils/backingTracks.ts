@@ -27,7 +27,7 @@ export function makeBackingTrack(d:ImportedAudio,id:number,base:TrackState,muted
 }
 
 export function chooseTempoTrack(tracks:TrackState[],exclude:number|null=null){
- return tracks.filter(t=>t.id!==exclude&&t.audioBuffer&&tempoPriority(t)<9&&(t.referenceInfo||t.audioBuffer.duration>=4)).sort((a,b)=>tempoPriority(a)-tempoPriority(b)||((a.recordedAtMs??a.id)-(b.recordedAtMs??b.id)))[0];
+ return tracks.filter(t=>t.id!==exclude&&tempoPriority(t)<9&&((t.referenceInfo?.midi&&t.referenceInfo?.grid)||(t.audioBuffer&&(t.referenceInfo||t.audioBuffer.duration>=4)))).sort((a,b)=>tempoPriority(a)-tempoPriority(b)||((a.recordedAtMs??a.id)-(b.recordedAtMs??b.id)))[0];
 }
 export async function prepareBacking(files:File[],asGuide:boolean,tracks:TrackState[],deps:{defaults:()=>TrackState[];decode:(f:File,g:boolean)=>Promise<ImportedAudio>;analyze:(b:AudioBuffer)=>import('./reference').ReferenceGrid|null;wav:(b:AudioBuffer)=>Blob;music:typeof import('./musicClient').musicRequest},progress:(s:string)=>void=()=>{},neural=true){
  if(!files.length||files.length>24)throw Error('Importa de 1 a 24 pistas de acompañamiento.');
