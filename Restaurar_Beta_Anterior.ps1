@@ -1,6 +1,7 @@
 param([switch]$Silent,[switch]$RestoreProfile)
 $ErrorActionPreference='Stop';Add-Type -AssemblyName System.Windows.Forms
 . (Join-Path $PSScriptRoot 'Snapshot.ps1')
+Initialize-AtlasDeploymentShell
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
 $base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas';$setupLogs=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas-SetupLogs';New-Item -ItemType Directory -Force $setupLogs|Out-Null
 $log=Join-Path $setupLogs ('rollback-'+[guid]::NewGuid().ToString('N')+'.log');Start-Transcript -Path $log|Out-Null

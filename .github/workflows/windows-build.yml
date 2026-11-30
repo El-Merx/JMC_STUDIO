@@ -16,6 +16,17 @@ jobs:
       JMC_RENDER_LOG_DIR: ${{ github.workspace }}\ci-evidence\render
     steps:
       - uses: actions/checkout@v4
+      - name: Windows PowerShell 5.1 deployment contract preflight
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-evidence | Out-Null
+          $oldPath=$env:Path
+          try {
+            $env:Path="$env:WINDIR\System32;$env:WINDIR;$env:WINDIR\System32\WindowsPowerShell\v1.0"
+            $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            & $ps -NoProfile -STA -ExecutionPolicy Bypass -File ./release/test-deployment-contract.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment-preflight.log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { $env:Path=$oldPath }
       - uses: actions/setup-node@v4
         with:
           node-version: '22.16.0'
@@ -108,15 +119,24 @@ jobs:
         run: |
           ./release/smoke-deploy.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
+      - name: Collect deployment logs into one workspace root
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-evidence/deployment-logs | Out-Null
+          foreach($relative in @('JMCStudioAtlas-SetupLogs','JMCStudioAtlas\logs')) {
+            $source=Join-Path $env:LOCALAPPDATA $relative
+            if(Test-Path -LiteralPath $source) {
+              $destination=Join-Path 'ci-evidence/deployment-logs' ($relative.Replace('\','-'))
+              Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force -ErrorAction Stop
+            }
+          }
       - name: Preserve logs even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: atlas-3.1.0-ci-evidence-${{ github.run_id }}
-          path: |
-            ci-evidence/
-            ~\AppData\Local\JMCStudioAtlas-SetupLogs\
-            ~\AppData\Local\JMCStudioAtlas\logs\
+          path: ci-evidence/
           if-no-files-found: warn
       # No installer is published until P0/P1/P2 release gates are satisfied.
       # The prepared candidate is tested in CI; add upload of Setup only in a reviewed release commit.

@@ -2,6 +2,7 @@
 $ErrorActionPreference='Stop';if($env:GITHUB_ACTIONS -ne 'true'){throw 'CI disposable runner only'}
 $root=Split-Path -Parent $PSScriptRoot;$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_3.1.0_Setup.exe';$base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas';$reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
 if(Test-Path $reg){throw 'Runner must start with no registered ATLAS installation'}
+. (Join-Path $root 'Snapshot.ps1')
 $oldPath=$env:Path
 # Remove CI Node/npm/Go/Python from PATH before invoking the deployer. No network steps exist in it.
 $env:Path="$env:WINDIR\System32;$env:WINDIR;$env:WINDIR\System32\WindowsPowerShell\v1.0"
@@ -22,13 +23,13 @@ try{
  InstallSmoke;$target=(Get-ItemProperty $reg).InstallLocation
  if(Test-Path (Join-Path $target 'node_modules')){throw 'Development dependencies shipped'}
  StartSmoke $target
- $fixture=Join-Path $base 'profile-fixture.txt';Set-Content -LiteralPath $fixture -Value 'before update';$h=(Get-FileHash $fixture).Hash
- InstallSmoke;if((Get-FileHash $fixture).Hash -ne $h){throw 'Update changed fixture'}
- $backup=(Get-Content -LiteralPath (Join-Path $base 'ultimo-respaldo.txt') -Raw).Trim();$snapshot=Join-Path $backup 'data-snapshot\profile-fixture.txt';if((Get-FileHash $snapshot).Hash -ne $h){throw 'Missing backup fixture'}
+ $fixture=Join-Path $base 'profile-fixture.txt';Set-Content -LiteralPath $fixture -Value 'before update';$h=(Get-AtlasSha256 $fixture)
+ InstallSmoke;if((Get-AtlasSha256 $fixture) -ne $h){throw 'Update changed fixture'}
+ $backup=(Get-Content -LiteralPath (Join-Path $base 'ultimo-respaldo.txt') -Raw).Trim();$snapshot=Join-Path $backup 'data-snapshot\profile-fixture.txt';if((Get-AtlasSha256 $snapshot) -ne $h){throw 'Missing backup fixture'}
  Set-Content -LiteralPath $fixture -Value 'after update'
  $restore=Join-Path $backup 'Restaurar_Beta_Anterior.ps1'
  $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe';$r=Start-Process $ps -ArgumentList @('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"'+$restore+'"'),'-Silent','-RestoreProfile') -Wait -PassThru -NoNewWindow;if($r.ExitCode -ne 0){throw 'Rollback failed'}
- if((Get-FileHash $fixture).Hash -ne $h){throw 'Profile rollback did not restore fixture'}
+ if((Get-AtlasSha256 $fixture) -ne $h){throw 'Profile rollback did not restore fixture'}
  if(!(@(Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'JMCStudioAtlas-post-rollback-*'|Where-Object { (Get-Content -Raw (Join-Path $_.FullName 'profile-fixture.txt')).Trim() -eq 'after update'}).Count)){throw 'New profile not preserved'}
  StartSmoke $target
  Write-Host 'CI smoke: same-version clean deployment/update/rollback fixture passed. Not real project or GPU validation.'

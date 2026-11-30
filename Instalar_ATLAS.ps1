@@ -2,6 +2,7 @@
 param([switch]$Silent)
 . (Join-Path $PSScriptRoot 'Snapshot.ps1')
 $ErrorActionPreference='Stop'
+Initialize-AtlasDeploymentShell
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
 $version='3.1.0'
@@ -29,7 +30,7 @@ function Verify-Source([string]$folder=$source) {
   if($line -notmatch '^([a-fA-F0-9]{64})  (.+)$'){throw 'Manifiesto invalido.'}
   $expected=$Matches[1];$rel=$Matches[2];if($rel -match '(^|/)[.][.]?(/|$)' -or $rel -match '[:\\]' -or $rel.StartsWith('/')){throw 'Ruta invalida en manifiesto.'}
    $file=Join-Path $folder ($rel.Replace('/','\'))
-  if($seen.ContainsKey($rel) -or !(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $expected){throw ('Archivo ausente o alterado: '+$rel)}
+  if($seen.ContainsKey($rel) -or !(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-AtlasSha256 $file) -ine $expected){throw ('Archivo ausente o alterado: '+$rel)}
   $seen[$rel]=$true
  }
  $actual=@(Get-ChildItem -LiteralPath $folder -Recurse -File -Force)
@@ -37,7 +38,7 @@ function Verify-Source([string]$folder=$source) {
  Write-Host ('Integridad fuente OK: '+$seen.Count+' archivos')
 }
 function Assert-Closed([string]$folder){
- $running=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object { $_.ProcessId -ne $PID -and $_.Name -in @('electron.exe','node.exe','jmc-native-core.exe') -and $_.CommandLine -and ($_.CommandLine.IndexOf((Join-Path $folder 'desktop'),[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf((Join-Path $folder 'server\studio.mjs'),[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.CommandLine.IndexOf((Join-Path $folder 'native\bin'),[StringComparison]::OrdinalIgnoreCase) -ge 0) })
+ $running=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object { $_.ProcessId -ne $PID -and $_.Name -in @('electron.exe','node.exe','jmc-native-core.exe','ffmpeg.exe','ffprobe.exe') -and (($_.ExecutablePath -and $_.ExecutablePath.StartsWith($folder+'\',[StringComparison]::OrdinalIgnoreCase)) -or ($_.CommandLine -and $_.CommandLine.IndexOf($folder+'\',[StringComparison]::OrdinalIgnoreCase) -ge 0)) })
  if($running.Count){throw 'Cierra JMC Studio y termina las tareas musicales antes de actualizar.'}
 }
 function Copy-Tree([string]$from,[string]$to){

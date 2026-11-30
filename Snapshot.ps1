@@ -1,11 +1,32 @@
 # Shared snapshot functions, PowerShell 5.1. Call only while ATLAS is closed.
+# Windows PowerShell 5.1 launched from PowerShell 7 may inherit incompatible module paths.
+# Use inbox Windows modules explicitly; do not depend on the caller's module configuration.
+function Initialize-AtlasDeploymentShell {
+ if($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion -lt [version]'5.1'){throw 'Deployment requires Windows PowerShell 5.1.'}
+ $env:PSModulePath=Join-Path $PSHOME 'Modules'
+ foreach($name in @('Microsoft.PowerShell.Management','Microsoft.PowerShell.Utility','CimCmdlets')){
+  if(!(Get-Module -Name $name)){Import-Module -Name $name -ErrorAction Stop}
+ }
+ foreach($name in @('Get-CimInstance','Start-Transcript','Get-ChildItem','New-ItemProperty','Set-ItemProperty')){
+  if(!(Get-Command $name -ErrorAction SilentlyContinue)){throw "Missing inbox command: $name"}
+ }
+}
+# Stream file bytes directly through the .NET SHA-256 implementation.
+function Get-AtlasSha256([string]$file){
+ $stream=[IO.File]::OpenRead($file)
+ try {
+  $sha=[System.Security.Cryptography.SHA256]::Create()
+  try {return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()}
+  finally {$sha.Dispose()}
+ } finally {$stream.Dispose()}
+}
 function Get-AtlasTreeManifest([string]$root){
  if(!(Test-Path -LiteralPath $root -PathType Container)){throw "Carpeta ausente: $root"}
  $root=[IO.Path]::GetFullPath($root).TrimEnd('\')
  $rows=New-Object System.Collections.Generic.List[string]
  foreach($entry in @(Get-ChildItem -LiteralPath $root -Recurse -Force|Sort-Object FullName)){
   if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw ('Enlace no respaldado: '+$entry.FullName)}
-  if(!$entry.PSIsContainer){$rel=$entry.FullName.Substring($root.Length+1).Replace('\','/');$rows.Add(((Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash.ToLowerInvariant()+'  '+$rel))}
+  if(!$entry.PSIsContainer){$rel=$entry.FullName.Substring($root.Length+1).Replace('\','/');$rows.Add(((Get-AtlasSha256 $entry.FullName)+'  '+$rel))}
  }
  return $rows.ToArray()
 }
