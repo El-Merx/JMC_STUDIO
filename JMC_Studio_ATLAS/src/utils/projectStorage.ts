@@ -127,53 +127,186 @@ function openStudioDb(): Promise<IDBDatabase> {
     req.onerror=()=>reject(req.error??Error('No se pudo abrir la base de sesiones.'));
   });
 }
-export async function listSavedProjects():Promise<SavedProjectSummary[]> {
-  const db=await openStudioDb();
-  try{return await new Promise((resolve,reject)=>{
-    const tx=db.transaction(META_STORE,'readonly');const req=tx.objectStore(META_STORE).getAll();
-    let rows:SavedProjectSummary[]=[];
-    req.onsuccess=()=>{rows=req.result;};
-    tx.oncomplete=()=>resolve(rows.sort((a,b)=>b.updatedAt-a.updatedAt));
-    tx.onabort=()=>reject(tx.error??Error('Lectura cancelada.'));
-    req.onerror=()=>reject(req.error??Error('No se pudo leer el índice.'));
-  });}finally{db.close();}
+export interface SqliteSyncStatus {
+  ok: boolean;
+  error: string | null;
+  updatedAt: number;
 }
-export async function saveProjectToDb(record:SavedProjectRecord):Promise<void> {
+
+let lastSqliteStatus: SqliteSyncStatus = { ok: true, error: null, updatedAt: 0 };
+
+export function getLastSqliteSyncStatus(): SqliteSyncStatus {
+  return { ...lastSqliteStatus };
+}
+
+export async function listSavedProjects(): Promise<SavedProjectSummary[]> {
+  const db = await openStudioDb();
+  let idbRows: SavedProjectSummary[] = [];
+  try {
+    idbRows = await new Promise((resolve, reject) => {
+      const tx = db.transaction(META_STORE, 'readonly');
+      const req = tx.objectStore(META_STORE).getAll();
+      let rows: SavedProjectSummary[] = [];
+      req.onsuccess = () => {
+        rows = req.result;
+      };
+      tx.oncomplete = () => resolve(rows);
+      tx.onabort = () => reject(tx.error ?? Error('Lectura cancelada.'));
+      req.onerror = () => reject(tx.error ?? Error('No se pudo leer el índice.'));
+    });
+  } finally {
+    db.close();
+  }
+
+  // Reconcile with SQLite WAL library (imported .jmcp, migrated 3.0.1/3.1.0, templates)
+  if (typeof fetch === 'function') {
+    try {
+      const { listSqliteProjects } = await import('./storageClient');
+      const remote = await listSqliteProjects();
+      lastSqliteStatus = { ok: true, error: null, updatedAt: Date.now() };
+      const byId = new Map<string, SavedProjectSummary>();
+      for (const r of idbRows) byId.set(r.id, r);
+      for (const sp of remote.projects ?? []) {
+        const existing = byId.get(sp.id);
+        if (!existing || sp.updatedAt > existing.updatedAt) {
+          byId.set(sp.id, {
+            id: sp.id,
+            name: sp.name,
+            updatedAt: sp.updatedAt,
+            template: (sp.template as GridTemplate) || 4,
+            aspectRatio: (sp.aspectRatio as AspectRatio) || '16:9',
+            bpm: sp.bpm || 110,
+            recordedCount: sp.recordedCount || 0,
+          });
+        }
+      }
+      return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    } catch (e) {
+      lastSqliteStatus = {
+        ok: false,
+        error: e instanceof Error ? e.message : 'SQLite no disponible',
+        updatedAt: Date.now(),
+      };
+    }
+  }
+  return idbRows.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function saveProjectToDb(record: SavedProjectRecord): Promise<void> {
   assertProjectSchema(record);
-  const db=await openStudioDb();
-  try{await new Promise<void>((resolve,reject)=>{
-    const tx=db.transaction([STORE_NAME,META_STORE],'readwrite',{durability:'strict'});
-    tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Guardado cancelado.'));
-    try{tx.objectStore(STORE_NAME).put({...record,schemaVersion:PROJECT_SCHEMA_VERSION});tx.objectStore(META_STORE).put(summarizeProject(record));}catch(e){tx.abort();reject(e);}
-  });}finally{db.close();}
-  // Non-destructive SQLite mirror (metadata + track settings without inline Blobs) when local server is available
+  const db = await openStudioDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite', { durability: 'strict' });
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? Error('Guardado cancelado.'));
+      try {
+        tx.objectStore(STORE_NAME).put({ ...record, schemaVersion: PROJECT_SCHEMA_VERSION });
+        tx.objectStore(META_STORE).put(summarizeProject(record));
+      } catch (e) {
+        tx.abort();
+        reject(e);
+      }
+    });
+  } finally {
+    db.close();
+  }
+
+  // Awaited SQLite WAL persistence (never fire-and-forget; records honest status on failure)
   if (typeof fetch === 'function') {
     const mirror = {
       ...record,
       tracks: (record.tracks ?? []).map(({ blob: _b, pcm: _p, ...rest }) => rest),
     };
-    void import('./storageClient').then(({ saveSqliteProject }) => saveSqliteProject(mirror)).catch(() => {});
+    try {
+      const { saveSqliteProject } = await import('./storageClient');
+      await saveSqliteProject(mirror);
+      lastSqliteStatus = { ok: true, error: null, updatedAt: Date.now() };
+    } catch (e) {
+      lastSqliteStatus = {
+        ok: false,
+        error: e instanceof Error ? e.message : 'Error guardando en biblioteca SQLite WAL.',
+        updatedAt: Date.now(),
+      };
+    }
   }
 }
 
 export async function loadProjectFromDb(id: string): Promise<SavedProjectRecord | null> {
   const db = await openStudioDb();
-  try { return await new Promise<SavedProjectRecord | null>((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).get(id);
-    let record: SavedProjectRecord | null = null;
-    req.onsuccess = () => { record = req.result ?? null; };
-    tx.oncomplete = () => { try { if(record) assertProjectSchema(record); resolve(record); } catch(e) { reject(e); } };
-    tx.onabort = () => reject(tx.error ?? Error('Lectura cancelada.'));
-    req.onerror = () => reject(req.error ?? Error('No se pudo cargar la sesión.'));
-  }); } finally { db.close(); }
+  let idbRecord: SavedProjectRecord | null = null;
+  try {
+    idbRecord = await new Promise<SavedProjectRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(id);
+      let record: SavedProjectRecord | null = null;
+      req.onsuccess = () => {
+        record = req.result ?? null;
+      };
+      tx.oncomplete = () => {
+        try {
+          if (record) assertProjectSchema(record);
+          resolve(record);
+        } catch (e) {
+          reject(e);
+        }
+      };
+      tx.onabort = () => reject(tx.error ?? Error('Lectura cancelada.'));
+      req.onerror = () => reject(req.error ?? Error('No se pudo cargar la sesión.'));
+    });
+  } finally {
+    db.close();
+  }
+  if (idbRecord) return idbRecord;
+
+  // Fallback to SQLite WAL library (e.g. .jmcp imported or migrated project)
+  if (typeof fetch === 'function') {
+    try {
+      const { getSqliteProject } = await import('./storageClient');
+      const res = await getSqliteProject(id);
+      if (res?.project) {
+        lastSqliteStatus = { ok: true, error: null, updatedAt: Date.now() };
+        return res.project as unknown as SavedProjectRecord;
+      }
+    } catch (e) {
+      lastSqliteStatus = {
+        ok: false,
+        error: e instanceof Error ? e.message : 'Error leyendo desde SQLite WAL.',
+        updatedAt: Date.now(),
+      };
+    }
+  }
+  return null;
 }
 
-export async function deleteProjectFromDb(id:string):Promise<void>{
-  const db=await openStudioDb();
-  try{await new Promise<void>((resolve,reject)=>{
-    const tx=db.transaction([STORE_NAME,META_STORE],'readwrite',{durability:'strict'});
-    tx.oncomplete=()=>resolve();tx.onabort=()=>reject(tx.error??Error('Borrado cancelado.'));
-    try{tx.objectStore(STORE_NAME).delete(id);tx.objectStore(META_STORE).delete(id);}catch(e){tx.abort();reject(e);}
-  });}finally{db.close();}
+export async function deleteProjectFromDb(id: string): Promise<void> {
+  const db = await openStudioDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORE_NAME, META_STORE], 'readwrite', { durability: 'strict' });
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error ?? Error('Borrado cancelado.'));
+      try {
+        tx.objectStore(STORE_NAME).delete(id);
+        tx.objectStore(META_STORE).delete(id);
+      } catch (e) {
+        tx.abort();
+        reject(e);
+      }
+    });
+  } finally {
+    db.close();
+  }
+  if (typeof fetch === 'function') {
+    try {
+      const { deleteSqliteProject } = await import('./storageClient');
+      await deleteSqliteProject(id);
+    } catch (e) {
+      lastSqliteStatus = {
+        ok: false,
+        error: e instanceof Error ? e.message : 'No se pudo borrar copia en SQLite WAL.',
+        updatedAt: Date.now(),
+      };
+    }
+  }
 }

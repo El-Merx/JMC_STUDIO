@@ -2172,7 +2172,73 @@ export default function App() {
       </section>}
 
       {referenceOpen && <ReferencePanel guide={guide} rhythmGuide={rhythmGuide} backing={tracks.filter(t=>t.audioOnly)} onAnalyze={analyzeRhythm} onScale={setTempoScale} onClear={clearBacking} free={cameraTracks.filter(t=>!t.blob).length} time={currentTimeSec} bpm={metronome.bpm}
-        onImport={addSessionAudio} onGrid={setGuideGrid} onClose={()=>switchWorkspace('record')} onEdit={()=>switchWorkspace('edit')} onBusy={onSmartBusy} locked={status!=='stopped'&&status!=='paused'}/>}
+        onImport={addSessionAudio} onGrid={setGuideGrid} onClose={()=>switchWorkspace('record')} onEdit={()=>switchWorkspace('edit')} onBusy={onSmartBusy} locked={status!=='stopped'&&status!=='paused'}
+        onApplyMidiToSession={(notes, mode, name) => {
+          setTracks((prev) => {
+            const nextId = prev.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+            const dur = Math.max(1, ...notes.map((n) => n.startSec + n.durationSec + 0.5));
+            return [
+              ...prev,
+              {
+                id: nextId,
+                name,
+                accentColor: '#c084fc',
+                mirrored: false,
+                fitMode: 'cover',
+                zoom: 1,
+                blob: null,
+                videoUrl: null,
+                audioBuffer: null,
+                durationSec: dur,
+                trimStartSec: 0,
+                startSec: 0,
+                source: 'uploaded',
+                audioOnly: true,
+                isInstrumentTrack: true,
+                midiClip: { name, ppq: 480, notes, controls: [], isPercussion: mode === 'drums' },
+                mix: createDefaultMixSettings(),
+              },
+            ];
+          });
+          setBannerNotice(`Pista MIDI "${name}" añadida al mezclador (${notes.length} notas). Inserta un VSTi en Mezcla → VST3 / VSTi.`);
+        }}
+        onApplyDenoisedToSession={async (wavBytes, name) => {
+          const blob = new Blob([wavBytes], { type: 'audio/wav' });
+          const audioBuffer = await studioAudioEngine.decodeAudioBlob(blob);
+          if (!audioBuffer) throw new Error('No se pudo decodificar el WAV limpio de Wiener.');
+          const url = URL.createObjectURL(blob);
+          setTracks((prev) => {
+            const nextId = prev.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+            return [
+              ...prev,
+              {
+                id: nextId,
+                name,
+                accentColor: '#34d399',
+                mirrored: false,
+                fitMode: 'cover',
+                zoom: 1,
+                blob,
+                videoUrl: url,
+                audioBuffer,
+                durationSec: audioBuffer.duration,
+                trimStartSec: 0,
+                startSec: 0,
+                source: 'uploaded',
+                audioOnly: true,
+                mix: createDefaultMixSettings(),
+              },
+            ];
+          });
+          setBannerNotice(`Pista limpia "${name}" añadida (no destructiva; original intacto para A/B).`);
+        }}
+        onApplyStructureMarkers={(sections) => {
+          setMarkers((prev) => [
+            ...prev,
+            ...sections.map((s, idx) => ({ id: `smart-${Date.now()}-${idx}`, time: s.startSec, label: s.name })),
+          ]);
+        }}
+      />}
       {/* Collapsible Workspace Controls Toolbar (Grid, Aspect Ratio, Duration, Input VU, Mixer toggle) */}
       {workspace==='record' && toolbarOpen && (
         <StageToolbar

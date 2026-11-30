@@ -13,6 +13,9 @@ interface Props {
  onClose:()=>void;
  onEdit:()=>void;
  onBusy:(busy:boolean)=>void; locked:boolean;
+ onApplyMidiToSession?: (notes: import('../types/studio').MidiNoteEvent[], mode: 'mono' | 'poly' | 'drums', name: string) => void;
+ onApplyDenoisedToSession?: (wavBytes: ArrayBuffer, name: string) => Promise<void>;
+ onApplyStructureMarkers?: (sections: { name: string; startSec: number; endSec: number }[]) => void;
 }
 const names:Record<string,string>={vocals:'Voz',drums:'Batería',bass:'Bajo',guitar:'Guitarra',piano:'Piano',wind:'Vientos',trumpet:'Trompeta',saxophone:'Saxofón',trombone:'Trombón',other:'Otros'};
 const profiles=[{key:'demucs6',label:'Demucs · 6 pistas (recomendado)',count:6},{key:'demucs4',label:'Demucs · 4 pistas (ligero)',count:4},{key:'roformer6',label:'BS-RoFormer SW · 6 pistas (experimental)',count:6},{key:'mega7',label:'Mega 53 · 7 grupos (experimental)',count:7},{key:'wind',label:'Mega 53 · Vientos + resto',count:2},{key:'trumpet',label:'Mega 53 · Trompeta + resto',count:2},{key:'saxophone',label:'Mega 53 · Saxofón + resto',count:2},{key:'trombone',label:'Mega 53 · Trombón + resto',count:2}];
@@ -22,7 +25,7 @@ async function request(url:string,options:RequestInit={}){
  if(!res.ok){const body=await res.json().catch(()=>({}));throw Error(body.message||'Abre el estudio con el acceso directo de ATLAS para separar la canción.');}
  return res;
 }
-export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport,onGrid,onClose,onEdit,onAnalyze,onScale,onClear,onBusy,locked}:Props){
+export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport,onGrid,onClose,onEdit,onAnalyze,onScale,onClear,onBusy,locked,onApplyMidiToSession,onApplyDenoisedToSession,onApplyStructureMarkers}:Props){
  const gate=useRef(false);
  const [musicCancelable,setMusicCancelable]=useState(false);
  useEffect(()=>subscribeMusicCancellation(setMusicCancelable),[]);
@@ -94,7 +97,14 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
     <button className="jmc-smart-action" disabled={(heavy&&!consent)||guide.durationSec>300} onClick={()=>void run(separate)}>Iniciar separación local · {selected.count} pistas</button>
     {guide.durationSec>300&&<p>Usa una canción de hasta cinco minutos.</p>}</div></>}
   </fieldset>
-  <SmartEnginePanel guide={guide} bpm={bpm} disabled={busy||locked}/>
+  <SmartEnginePanel
+    guide={guide}
+    bpm={bpm}
+    disabled={busy||locked}
+    onApplyMidiToSession={onApplyMidiToSession}
+    onApplyDenoisedToSession={onApplyDenoisedToSession}
+    onApplyStructureMarkers={onApplyStructureMarkers}
+  />
   <p role="status" aria-live="polite">{message}</p>
  </section>;
 }
