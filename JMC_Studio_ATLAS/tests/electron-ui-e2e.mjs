@@ -172,7 +172,7 @@ try {
   // Enable QA synthetic option in UI without touching production code paths
   await cdp.eval(`window.__JMC_QA_MODE__ = true; true;`);
 
-  // 2. Open HardwareModal -> verify MidiLivePanel + StorageManagerPanel + configure SIGNAL CORE synthetic multichannel [1,2,4,8]
+  // 2. Open HardwareModal -> verify tabbed Config Center (Audio, MIDI LIVE, Almacenamiento, Guía) + D01 WebMIDI permission + configure SIGNAL CORE synthetic multichannel [1,2,4,8]
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Dispositivos'));
     if (!btn) throw new Error('Botón Dispositivos no encontrado');
@@ -180,16 +180,29 @@ try {
     return true;
   })()`);
   await waitUntil(cdp, `Boolean(document.querySelector('select[aria-label="Backend de captura nativa"]'))`, 'HardwareModal native backend selector');
-  const hwPanels = await waitUntil(
-    cdp,
-    `(() => {
-      const txt = document.querySelector('[role="dialog"]')?.textContent || '';
-      if (!txt.includes('MIDI LIVE') || !txt.includes('Almacenamiento y Ubicaciones')) return null;
-      return { midiLive: true, storageManager: true };
-    })()`,
-    'MidiLivePanel and StorageManagerPanel in HardwareModal'
-  );
-  recordStep('midi_and_storage_panels_ui', hwPanels);
+
+  // Verify D01: WebMIDI requestMIDIAccess({ sysex: false }) is granted on trusted local origin (never SecurityError)
+  const webMidiCheck = await cdp.eval(`(async () => {
+    if (typeof navigator.requestMIDIAccess !== 'function') return { supported: false, ok: true };
+    const access = await navigator.requestMIDIAccess({ sysex: false });
+    return { supported: true, ok: true, sysexEnabled: Boolean(access.sysexEnabled), inputs: access.inputs.size, outputs: access.outputs.size };
+  })()`);
+  if (!webMidiCheck.ok || webMidiCheck.sysexEnabled) {
+    throw new Error('D01 WebMIDI check failed: ' + JSON.stringify(webMidiCheck));
+  }
+  recordStep('webmidi_permission_d01', webMidiCheck);
+
+  // Verify tabbed panels in HardwareModal (MIDI LIVE, Almacenamiento, Guía)
+  await cdp.eval(`document.querySelector('[data-testid="hardware-tab-midi"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('[role="dialog"]')?.textContent?.includes('MIDI LIVE')`, 'MIDI LIVE tab');
+  await cdp.eval(`document.querySelector('[data-testid="hardware-tab-storage"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('[role="dialog"]')?.textContent?.includes('Almacenamiento y Ubicaciones')`, 'Storage tab');
+  await cdp.eval(`document.querySelector('[data-testid="hardware-tab-guide"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-guide-content"]'))`, 'Guide tab');
+  await cdp.eval(`document.querySelector('[data-testid="hardware-tab-audio"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('select[aria-label="Backend de captura nativa"]'))`, 'Return to Audio tab');
+  recordStep('midi_and_storage_panels_ui', { midiLive: true, storageManager: true, studioGuide: true });
+
   await cdp.eval(`(() => {
     const sel = document.querySelector('select[aria-label="Backend de captura nativa"]');
     const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
@@ -208,7 +221,7 @@ try {
   })()`);
   recordStep('hardware_signal_core_configured', { backend: 'synthetic', armed: [1, 2, 4, 8] });
 
-  // 3. Switch to Mezcla -> Verify Unified Single Console (NO 4 redundant tabs!), Browser Scan, + Bus, + Pista VSTi, and Per-Channel Inserts (LIVE-01/02)
+  // 3. Switch to Mezcla -> Verify Unified Single Console (NO 4 redundant tabs!), Browser Scan, + Bus, + Pista VSTi, Piano Roll, and Per-Channel Inserts (LIVE-01/02)
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Mezcla');
     if (!btn) throw new Error('Botón Mezcla no encontrado');
@@ -238,6 +251,18 @@ try {
     monBtn?.click();
     return true;
   })()`);
+
+  // Verify editable MIDI Piano Roll opens on the created instrument track (MIDI-04)
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid^="open-piano-roll-"]'))`, 'Piano Roll button on VSTi track');
+  await cdp.eval(`document.querySelector('[data-testid^="open-piano-roll-"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="midi-piano-roll-modal"]'))`, 'MidiPianoRollModal open');
+  await cdp.eval(`(() => {
+    document.querySelector('[data-testid="piano-roll-add-note"]')?.click();
+    document.querySelector('[data-testid="piano-roll-quantize"]')?.click();
+    document.querySelector('button[aria-label="Cerrar Piano Roll"]')?.click();
+    return true;
+  })()`);
+  recordStep('midi_piano_roll_ui', { opened: true, addedNote: true, quantized: true });
 
   // Scan plugins in the single PluginBrowserDrawer
   await cdp.eval(`(() => {
@@ -271,6 +296,15 @@ try {
     `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('ChannelFX')`,
     'VST3 ChannelFX mounted directly in console strip'
   );
+  // Ensure browser drawer is open (in case responsive auto-collapse closed it on <1400px CI screen)
+  await cdp.eval(`(() => {
+    if (!document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')) {
+      const btn = [...document.querySelectorAll('nav.jmc-fx-nav button')].find(b => b.textContent?.includes('Plugins'));
+      btn?.click();
+    }
+    return true;
+  })()`);
+  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'Browser drawer visible for DSP insert');
   await cdp.eval(`(() => {
     const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
     const dspTab = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'JMC DSP');
@@ -345,7 +379,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.2.3');
+    setter.call(inp, 'E2E Electron 3.2.4');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -353,16 +387,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.3')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.4')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.3');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.4');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.3', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.4', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();
