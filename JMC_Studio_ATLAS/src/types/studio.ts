@@ -12,8 +12,170 @@ export type DurationMode = 'reference' | 'fixed';
 
 export type TransportStatus = 'stopped' | 'playing' | 'paused' | 'counting_in' | 'recording' | 'exporting';
 
+export type SignalDspProcessorType =
+  | 'parametric_eq'
+  | 'graphic_eq'
+  | 'hpf'
+  | 'lpf'
+  | 'compressor'
+  | 'limiter'
+  | 'noise_gate'
+  | 'expander'
+  | 'de_esser'
+  | 'reverb'
+  | 'delay'
+  | 'chorus'
+  | 'flanger'
+  | 'phaser'
+  | 'saturation'
+  | 'distortion'
+  | 'transient_shaper'
+  | 'stereo_width'
+  | 'phase_control'
+  | 'gain';
+
+export interface SignalDspSlot {
+  id: string;
+  type: SignalDspProcessorType;
+  enabled: boolean;
+  dryWet: number; // 0..100
+  params: Record<string, number | string | boolean>;
+  presetName?: string;
+  stateB?: Record<string, number | string | boolean>;
+  activeSlotAB?: 'A' | 'B';
+  latencySamples?: number;
+}
+
+export interface VstPluginSlot {
+  instanceId: string;
+  pluginUid: string;
+  pluginName: string;
+  pluginPath: string;
+  vendor?: string;
+  version?: string;
+  category?: string;
+  isInstrument?: boolean;
+  enabled: boolean;
+  bypassed: boolean;
+  dryWet?: number;
+  latencySamples: number;
+  stateChunkBase64?: string;
+  parameters: Record<string, number>;
+  presetName?: string;
+  sidechainSourceTrackId?: number | null;
+  midiChannel?: number; // 0 = omni, 1..16
+  windowBounds?: { x: number; y: number; width: number; height: number };
+  missingOnSystem?: boolean;
+}
+
+export interface AuxSendConfig {
+  busId: string;
+  level: number; // 0..100
+  preFader: boolean;
+  enabled: boolean;
+  pan?: number; // -1..+1
+}
+
+export type MixBusKind = 'group' | 'subgroup' | 'aux_return' | 'monitor';
+
+export interface MixBusConfig {
+  id: string;
+  name: string;
+  kind: MixBusKind;
+  color: string;
+  volume: number; // 0..100 (80 = 0 dB)
+  pan: number;    // -1..+1
+  muted: boolean;
+  solo: boolean;
+  targetBusId: string; // 'master' or parent group id
+  physicalOutputPair?: string;
+  dspChain?: SignalDspSlot[];
+  vstInserts?: VstPluginSlot[];
+  returnEffect?: 'reverb' | 'delay' | 'parallel_comp' | 'custom';
+}
+
+export interface AutomationPoint {
+  timeSec: number;
+  value: number;
+  curve?: 'linear' | 'smooth' | 'step';
+}
+
+export interface AutomationLane {
+  id: string;
+  target: string; // e.g. 'volume' | 'pan' | 'dsp:<slotId>:<param>' | 'vst:<instanceId>:<paramId>'
+  label: string;
+  min: number;
+  max: number;
+  enabled: boolean;
+  points: AutomationPoint[];
+}
+
+export interface ArrangementRegion {
+  id: string;
+  name: string;
+  startSec: number;
+  endSec: number;
+  color: string;
+  kind?: 'intro' | 'verse' | 'chorus' | 'bridge' | 'outro' | 'custom';
+}
+
+export interface MidiNoteEvent {
+  id: string;
+  pitch: number;       // 0..127
+  startSec: number;
+  durationSec: number;
+  velocity: number;    // 1..127
+  channel: number;     // 0..15
+  aftertouch?: number; // 0..127
+}
+
+export interface MidiControlEvent {
+  id: string;
+  type: 'cc' | 'pitch_bend' | 'program_change' | 'channel_pressure';
+  timeSec: number;
+  controller?: number; // 0..127 for CC
+  value: number;       // 0..127 or -8192..8191 for pitch_bend
+  channel: number;     // 0..15
+}
+
+export interface MidiTrackClip {
+  name: string;
+  ppq: number;
+  notes: MidiNoteEvent[];
+  controls: MidiControlEvent[];
+  soundfontProgram?: number;
+  isPercussion?: boolean;
+  targetVstiInstanceId?: string | null;
+}
+
+export type AdaptiveProfileName = 'Performance' | 'Balanced' | 'Studio' | 'Custom';
+
+export interface AdaptiveProfileConfig {
+  name: AdaptiveProfileName;
+  previewResolution: '360p' | '480p' | '720p' | '1080p' | 'native';
+  previewFps: 24 | 30 | 60;
+  meterHz: 15 | 30 | 60;
+  motion: boolean;
+  useProxies: boolean;
+  liveFxPreview: boolean;
+  maxConcurrentTasks: number;
+  cacheLimitMiB: number;
+  memoryLimitMiB: number;
+}
+
 export interface ChannelMixSettings {
   nativeFx?: Partial<import('../audio/nativeFx').NativeFxSettings>;
+  dspChain?: SignalDspSlot[];
+  vstInserts?: VstPluginSlot[];
+  vstiInstrument?: VstPluginSlot | null;
+  busId?: string; // 'master' by default, or MixBusConfig.id
+  auxSends?: AuxSendConfig[];
+  sidechainSourceTrackId?: number | null;
+  phaseInvertL?: boolean;
+  phaseInvertR?: boolean;
+  stereoWidth?: number; // 0..200 (100 = normal)
+  physicalOutputPair?: string;
+  inputMonitorEnabled?: boolean;
   volume: number;       // 0 to 100 (80 = 0 dB unity, 100 = +6 dB)
   pan: number;          // -1 (L) to +1 (R)
   stereoInput?: boolean; // false/undefined: fold to mono before panning; true: preserve stereo
@@ -29,13 +191,15 @@ export interface ChannelMixSettings {
   compEnabled: boolean; // Per-channel dynamics compressor
 }
 
-export type ExportResolution = '480p' | '720p' | '1080p' | '1440p';
+export type ExportResolution = '480p' | '720p' | '1080p' | '1440p' | '4k';
 
 export type ExportQualityPreset = 'low' | 'standard' | 'high' | 'studio';
 
 export type ExportFps = 24 | 30 | 60;
 
 export type ExportFormat = 'webm_vp9' | 'webm_vp8' | 'mp4';
+
+export type ExportAudioFormat = 'wav_16' | 'wav_24' | 'wav_32f' | 'flac' | 'mid';
 
 export type ExportFrameStyle = 'clean' | 'ska_checker' | 'metal_rivets' | 'outline';
 export type ExportAspectRatio = AspectRatio | '1:1';
@@ -61,6 +225,8 @@ export interface ExportVisualSettings {
 export interface ExportConfig {
   renderEngine?: 'auto'|'nvenc'|'qsv'|'amf'|'cpu'|'precise';
   includeMixWav?:boolean;
+  audioFormat?: ExportAudioFormat;
+  realtimePluginRender?: boolean;
   scope?: import('../utils/avRange').ExportScope;
   resolution: ExportResolution;
   quality: ExportQualityPreset;
@@ -79,10 +245,20 @@ export interface TrackState {
   visualFx?: import('../utils/visualFx').VisualFx;
   clipRegions?: import('../utils/clipEditing').ClipRegion[];
   referenceInfo?: import('../utils/reference').ReferenceInfo;
+  automationLanes?: AutomationLane[];
+  midiClip?: MidiTrackClip;
+  proxyVideoUrl?: string | null;
+  pagedPcmSessionId?: string | null;
+  frozenStemBuffer?: AudioBuffer | null;
+  isFrozen?: boolean;
+  linkedCameraSlot?: number | null;
+  inputRoute?: { deviceId: string; leftChannel: number; rightChannel: number; mono: boolean } | null;
+  armedForMultiRecord?: boolean;
   audioOnly?: boolean;
+  isInstrumentTrack?: boolean;
   startSec?: number;
 
-  id: number;           // 0..7
+  id: number;           // 0..7 cameras, 8+ audio/MIDI/VSTi channels
   name: string;
   accentColor: string;
   mirrored: boolean;
@@ -103,6 +279,9 @@ export interface TrackState {
 
 export interface MasterSettings {
   nativeFx?: Partial<import('../audio/nativeFx').NativeMasterFx>;
+  dspChain?: SignalDspSlot[];
+  vstInserts?: VstPluginSlot[];
+  buses?: MixBusConfig[];
   volume: number;             // 0 to 100 (80 = 0 dB)
   reverbRoom: ReverbRoomType;
   compressorEnabled: boolean;
@@ -114,6 +293,7 @@ export interface MetronomeSettings {
   enabled: boolean;
   bpm: number;                // 40 to 240
   timeSignature: TimeSignature;
+  barOneTimeSignature?: TimeSignature | null; // Optional variable meter e.g. 3/4 bar 1 -> 4/4 bars 2+
   volume: number;             // 0 to 100
   countInBars: 1 | 2;
   countInMode: CountInMode;
@@ -128,6 +308,13 @@ export interface MetronomeSettings {
 
 export interface HardwareSettings {
   videoDeviceId: string;
+  videoWidthIdeal?: number;
+  videoHeightIdeal?: number;
+  videoFpsIdeal?: number;
+  audioDriverBackend?: 'webaudio' | 'wasapi_shared' | 'wasapi_exclusive' | 'asio';
+  nativeAudioDeviceId?: string;
+  sampleRatePreferred?: number;
+  bufferSizeSamples?: number;
   audioInputDeviceId: string;
   audioOutputDeviceId: string;
   channelMode: InputChannelMode;
@@ -135,6 +322,7 @@ export interface HardwareSettings {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
+  feedbackProtection?: boolean;
   /** Extra capture latency compensation in ms applied automatically to recorded takes (0..300 ms) */
   recordingLatencyCompMs: number;
 }

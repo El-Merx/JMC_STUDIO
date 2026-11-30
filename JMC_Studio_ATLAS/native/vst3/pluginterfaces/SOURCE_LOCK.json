@@ -1,0 +1,15 @@
+{
+  "name": "steinberg-vst3-pluginterfaces",
+  "repository": "https://github.com/steinbergmedia/vst3_pluginterfaces",
+  "tarballUrl": "https://codeload.github.com/steinbergmedia/vst3_pluginterfaces/tar.gz/refs/tags/v3.8.1_build_84",
+  "tag": "v3.8.1_build_84",
+  "commit": "4f547e8e102b47de4a8b8aaf343c73b700786372",
+  "license": "MIT",
+  "tarballSha256": "19e88e225b6ecb4a3c429d3ff2fd511be9c6c8b8b1c7e86b05949b45c0553e2d",
+  "extractedPaths": [
+    "LICENSE.txt",
+    "base",
+    "vst",
+    "gui"
+  ]
+}

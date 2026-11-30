@@ -19,7 +19,15 @@ export interface SavedTrackRecord {
   pcm?: import('./recovery').PcmSnapshot;
   recordedAtMs?: number | null;
   referenceInfo?: import('../utils/reference').ReferenceInfo;
+  automationLanes?: import('../types/studio').AutomationLane[];
+  midiClip?: import('../types/studio').MidiTrackClip;
+  pagedPcmSessionId?: string | null;
+  proxyVideoUrl?: string | null;
+  isFrozen?: boolean;
+  linkedCameraSlot?: number | null;
+  inputRoute?: { deviceId: string; leftChannel: number; rightChannel: number; mono: boolean } | null;
   audioOnly?: boolean;
+  isInstrumentTrack?: boolean;
   startSec?: number;
 
   id: number;
@@ -55,6 +63,13 @@ export interface SavedProjectRecord {
   tracks: SavedTrackRecord[];
   loopRange?: import('../types/studio').LoopRange;
   markers?: {id:string;time:number;label:string}[];
+  arrangementRegions?: import('../types/studio').ArrangementRegion[];
+  folder?: string;
+  tags?: string[];
+  favorite?: boolean;
+  archived?: boolean;
+  notes?: string;
+  thumbnailDataUrl?: string | null;
 }
 
 export interface SavedProjectSummary {
@@ -65,10 +80,32 @@ export interface SavedProjectSummary {
   aspectRatio: AspectRatio;
   bpm: number;
   recordedCount: number;
+  audioTrackCount?: number;
+}
+
+export function countProjectAudioTracks(r: SavedProjectRecord): number {
+  return (r.tracks ?? []).filter(
+    (t) => Boolean(t.audioOnly) && Boolean(t.blob || t.pagedPcmSessionId || t.midiClip)
+  ).length;
 }
 
 export function summarizeProject(r: SavedProjectRecord): SavedProjectSummary {
-  return {id:r.id,name:r.name,updatedAt:r.updatedAt,template:r.template,aspectRatio:r.aspectRatio,bpm:r.metronome?.bpm??110,recordedCount:(r.tracks??[]).filter(t=>Boolean(t.blob)&&!t.audioOnly).length};
+  const tracks = r.tracks ?? [];
+  const cameraCount = tracks.filter(
+    (t) => Boolean(t.blob || t.pagedPcmSessionId) && !t.audioOnly
+  ).length;
+  const fallbackActiveCount = tracks.filter((t) =>
+    Boolean(t.blob || t.pagedPcmSessionId || t.midiClip)
+  ).length;
+  return {
+    id: r.id,
+    name: r.name,
+    updatedAt: r.updatedAt,
+    template: r.template,
+    aspectRatio: r.aspectRatio,
+    bpm: r.metronome?.bpm ?? 110,
+    recordedCount: cameraCount > 0 ? cameraCount : fallbackActiveCount,
+  };
 }
 function openStudioDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {

@@ -1,11 +1,89 @@
 import { assertProjectSchema, PROJECT_SCHEMA_VERSION, type SavedProjectRecord, type SavedTrackRecord } from './projectStorage';
-import type { TrackState, LoopRange } from '../types/studio';
+import type { TrackState } from '../types/studio';
 export interface PcmSnapshot { sampleRate:number; channels:Float32Array[]; }
+export const MAX_RECOVERY_PCM_BYTES = 192 * 1024 * 1024; // 192 MiB cap to protect IndexedDB from multi-GiB clones
+
 const pcmCache=new WeakMap<AudioBuffer,PcmSnapshot>();
-export function snapshotTrack(t:TrackState):SavedTrackRecord {
-  let pcm:PcmSnapshot|undefined;
-  if(t.source==='recorded' && t.audioBuffer){ const b=t.audioBuffer; pcm=pcmCache.get(b); if(!pcm){pcm={sampleRate:b.sampleRate,channels:Array.from({length:b.numberOfChannels},(_,c)=>new Float32Array(b.getChannelData(c)))};pcmCache.set(b,pcm);} }
-  return {visualFx:t.visualFx,clipRegions:t.clipRegions,id:t.id,name:t.name,accentColor:t.accentColor,mirrored:t.mirrored,zoom:t.zoom??1,fitMode:t.fitMode??'cover',blob:t.blob,durationSec:t.durationSec,trimStartSec:t.trimStartSec,source:t.source,referenceInfo:t.referenceInfo,audioOnly:t.audioOnly,startSec:t.startSec,recordedAtMs:t.recordedAtMs,mix:{...t.mix},pcm};
+
+export function estimateAudioBufferPcmBytes(b: Pick<AudioBuffer, 'numberOfChannels' | 'length'> | null | undefined): number {
+  if (!b || !Number.isFinite(b.numberOfChannels) || !Number.isFinite(b.length) || b.numberOfChannels <= 0 || b.length <= 0) {
+    return 0;
+  }
+  return b.numberOfChannels * b.length * 4;
+}
+
+function buildOrGetCachedPcm(b: AudioBuffer): PcmSnapshot {
+  let pcm = pcmCache.get(b);
+  if (!pcm) {
+    pcm = {
+      sampleRate: b.sampleRate,
+      channels: Array.from({ length: b.numberOfChannels }, (_, c) => new Float32Array(b.getChannelData(c))),
+    };
+    pcmCache.set(b, pcm);
+  }
+  return pcm;
+}
+
+export function snapshotTrack(
+  t: TrackState,
+  index?: number,
+  allTracks?: readonly TrackState[],
+  maxPcmBytes: number = MAX_RECOVERY_PCM_BYTES
+): SavedTrackRecord {
+  let pcm: PcmSnapshot | undefined;
+  if (t.source === 'recorded' && t.audioBuffer && !t.pagedPcmSessionId) {
+    const thisBytes = estimateAudioBufferPcmBytes(t.audioBuffer);
+    let includedPriorBytes = 0;
+    if (Array.isArray(allTracks) && typeof index === 'number' && index > 0) {
+      for (let i = 0; i < index && i < allTracks.length; i++) {
+        const prev = allTracks[i];
+        if (prev && prev.source === 'recorded' && prev.audioBuffer && !prev.pagedPcmSessionId) {
+          const prevBytes = estimateAudioBufferPcmBytes(prev.audioBuffer);
+          if (prevBytes > 0 && includedPriorBytes + prevBytes <= maxPcmBytes) {
+            includedPriorBytes += prevBytes;
+          }
+        }
+      }
+    }
+    if (thisBytes > 0 && includedPriorBytes + thisBytes <= maxPcmBytes) {
+      pcm = buildOrGetCachedPcm(t.audioBuffer);
+    }
+  }
+  return {
+    visualFx: t.visualFx,
+    clipRegions: t.clipRegions,
+    id: t.id,
+    name: t.name,
+    accentColor: t.accentColor,
+    mirrored: t.mirrored,
+    zoom: t.zoom ?? 1,
+    fitMode: t.fitMode ?? 'cover',
+    blob: t.blob,
+    durationSec: t.durationSec,
+    trimStartSec: t.trimStartSec,
+    source: t.source,
+    referenceInfo: t.referenceInfo,
+    automationLanes: t.automationLanes,
+    midiClip: t.midiClip,
+    pagedPcmSessionId: t.pagedPcmSessionId ?? undefined,
+    proxyVideoUrl: t.proxyVideoUrl ?? undefined,
+    isFrozen: t.isFrozen,
+    linkedCameraSlot: t.linkedCameraSlot ?? undefined,
+    inputRoute: t.inputRoute ?? undefined,
+    audioOnly: t.audioOnly,
+    isInstrumentTrack: t.isInstrumentTrack,
+    startSec: t.startSec,
+    recordedAtMs: t.recordedAtMs,
+    mix: { ...t.mix },
+    pcm,
+  };
+}
+
+export function snapshotTracks(
+  tracks: readonly TrackState[],
+  maxPcmBytes: number = MAX_RECOVERY_PCM_BYTES
+): SavedTrackRecord[] {
+  return tracks.map((t, idx, arr) => snapshotTrack(t, idx, arr, maxPcmBytes));
 }
 export function restorePcm(pcm:PcmSnapshot|undefined,ctx:BaseAudioContext):AudioBuffer|null {
   if(!pcm)return null;

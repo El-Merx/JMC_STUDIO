@@ -162,6 +162,7 @@ export function getExportDimensions(
     '720p': { width: 1280, height: 720 },
     '1080p': { width: 1920, height: 1080 },
     '1440p': { width: 2560, height: 1440 },
+    '4k': { width: 3840, height: 2160 },
   };
   const dims = landscape[resolution];
   if (aspectRatio === '1:1') return {width:dims.height,height:dims.height};
@@ -187,6 +188,7 @@ export function computeExportBitrates(
     '720p': 4_500_000,
     '1080p': 8_000_000,
     '1440p': 14_000_000,
+    '4k': 28_000_000,
   };
 
   const qualityMultiplier: Record<ExportQualityPreset, number> = {
