@@ -28,11 +28,45 @@ function Get-AtlasFolderSize([string]$root){
  }
  return $sum
 }
+function Resolve-AtlasTargetPath([string]$rawInput,[string]$defaultFolderName='JMC Studio ATLAS'){
+ if([string]::IsNullOrWhiteSpace($rawInput)){throw 'La ruta de instalacion no puede estar vacia.'}
+ $clean=$rawInput.Trim().Trim('"').Trim("'").Trim()
+ if($clean -match '^\\\\'){throw 'No se permiten rutas de red UNC. Elige una unidad local (ej. D:\JMC Studio ATLAS).'}
+ if($clean -match '^[A-Za-z]:\\?$'){
+  $driveLetter=$clean.Substring(0,1).ToUpperInvariant()
+  $clean=$driveLetter+':\'+$defaultFolderName
+ }
+ if($clean -notmatch '^[A-Za-z]:\\.+'){
+  throw ('La ruta debe ser absoluta en una unidad local de Windows (ej. D:\JMC Studio ATLAS). Valor recibido: '+$clean)
+ }
+ if($clean -match '[%&!^|<>"*?;\r\n]'){
+  throw 'La ruta contiene caracteres no permitidos (% & ! ^ | < > " * ? ;). Usa una ruta local limpia.'
+ }
+ $full=[IO.Path]::GetFullPath($clean)
+ $driveRoot=[IO.Path]::GetPathRoot($full)
+ if([string]::IsNullOrWhiteSpace($driveRoot) -or $driveRoot -notmatch '^[A-Za-z]:\\$'){
+  throw ('No se pudo determinar la unidad local para: '+$clean)
+ }
+ $target=$full.TrimEnd('\')
+ if($target -match '^[A-Za-z]:$'){
+  $target=$driveRoot+$defaultFolderName
+ }
+ $parent=[IO.Path]::GetDirectoryName($target)
+ if([string]::IsNullOrWhiteSpace($parent)){$parent=$driveRoot}
+ elseif($parent -match '^[A-Za-z]:$'){$parent=$parent+'\'}
+ $drive=New-Object System.IO.DriveInfo($driveRoot)
+ if(!$drive.IsReady){throw ('La unidad '+$driveRoot+' no esta disponible o lista para escritura.')}
+ return @{Target=$target;Parent=$parent;DriveRoot=$driveRoot}
+}
 function Get-AtlasFreeDiskBytes([string]$anyPath){
- $full=[IO.Path]::GetFullPath($anyPath)
+ if([string]::IsNullOrWhiteSpace($anyPath)){throw 'Ruta vacia al consultar espacio libre.'}
+ $clean=$anyPath.Trim().Trim('"')
+ if($clean -match '^[A-Za-z]:$'){$clean=$clean+'\'}
+ $full=[IO.Path]::GetFullPath($clean)
  $driveRoot=[IO.Path]::GetPathRoot($full)
  if(!$driveRoot){throw "No se pudo determinar la unidad para: $anyPath"}
  $drive=New-Object System.IO.DriveInfo($driveRoot)
+ if(!$drive.IsReady){throw "La unidad $driveRoot no esta lista."}
  return [int64]$drive.AvailableFreeSpace
 }
 function Assert-AtlasFreeDiskSpace([string]$anyPath,[int64]$requiredBytes,[string]$label='Instalacion'){
@@ -40,7 +74,8 @@ function Assert-AtlasFreeDiskSpace([string]$anyPath,[int64]$requiredBytes,[strin
  if($avail -lt $requiredBytes){
   $reqMb=[Math]::Ceiling($requiredBytes / 1MB)
   $availMb=[Math]::Floor($avail / 1MB)
-  throw ("Espacio en disco insuficiente para "+$label+" en "+([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($anyPath)))+": requerido "+$reqMb+" MiB, disponible "+$availMb+" MiB.")
+  $clean=$anyPath.Trim().Trim('"');if($clean -match '^[A-Za-z]:$'){$clean=$clean+'\'}
+  throw ("Espacio en disco insuficiente para "+$label+" en "+([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($clean)))+": requerido "+$reqMb+" MiB, disponible "+$availMb+" MiB.")
  }
 }
 function Get-AtlasTreeManifest([string]$root){

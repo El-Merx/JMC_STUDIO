@@ -2,21 +2,22 @@
 param(
  [switch]$Silent,
  [ValidateSet('Essential','Complete','Custom')][string]$Mode='Complete',
- [string]$Components='CompatNVENC,ReferenceVST3,SmartTools'
+ [string]$Components='CompatNVENC,ReferenceVST3,SmartTools',
+ [string]$TargetDir=''
 )
 . (Join-Path $PSScriptRoot 'Snapshot.ps1')
 $ErrorActionPreference='Stop'
 Initialize-AtlasDeploymentShell
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
-$version='3.2.2'
+$version='3.2.3'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $source=Join-Path $PSScriptRoot 'JMC_Studio_ATLAS'
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
 $base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas'
-$stage=$null; $installed=$false; $upgrade=$false; $oldMoved=$false; $backup=$null; $oldReg=$null; $oldFF=$null; $oldPointer=$null; $pointerChanged=$false; $committed=$false; $registered=$false; $links=@(); $linkBackup=@{}; $lock=$null; $locked=$false; $transcript=$false; $detailLog=$null
+$phase='init'; $stage=$null; $installed=$false; $upgrade=$false; $oldMoved=$false; $backup=$null; $oldReg=$null; $oldFF=$null; $oldPointer=$null; $pointerChanged=$false; $committed=$false; $registered=$false; $links=@(); $linkBackup=@{}; $lock=$null; $locked=$false; $transcript=$false; $detailLog=$null
 function Notify([string]$message,[string]$title='JMC Studio ATLAS') { if($Silent){Write-Host $message}else{[void][System.Windows.Forms.MessageBox]::Show($message,$title)} }
 function Run-Logged([string]$exe,[string[]]$arguments) {
  $label=$exe+' '+($arguments -join ' ');Write-Host $label;Add-Content -LiteralPath $detailLog -Value $label -Encoding UTF8
@@ -71,7 +72,7 @@ function New-AtlasLink([string]$folder) {
  $file=Join-Path $folder 'JMC Studio ATLAS.lnk'
  $shell=New-Object -ComObject WScript.Shell
  if(Test-Path -LiteralPath $file){$old=$shell.CreateShortcut($file);if($old.Description -notlike 'JMC Studio ATLAS*'){throw ('Existe un acceso directo ajeno: '+$file)};$script:linkBackup[$file]=[IO.File]::ReadAllBytes($file)}
- $link=$shell.CreateShortcut($file);$link.TargetPath=$script:electron;$link.Arguments='"'+(Join-Path $script:target 'desktop')+'"';$link.WorkingDirectory=$script:target;$link.IconLocation=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico')+',0';$link.Description='JMC Studio ATLAS 3.2.2 - Estacion audiovisual profesional';$link.WindowStyle=1;$link.Save();$script:links+=@($file)
+ $link=$shell.CreateShortcut($file);$link.TargetPath=$script:electron;$link.Arguments='"'+(Join-Path $script:target 'desktop')+'"';$link.WorkingDirectory=$script:target;$link.IconLocation=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico')+',0';$link.Description='JMC Studio ATLAS 3.2.3 - Estacion audiovisual profesional';$link.WindowStyle=1;$link.Save();$script:links+=@($file)
  $check=$shell.CreateShortcut($file);if($check.TargetPath -ne $script:electron -or $check.Arguments -ne $link.Arguments -or $check.IconLocation -ne $link.IconLocation){throw ('No se pudo verificar '+$file)}
 }
 function Get-EnvironmentSummary {
@@ -126,12 +127,13 @@ try {
  if($Mode -eq 'Essential'){$selectedSet=@{}}
  elseif($Mode -eq 'Complete'){$selectedSet=@{CompatNVENC=$true;ReferenceVST3=$true;SmartTools=$true}}
 
- $form=New-Object System.Windows.Forms.Form;$form.Text='Instalar JMC Studio ATLAS 3.2.2';$form.Icon=[System.Drawing.Icon]::new((Join-Path $source 'desktop\JMC-ATLAS-Beta-2.0.ico')); $form.Size=New-Object System.Drawing.Size(690,470);$form.StartPosition='CenterScreen';$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
+ $form=New-Object System.Windows.Forms.Form;$form.Text='Instalar JMC Studio ATLAS 3.2.3';$form.Icon=[System.Drawing.Icon]::new((Join-Path $source 'desktop\JMC-ATLAS-Beta-2.0.ico')); $form.Size=New-Object System.Drawing.Size(690,470);$form.StartPosition='CenterScreen';$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
  $form.Font=New-Object System.Drawing.Font('Segoe UI',9.5)
- $title=New-Object System.Windows.Forms.Label;$title.Text='JMC STUDIO / ATLAS 3.2.2';$title.Font=New-Object System.Drawing.Font('Segoe UI',17,[System.Drawing.FontStyle]::Bold);$title.SetBounds(20,12,630,34);$form.Controls.Add($title)
- $label=New-Object System.Windows.Forms.Label;$label.Text=$(if($upgrade){'Actualizar instalacion existente ('+[string]$oldMarker.version+' -> 3.2.2, se conservara respaldo SHA-256):'}else{'Carpeta de instalacion nueva y vacia:'});$label.SetBounds(20,52,630,22);$form.Controls.Add($label)
- $pathBox=New-Object System.Windows.Forms.TextBox;$pathBox.Text=Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS';$pathBox.SetBounds(20,76,505,28);$form.Controls.Add($pathBox)
- $browse=New-Object System.Windows.Forms.Button;$browse.Text='Examinar...';$browse.SetBounds(535,74,118,30);$browse.Add_Click({$dialog=New-Object System.Windows.Forms.FolderBrowserDialog;$dialog.Description='Selecciona la carpeta PADRE. Se creara JMC Studio ATLAS dentro.';$dialog.ShowNewFolderButton=$true;if($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){if((Split-Path -Leaf $dialog.SelectedPath) -eq 'JMC Studio ATLAS'){$pathBox.Text=$dialog.SelectedPath}else{$pathBox.Text=Join-Path $dialog.SelectedPath 'JMC Studio ATLAS'}};$dialog.Dispose()});$form.Controls.Add($browse)
+ $title=New-Object System.Windows.Forms.Label;$title.Text='JMC STUDIO / ATLAS 3.2.3';$title.Font=New-Object System.Drawing.Font('Segoe UI',17,[System.Drawing.FontStyle]::Bold);$title.SetBounds(20,12,630,34);$form.Controls.Add($title)
+ $label=New-Object System.Windows.Forms.Label;$label.Text=$(if($upgrade){'Actualizar instalacion existente ('+[string]$oldMarker.version+' -> 3.2.3, se conservara respaldo SHA-256):'}else{'Carpeta de instalacion nueva y vacia:'});$label.SetBounds(20,52,630,22);$form.Controls.Add($label)
+ $defaultTarget=if(![string]::IsNullOrWhiteSpace($TargetDir)){$TargetDir}else{Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'}
+ $pathBox=New-Object System.Windows.Forms.TextBox;$pathBox.Text=$defaultTarget;$pathBox.SetBounds(20,76,505,28);$form.Controls.Add($pathBox)
+ $browse=New-Object System.Windows.Forms.Button;$browse.Text='Examinar...';$browse.SetBounds(535,74,118,30);$browse.Add_Click({$dialog=New-Object System.Windows.Forms.FolderBrowserDialog;$dialog.Description='Selecciona la carpeta o unidad (ej. D:\). Se creara JMC Studio ATLAS dentro.';$dialog.ShowNewFolderButton=$true;if($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){$sel=$dialog.SelectedPath;if($sel -match '^[A-Za-z]:\\?$'){$pathBox.Text=($sel.Substring(0,1).ToUpperInvariant()+':\JMC Studio ATLAS')}elseif((Split-Path -Leaf $sel) -ieq 'JMC Studio ATLAS'){$pathBox.Text=$sel}else{$pathBox.Text=Join-Path $sel 'JMC Studio ATLAS'}};$dialog.Dispose()});$form.Controls.Add($browse)
  if($upgrade){$pathBox.Text=$existing;$pathBox.ReadOnly=$true;$browse.Enabled=$false}
 
  $modeLabel=New-Object System.Windows.Forms.Label;$modeLabel.Text='Modalidad de instalacion:';$modeLabel.SetBounds(20,114,220,22);$form.Controls.Add($modeLabel)
@@ -169,17 +171,25 @@ try {
   if($chkVst.Checked){$selectedSet['ReferenceVST3']=$true}
   if($chkSmart.Checked){$selectedSet['SmartTools']=$true}
  }
- $target=[IO.Path]::GetFullPath($pathBox.Text.Trim()).TrimEnd('\');$makeDesk=$desk.Checked;$makeMenu=$menu.Checked;$form.Dispose()
+ $rawPath=$pathBox.Text;$makeDesk=$desk.Checked;$makeMenu=$menu.Checked;$form.Dispose()
+ $phase='resolve_target'
+ $resolved=Resolve-AtlasTargetPath $rawPath
+ $target=$resolved.Target
+ $parent=$resolved.Parent
  $activeComponents=@($selectedSet.Keys|Sort-Object)
  Write-Host ('Modalidad: '+$Mode+' | Componentes opcionales: '+$(if($activeComponents.Count){$activeComponents -join ','}else{'ninguno'}))
+ Write-Host ('Destino normalizado: '+$target+' (padre: '+$parent+')')
+ Add-Content -LiteralPath $detailLog -Value ('Target='+$target+' Parent='+$parent+' Drive='+$resolved.DriveRoot) -Encoding UTF8
 
- if($target -notmatch '^[A-Za-z]:\\.+' -or $target -match '[%&!^|<>"\r\n]'){throw 'Usa una ruta local valida en una unidad de Windows. No uses caracteres especiales de CMD.'}
+ $phase='validate_target'
  $sourceFull=[IO.Path]::GetFullPath($source).TrimEnd('\');$baseFull=[IO.Path]::GetFullPath($base).TrimEnd('\')
  foreach($protected in @($sourceFull,$baseFull,[IO.Path]::GetFullPath($env:windir).TrimEnd('\'),[IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\'))){if($target -ieq $protected -or $target.StartsWith($protected+'\',[StringComparison]::OrdinalIgnoreCase) -or $protected.StartsWith($target+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Elige una carpeta exclusiva del programa, fuera de los archivos descargados, Windows y los datos de usuario.'}}
  if($upgrade -and $target -ine $existing){throw 'La ruta registrada cambio.'}
  if(!$upgrade -and (Test-Path -LiteralPath $target)){$item=Get-Item -LiteralPath $target -Force;if(!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or @(Get-ChildItem -LiteralPath $target -Force).Count -gt 0){throw 'La carpeta elegida debe estar vacia y no ser un enlace.'}}
- $parent=Split-Path -Parent $target;New-Item -ItemType Directory -Force -Path $parent|Out-Null
+ $phase='ensure_parent'
+ if(!(Test-Path -LiteralPath $parent -PathType Container)){New-Item -ItemType Directory -Force -Path $parent|Out-Null}
 
+ $phase='disk_preflight'
  # Disk space preflight before staging or mutating existing installation.
  $profileBackupBytes=if($upgrade){(Get-AtlasFolderSize $base)+(Get-AtlasFolderSize $target)}else{[int64]0}
  $requiredTargetBytes=$totalPayloadBytes + $profileBackupBytes + (128MB)
@@ -188,6 +198,7 @@ try {
   Assert-AtlasFreeDiskSpace $baseFull ((Get-AtlasFolderSize $base)+(64MB)) 'Datos de usuario ATLAS'
  }
 
+ $phase='stage_copy'
  if($upgrade -and (Test-Path -LiteralPath (Join-Path $base 'ffmpeg-config.json'))){$oldFF=[IO.File]::ReadAllBytes((Join-Path $base 'ffmpeg-config.json'))}else{$oldFF=$null}
  $build=Get-Content -LiteralPath (Join-Path $source 'build-info.json') -Raw|ConvertFrom-Json
  if($build.version -ne $version -or !$build.precompiled -or $build.platform -ne 'windows-x64' -or $build.commit -notmatch '^[a-f0-9]{40}$'){throw 'Payload precompilado o commit invalido.'}
@@ -260,7 +271,7 @@ try {
  New-Item -Path $reg -Force|Out-Null;$registered=$true
  $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe';$uninstall=Join-Path $target 'scripts\Uninstall.ps1'
  $uninstallCommand='"'+$ps+'" -NoProfile -ExecutionPolicy Bypass -File "'+$uninstall+'"'
- $values=@{DisplayName='JMC Studio ATLAS 3.2.2';DisplayVersion='3.2.2';Publisher='JMC Studio';InstallLocation=$target;DisplayIcon=(Join-Path $target 'desktop\JMC-ATLAS-Beta-2.0.ico');UninstallString=$uninstallCommand;NoModify=1;NoRepair=1}
+ $values=@{DisplayName='JMC Studio ATLAS 3.2.3';DisplayVersion='3.2.3';Publisher='JMC Studio';InstallLocation=$target;DisplayIcon=(Join-Path $target 'desktop\JMC-ATLAS-Beta-2.0.ico');UninstallString=$uninstallCommand;NoModify=1;NoRepair=1}
  foreach($key in $values.Keys){if($values[$key] -is [int]){New-ItemProperty $reg -Name $key -Value $values[$key] -PropertyType DWord -Force|Out-Null}else{New-ItemProperty $reg -Name $key -Value $values[$key] -PropertyType String -Force|Out-Null}}
  $shell=New-Object -ComObject WScript.Shell
  if($makeDesk){New-AtlasLink ($shell.SpecialFolders.Item('Desktop'))}
@@ -284,8 +295,11 @@ public static class JmcShellRefresh {
  if($open -eq [System.Windows.Forms.DialogResult]::Yes){try{Start-Process -FilePath $script:electron -ArgumentList ('"'+(Join-Path $target 'desktop')+'"') -WorkingDirectory $target}catch{Notify ('Instalado, pero no se pudo abrir: '+$_.Exception.Message)}}
  exit 0
 } catch {
- $msg=$_.Exception.Message;Write-Host ('ERROR: '+$msg) -ForegroundColor Red
- if($detailLog){Add-Content -LiteralPath $detailLog -Value ('ERROR: '+($_|Out-String)) -Encoding UTF8 -ErrorAction SilentlyContinue}
+ $msg=$_.Exception.Message
+ $lineNo=$_.InvocationInfo.ScriptLineNumber
+ $stack=$_.ScriptStackTrace
+ Write-Host ('ERROR ['+$phase+' L'+$lineNo+']: '+$msg) -ForegroundColor Red
+ if($detailLog){Add-Content -LiteralPath $detailLog -Value ("ERROR phase=$phase line=$lineNo target=$target`n"+($_|Out-String)+"`nSTACK:`n"+$stack) -Encoding UTF8 -ErrorAction SilentlyContinue}
  if(!$committed -and $registered -and !$upgrade){Remove-Item $reg -Force -ErrorAction SilentlyContinue}
  if(!$committed -and $registered -and $upgrade){foreach($key in @('DisplayName','DisplayVersion','Publisher','InstallLocation','DisplayIcon','UninstallString','NoModify','NoRepair')){if($null -ne $oldReg.$key){Set-ItemProperty -LiteralPath $reg -Name $key -Value $oldReg.$key -ErrorAction SilentlyContinue}else{Remove-ItemProperty -LiteralPath $reg -Name $key -ErrorAction SilentlyContinue}}}
  if(!$committed){foreach($link in $links){if($linkBackup.ContainsKey($link)){[IO.File]::WriteAllBytes($link,$linkBackup[$link])}else{Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue}}}

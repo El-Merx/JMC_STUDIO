@@ -14,13 +14,15 @@ import (
 	"strings"
 )
 
-const installerVersion = "3.2.2"
+const installerVersion = "3.2.3"
 
 type setupOptions struct {
 	verifyOnly bool
 	silent     bool
 	mode       string
 	components string
+	targetDir  string
+	stagingDir string
 }
 
 func parseSetupArgs(args []string) (setupOptions, error) {
@@ -35,6 +37,18 @@ func parseSetupArgs(args []string) (setupOptions, error) {
 			opts.verifyOnly = true
 		case a == "--silent" || a == "/S":
 			opts.silent = true
+		case strings.HasPrefix(a, "--target="):
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--target="))
+			if val == "" {
+				return opts, fmt.Errorf("la ruta --target no puede estar vacia")
+			}
+			opts.targetDir = val
+		case strings.HasPrefix(a, "--staging="):
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--staging="))
+			if val == "" {
+				return opts, fmt.Errorf("la ruta --staging no puede estar vacia")
+			}
+			opts.stagingDir = val
 		case strings.HasPrefix(a, "--mode="):
 			val := strings.TrimPrefix(a, "--mode=")
 			switch strings.ToLower(val) {
@@ -190,7 +204,13 @@ func run() error {
 		return err
 	}
 	fmt.Printf("JMC Studio ATLAS %s precompiled - Instalador Profesional (%s)\n", installerVersion, opts.mode)
-	dir, err := os.MkdirTemp("", "JMC-ATLAS-Setup-")
+	baseTemp := opts.stagingDir
+	if baseTemp != "" {
+		if err = os.MkdirAll(baseTemp, 0700); err != nil {
+			return fmt.Errorf("no se pudo crear carpeta de extraccion --staging=%s: %w", baseTemp, err)
+		}
+	}
+	dir, err := os.MkdirTemp(baseTemp, "JMC-ATLAS-Setup-")
 	if err != nil {
 		return err
 	}
@@ -222,6 +242,9 @@ func run() error {
 		"-File", filepath.Join(dir, "Instalar_ATLAS.ps1"),
 		"-Mode", opts.mode,
 		"-Components", opts.components,
+	}
+	if opts.targetDir != "" {
+		args = append(args, "-TargetDir", opts.targetDir)
 	}
 	if opts.silent {
 		args = append(args, "-Silent")
