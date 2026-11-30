@@ -138,12 +138,13 @@ export function useMediaHardware() {
       } catch (err) {
         pending?.getTracks().forEach(t=>t.stop());pending=null;
         if(request!==generation.current)return null;
-        // Fallback if specific deviceId was disconnected or overconstrained
-        if (!keepVideo && err instanceof DOMException && err.name === 'OverconstrainedError' && !cfg.audioInputDeviceId && !cfg.videoDeviceId) {
+        // Fallback if specific deviceId rejected ideal sampleRate/channelCount or was disconnected
+        if (!keepVideo && err instanceof DOMException && err.name === 'OverconstrainedError') {
           try {
             const fallbackStream = pending=await navigator.mediaDevices.getUserMedia({
-              video: true,
+              video: cfg.videoDeviceId ? { deviceId: { ideal: cfg.videoDeviceId } } : true,
               audio: {
+                ...(cfg.audioInputDeviceId ? { deviceId: { ideal: cfg.audioInputDeviceId } } : {}),
                 echoCancellation: cfg.musicMode ? false : cfg.echoCancellation,
                 noiseSuppression: cfg.musicMode ? false : cfg.noiseSuppression,
                 autoGainControl: cfg.musicMode ? false : cfg.autoGainControl,

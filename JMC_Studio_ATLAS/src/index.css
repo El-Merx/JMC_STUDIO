@@ -828,7 +828,7 @@ body:has(.jmc-app[data-theme="sand"]){background:#2c2923;}
 
 /* Desktop U2: capture workspace cleanup. No capture or playback logic changes. */
 .jmc-workspace-layout[data-workspace=record] [data-testid=stage-toolbar]>div:last-child{display:none;}
-.jmc-workspace-layout .u1-piano-button{display:none;}
+.jmc-workspace-layout .u1-piano-button{display:inline-flex;align-items:center;gap:6px;}
 .jmc-workspace-layout[data-workspace=record] .jmc-stage{min-width:0;max-width:100%;}
 .jmc-workspace-layout[data-workspace=record] .jmc-camera-actions{box-sizing:border-box;min-width:0;max-width:100%;flex-wrap:nowrap;overflow-x:hidden;overflow-y:auto;gap:9px;padding:10px 10px 10px 15px;scrollbar-gutter:stable;}
 .jmc-workspace-layout[data-workspace=record] .jmc-camera-actions>*:not(.u1-grip){flex-shrink:0;min-width:0;max-width:100%;}
