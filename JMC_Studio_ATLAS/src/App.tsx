@@ -20,6 +20,9 @@ import { exportMasterWav } from './utils/wavExport';
 import { VisualInspector } from './components/VisualInspector';
 import { ReferencePanel, type NativeMidiTrackSelection } from './components/ReferencePanel';
 import { MidiPianoRollModal } from './components/MidiPianoRollModal';
+import { AtlasBrowserDock } from './components/AtlasBrowserDock';
+import { AtlasSmartInspector } from './components/AtlasSmartInspector';
+import { AtlasBottomDock, type BottomDockTab } from './components/AtlasBottomDock';
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
@@ -210,6 +213,35 @@ export default function App() {
   const [exportModalOpen, setExportModalOpen] = useState<boolean>(false);
   const [projectsModalOpen, setProjectsModalOpen] = useState<boolean>(false);
   const [pianoRollTrackId, setPianoRollTrackId] = useState<number | null>(null);
+  const [selectedTrackId, setSelectedTrackId] = useState<number>(0);
+  const [atlasBrowserOpen, setAtlasBrowserOpen] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('jmc.atlas.layout') || '{}');
+      return typeof saved.browserOpen === 'boolean' ? saved.browserOpen : (typeof window !== 'undefined' ? window.innerWidth >= 1200 : true);
+    } catch { return true; }
+  });
+  const [atlasInspectorOpen, setAtlasInspectorOpen] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('jmc.atlas.layout') || '{}');
+      return typeof saved.inspectorOpen === 'boolean' ? saved.inspectorOpen : (typeof window !== 'undefined' ? window.innerWidth >= 1200 : true);
+    } catch { return true; }
+  });
+  const [atlasDockOpen, setAtlasDockOpen] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('jmc.atlas.layout') || '{}');
+      return typeof saved.dockOpen === 'boolean' ? saved.dockOpen : false;
+    } catch { return false; }
+  });
+  const [atlasDockTab, setAtlasDockTab] = useState<BottomDockTab>('trace');
+  useEffect(() => {
+    try {
+      localStorage.setItem('jmc.atlas.layout', JSON.stringify({
+        browserOpen: atlasBrowserOpen,
+        inspectorOpen: atlasInspectorOpen,
+        dockOpen: atlasDockOpen,
+      }));
+    } catch {}
+  }, [atlasBrowserOpen, atlasInspectorOpen, atlasDockOpen]);
   const [inputClipping, setInputClipping] = useState<boolean>(false);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
 
@@ -2178,6 +2210,12 @@ export default function App() {
           {([{id:'record',label:'Grabación',Icon:Video},{id:'mix',label:'Mezcla',Icon:SlidersHorizontal},{id:'edit',label:'Edición',Icon:AudioLines}] as const).map(({id,label,Icon})=><button key={id} type="button" aria-pressed={workspace===id} onClick={()=>switchWorkspace(id)}><Icon size={16} aria-hidden="true"/>{label}</button>)}
           {(['smart','export'] as const).map((id,i)=><button key={id} type="button" aria-pressed={workspace===id} disabled={status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>switchWorkspace(id)}><AudioLines size={16} aria-hidden="true"/>{i===0?'Smart Session':'Exportación'}</button>)}
         </div>
+        <div className="flex items-center gap-1" aria-label="Distribución ATLAS Workspace">
+          <button type="button" data-testid="toggle-atlas-browser" aria-pressed={atlasBrowserOpen} onClick={()=>setAtlasBrowserOpen(v=>!v)} title="Mostrar/ocultar JMC Browser izquierdo" className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${atlasBrowserOpen?'bg-jmc-accent/20 border-jmc-accent text-jmc-accent':'bg-zinc-900 border-zinc-700 text-zinc-400'}`}>◧ Browser</button>
+          <button type="button" data-testid="toggle-atlas-dock" aria-pressed={atlasDockOpen} onClick={()=>setAtlasDockOpen(v=>!v)} title="Mostrar/ocultar Dock Inferior (SIGNAL TRACE / MIDI)" className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${atlasDockOpen?'bg-jmc-accent/20 border-jmc-accent text-jmc-accent':'bg-zinc-900 border-zinc-700 text-zinc-400'}`}>◫ Dock</button>
+          <button type="button" data-testid="toggle-atlas-inspector" aria-pressed={atlasInspectorOpen} onClick={()=>setAtlasInspectorOpen(v=>!v)} title="Mostrar/ocultar Smart Inspector derecho" className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${atlasInspectorOpen?'bg-jmc-accent/20 border-jmc-accent text-jmc-accent':'bg-zinc-900 border-zinc-700 text-zinc-400'}`}>◨ Inspector</button>
+          <button type="button" data-testid="reset-atlas-layout" onClick={()=>{setAtlasBrowserOpen(true);setAtlasInspectorOpen(true);setAtlasDockOpen(false);}} title="Restaurar distribución predeterminada" className="px-1.5 py-0.5 rounded text-[11px] bg-zinc-900 border border-zinc-700 text-zinc-400 hover:text-white">↺</button>
+        </div>
         <div className="jmc-session-label" title={currentProjectName}><span className="jmc-status-dot"/>{currentProjectName}<span className="jmc-track-count">{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</span></div>
         <details className="reset-preferences"><summary>Configuración</summary><div className="reset-preferences-panel"><span className="jmc-rec-position" title="La siguiente toma empieza en el cursor; Inicio/0 vuelve al comienzo">{status==='recording'||status==='counting_in'?'Toma desde':'REC desde'} <b>{formatTimecode(status==='recording'||status==='counting_in'?recordFromRef.current:currentTimeSec)}</b></span><label className="jmc-theme-picker"><Palette size={15} aria-hidden="true"/><span>Tema</span><select aria-label="Tema visual" value={theme} onChange={e=>setTheme(e.target.value as typeof theme)}><option value="atlas">ATLAS Graphite Violet</option><option value="graphite">Graphite</option><option value="warm">Amber</option><option value="violet">Violet</option><option value="ocean">Ocean</option><option value="forest">Forest</option><option value="rose">Rose</option><option value="obsidian">Obsidian</option><option value="midnight">Midnight</option><option value="copper">Copper</option><option value="aurora">Aurora</option><option value="neon">Neon</option><option value="slate">Slate</option><option value="ruby">Ruby</option><option value="lavender">Lavender</option><option value="sand">Sandstone</option></select></label>
         <label className="atlas-start-pref">Al iniciar<select value={startWorkspace} onChange={e=>setStartWorkspace(e.target.value==='home'?'home':'record')}><option value="home">Inicio</option><option value="record">Grabación</option></select></label>
@@ -2191,9 +2229,62 @@ export default function App() {
 
       <RecoveryPanel session={recoverySession} tracks={tracks} status={status} busy={projectsBusy} onRestore={record=>handleLoadProject(record.id,record)}/>
       </div>
-      <div className="jmc-workarea">
+      <div className="jmc-workarea flex flex-1 min-h-0 overflow-hidden" data-testid="atlas-workspace-shell">
+      <AtlasBrowserDock
+        open={atlasBrowserOpen}
+        onToggleOpen={() => setAtlasBrowserOpen((v) => !v)}
+        tracks={activeTracks}
+        selectedTrackId={selectedTrackId}
+        onSelectTrack={(id) => {
+          setSelectedTrackId(id);
+          const tr = activeTracks.find((t) => t.id === id);
+          if (tr && !tr.audioOnly) handleSelectArm(id);
+        }}
+        template={template}
+        aspectRatio={aspectRatio}
+        onChangeTemplate={setTemplate}
+        onChangeAspectRatio={setAspectRatio}
+        onCreateInstrumentTrack={() => {
+          const nextId = tracks.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+          const vstiCount = tracks.filter((t) => t.isInstrumentTrack).length + 1;
+          const name = `Instrumento ${vstiCount}`;
+          setTracks((prev) => [
+            ...prev,
+            {
+              id: nextId,
+              name,
+              accentColor: '#c084fc',
+              mirrored: false,
+              fitMode: 'cover',
+              zoom: 1,
+              blob: null,
+              videoUrl: null,
+              audioBuffer: null,
+              durationSec: 4,
+              trimStartSec: 0,
+              startSec: 0,
+              source: 'recorded',
+              audioOnly: true,
+              isInstrumentTrack: true,
+              midiClip: { name, ppq: 480, notes: [], controls: [] },
+              mix: { ...createDefaultMixSettings(), monitorMode: 'on', inputMonitorEnabled: true, midiInputDeviceId: 'all', midiInputChannel: 0 },
+            },
+          ]);
+          setSelectedTrackId(nextId);
+          setBannerNotice(`Pista instrumental "${name}" creada con monitoreo IN activo.`);
+        }}
+        onOpenSmartSession={() => switchWorkspace('smart')}
+        onOpenProjects={() => {
+          setProjectsStatusMsg(null);
+          void refreshSavedProjects();
+          setProjectsModalOpen(true);
+        }}
+        onOpenPianoRoll={(tid) => setPianoRollTrackId(tid)}
+      />
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+      <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
       {workspace==='home'&&<section className="atlas-home" aria-labelledby="atlas-home-title">
-        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="84" height="84"/><div><small>ATLAS · SIGNAL LIVE / 3.2.4 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Tu estudio multipista de audio y video. Graba, edita, mezcla y exporta.</p></div></header>
+        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="84" height="84"/><div><small>ATLAS · PROJECT REVOLUTION / 3.3.0 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Estación audiovisual modular: MIDI nativo multipista, VSTi en tiempo real, mezcla profesional y video.</p></div></header>
         <div className="atlas-home-actions"><button onClick={()=>switchWorkspace('record')}><Video size={24}/><strong>Continuar en Grabación</strong><span>Conserva la sesión actual</span></button><button disabled={projectsBusy||status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>setProjectsModalOpen(true)}><strong>Biblioteca de proyectos</strong><span>Abrir, guardar o crear sesiones</span></button><button onClick={()=>switchWorkspace('smart')}><AudioLines size={24}/><strong>Smart Session</strong><span>Importar canción, MIDI o stems</span></button><button onClick={()=>switchWorkspace('mix')}><SlidersHorizontal size={24}/><strong>Mezcla</strong><span>Consola y efectos</span></button></div>
         <div className="atlas-home-panels"><section><h2>Sesiones recientes</h2>{savedProjects.length===0?<p>No hay sesiones guardadas.</p>:<ul>{[...savedProjects].sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,5).map(p=><li key={p.id}><strong>{p.name}</strong><small>{p.recordedCount}/{p.template} tomas · {p.aspectRatio} · {p.bpm} BPM · {new Date(p.updatedAt).toLocaleDateString('es-CO')}</small></li>)}</ul>}<button disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>Gestionar sesiones</button></section><section><h2>Sesión actual</h2><strong>{currentProjectName}</strong><p>{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</p><p>Tempo: {metronome.bpm} BPM · {aspectRatio}</p><button onClick={()=>setHardwareModalOpen(true)}>Dispositivos</button></section></div>
       </section>}
@@ -2664,6 +2755,75 @@ export default function App() {
         onDownloadIndividualTrack={handleDownloadIndividualTrack}
         onDownloadAllIndividual={handleDownloadAllIndividual}
       />
+      </div>
+      {workspace !== 'mix' && (
+        <AtlasBottomDock
+          open={atlasDockOpen}
+          activeTab={atlasDockTab}
+          onToggleOpen={() => setAtlasDockOpen((v) => !v)}
+          onSelectTab={setAtlasDockTab}
+          tracks={activeTracks}
+          selectedTrack={activeTracks.find((t) => t.id === selectedTrackId) ?? activeTracks[0]}
+          onOpenPianoRoll={(tid) => setPianoRollTrackId(tid)}
+          onOpenFullMixer={() => switchWorkspace('mix')}
+          onCreateInstrumentTrack={() => {
+            const nextId = tracks.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+            const vstiCount = tracks.filter((t) => t.isInstrumentTrack).length + 1;
+            const name = `Instrumento ${vstiCount}`;
+            setTracks((prev) => [
+              ...prev,
+              {
+                id: nextId,
+                name,
+                accentColor: '#c084fc',
+                mirrored: false,
+                fitMode: 'cover',
+                zoom: 1,
+                blob: null,
+                videoUrl: null,
+                audioBuffer: null,
+                durationSec: 4,
+                trimStartSec: 0,
+                startSec: 0,
+                source: 'recorded',
+                audioOnly: true,
+                isInstrumentTrack: true,
+                midiClip: { name, ppq: 480, notes: [], controls: [] },
+                mix: { ...createDefaultMixSettings(), monitorMode: 'on', inputMonitorEnabled: true, midiInputDeviceId: 'all', midiInputChannel: 0 },
+              },
+            ]);
+            setSelectedTrackId(nextId);
+          }}
+        />
+      )}
+      </div>
+      {workspace !== 'mix' && (
+        <AtlasSmartInspector
+          open={atlasInspectorOpen}
+          onToggleOpen={() => setAtlasInspectorOpen((v) => !v)}
+          track={activeTracks.find((t) => t.id === selectedTrackId) ?? activeTracks[0]}
+          master={master}
+          onUpdateTrackMix={handleUpdateTrackMix}
+          onUpdateMaster={(patch) => setMaster((prev) => ({ ...prev, ...patch }))}
+          onOpenPianoRoll={(tid) => setPianoRollTrackId(tid)}
+          onOpenVstiGui={(tid) => {
+            const tr = tracks.find((t) => t.id === tid);
+            const vsti = tr?.mix.vstiInstrument;
+            if (!vsti?.pluginPath) return;
+            fetch('/api/vst/gui/open', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
+              body: JSON.stringify({
+                instanceId: vsti.instanceId,
+                pluginPath: vsti.pluginPath,
+                title: `${vsti.pluginName} · ${tr?.name ?? ''}`,
+                params: vsti.parameters ?? {},
+              }),
+            }).catch(() => {});
+          }}
+          buildLabel={`ATLAS 3.3.0 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
+        />
+      )}
       </div>
     </div>
   );
