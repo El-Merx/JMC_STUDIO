@@ -1,0 +1,360 @@
+// JMC SIGNAL CORE engine: device discovery + multichannel capture-to-disk with a lock-free ring.
+//   jmc-signal-engine devices
+//   jmc-signal-engine record --backend synthetic|wasapi-shared|wasapi-exclusive|asio --out-dir D [--arm 0,1,..] [--duration S] ...
+//   jmc-signal-engine version
+// The "synthetic" backend is an honest test source (unique sine per channel) that exercises the same ring/writer path
+// as hardware; it is never reported as a physical device.
+#include "capture.h"
+#include "ring.h"
+#include "wavstream.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <sstream>
+#include <thread>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <fstream>
+#endif
+
+using jmc::JsonValue;
+using namespace jmcsig;
+
+static std::map<std::string, std::string> g_args;
+static void parseArgs(int argc, char** argv, int from) {
+    for (int i = from; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a.rfind("--", 0) != 0) continue;
+        std::string k = a.substr(2);
+        auto eq = k.find('=');
+        if (eq != std::string::npos) g_args[k.substr(0, eq)] = k.substr(eq + 1);
+        else if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) g_args[k] = argv[++i];
+        else g_args[k] = "1";
+    }
+}
+static std::string arg(const std::string& k, const std::string& d = "") { auto it = g_args.find(k); return it == g_args.end() ? d : it->second; }
+static double argNum(const std::string& k, double d) { auto it = g_args.find(k); return it == g_args.end() ? d : std::atof(it->second.c_str()); }
+
+static void emitLine(JsonValue v) {
+    std::string s = v.dump();
+    std::fwrite(s.data(), 1, s.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+static int fail(const std::string& e, int code = 1) {
+    JsonValue o = JsonValue::makeObject();
+    o.set("ok", JsonValue::makeBool(false));
+    o.set("error", JsonValue::makeString(e));
+    emitLine(std::move(o));
+    return code;
+}
+
+// ---------------------------------------------------------------- synthetic source
+class SyntheticCapture : public ICapture {
+public:
+    bool open(const CaptureConfig& cfg, std::string&) override {
+        cfg_ = cfg;
+        if (cfg_.channels == 0) cfg_.channels = 18;  // UMC1820-shaped virtual interface
+        return true;
+    }
+    bool start(CaptureCallback cb, std::string&) override {
+        running_ = true;
+        thread_ = std::thread([this, cb] {
+            const size_t block = cfg_.bufferFrames ? cfg_.bufferFrames : 256;
+            std::vector<float> buf(block * cfg_.channels);
+            uint64_t n = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            while (running_) {
+                for (size_t i = 0; i < block; ++i)
+                    for (uint32_t c = 0; c < cfg_.channels; ++c)
+                        buf[i * cfg_.channels + c] = static_cast<float>((0.1 + 0.04 * c) * std::sin(2.0 * M_PI * frequency(c) * static_cast<double>(n + i) / cfg_.sampleRate));
+                cb(buf.data(), block, cfg_.channels);
+                n += block;
+                if (realtime) {
+                    auto due = t0 + std::chrono::microseconds(static_cast<long long>(1e6 * static_cast<double>(n) / cfg_.sampleRate));
+                    std::this_thread::sleep_until(due);
+                } else if ((n / block) % 64 == 0) {
+                    std::this_thread::yield();
+                }
+            }
+        });
+        return true;
+    }
+    void stop() override {
+        running_ = false;
+        if (thread_.joinable()) thread_.join();
+    }
+    uint32_t sampleRate() const override { return cfg_.sampleRate; }
+    uint32_t channels() const override { return cfg_.channels; }
+    uint32_t latencyFrames() const override { return cfg_.bufferFrames; }
+    std::string backendName() const override { return "synthetic"; }
+    static double frequency(uint32_t c) { return 110.0 * (c + 1); }
+    bool realtime = false;
+
+private:
+    CaptureConfig cfg_;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+};
+
+// ---------------------------------------------------------------- devices
+#if !defined(_WIN32)
+static void enumerateLinuxDevices(JsonValue& root) {
+    JsonValue arr = JsonValue::makeArray();
+    std::ifstream cards("/proc/asound/cards");
+    std::string line;
+    while (std::getline(cards, line)) {
+        // " 0 [PCH            ]: HDA-Intel - HDA Intel PCH"
+        if (line.size() > 2 && std::isdigit(static_cast<unsigned char>(line[1])) ) {
+            JsonValue d = JsonValue::makeObject();
+            d.set("backend", JsonValue::makeString("alsa"));
+            d.set("name", JsonValue::makeString(line));
+            d.set("physical", JsonValue::makeBool(true));
+            arr.push(std::move(d));
+        }
+    }
+    JsonValue v = JsonValue::makeObject();
+    v.set("backend", JsonValue::makeString("synthetic"));
+    v.set("name", JsonValue::makeString("JMC Virtual 18-channel test interface (simulated, not hardware)"));
+    v.set("physical", JsonValue::makeBool(false));
+    v.set("inputChannels", JsonValue::makeInt(18));
+    arr.push(std::move(v));
+    root.set("devices", std::move(arr));
+}
+#endif
+
+static int cmdDevices() {
+    JsonValue o = JsonValue::makeObject();
+    o.set("ok", JsonValue::makeBool(true));
+#if defined(_WIN32)
+    o.set("platform", JsonValue::makeString("windows"));
+    enumerateWindowsDevices(o);
+#else
+    o.set("platform", JsonValue::makeString("linux"));
+    enumerateLinuxDevices(o);
+#endif
+    emitLine(std::move(o));
+    return 0;
+}
+
+// ---------------------------------------------------------------- record
+static std::vector<uint32_t> parseList(const std::string& s) {
+    std::vector<uint32_t> out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) if (!tok.empty()) out.push_back(static_cast<uint32_t>(std::strtoul(tok.c_str(), nullptr, 10)));
+    return out;
+}
+
+static int cmdRecord() {
+    std::string backend = arg("backend", "synthetic");
+    std::string outDir = arg("out-dir");
+    if (outDir.empty()) return fail("--out-dir requerido");
+    std::string prefix = arg("prefix", "take");
+    bool pcm24 = arg("format", "float32") == "pcm24";
+
+    CaptureConfig cfg;
+    cfg.deviceId = arg("device");
+    cfg.sampleRate = static_cast<uint32_t>(argNum("rate", 48000));
+    cfg.channels = static_cast<uint32_t>(argNum("device-channels", backend == "synthetic" ? 18 : 0));
+    cfg.bufferFrames = static_cast<uint32_t>(argNum("block", 256));
+    cfg.exclusive = backend == "wasapi-exclusive";
+
+    std::unique_ptr<ICapture> cap;
+    SyntheticCapture* synth = nullptr;
+    if (backend == "synthetic") {
+        auto s = std::make_unique<SyntheticCapture>();
+        s->realtime = arg("realtime") == "1";
+        synth = s.get();
+        cap = std::move(s);
+    }
+#if defined(_WIN32)
+    else if (backend == "wasapi-shared" || backend == "wasapi-exclusive") cap = makeWasapiCapture();
+    else if (backend == "asio") cap = makeAsioCapture();
+#endif
+    if (!cap) return fail("backend no disponible en esta plataforma: " + backend);
+    (void)synth;
+    std::string err;
+    if (!cap->open(cfg, err)) return fail(err);
+
+    std::vector<uint32_t> arm = parseList(arg("arm"));
+    if (arm.empty()) for (uint32_t c = 0; c < cap->channels(); ++c) arm.push_back(c);
+    for (uint32_t c : arm) if (c >= cap->channels()) return fail("canal armado fuera de rango: " + std::to_string(c));
+
+    std::string mk;
+#if defined(_WIN32)
+    mk = "mkdir \"" + outDir + "\" 2>nul";
+#else
+    mk = "mkdir -p '" + outDir + "'";
+#endif
+    if (std::system(mk.c_str()) != 0) { /* may already exist */ }
+
+    const size_t A = arm.size();
+    std::vector<WavStreamWriter> writers(A);
+    std::vector<std::string> paths(A);
+    for (size_t i = 0; i < A; ++i) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "%s_ch%02u.wav", prefix.c_str(), arm[i] + 1);
+        paths[i] = outDir + "/" + name;
+        if (!writers[i].open(paths[i], cap->sampleRate(), pcm24)) return fail("no se pudo crear " + paths[i]);
+    }
+
+    SpscRing ring(static_cast<size_t>(argNum("ring-sec", 2.0) * cap->sampleRate()), A);
+    std::atomic<uint64_t> overrunFrames{0}, capturedFrames{0};
+    std::vector<float> scratch(65536 * A);
+    std::atomic<bool> stopWriter{false};
+    std::vector<double> peaks(A, 0.0), sumSq(A, 0.0);
+    std::atomic<uint64_t> writtenFrames{0};
+    const long long stallMs = static_cast<long long>(argNum("stall-ms", 0));
+    const double stallAtSec = argNum("stall-at-sec", 0.5);
+
+    std::thread writer([&] {
+        std::vector<float> in(4096 * A), mono(4096);
+        bool stalled = false;
+        while (true) {
+            size_t n = ring.read(in.data(), 4096);
+            if (n == 0) {
+                if (stopWriter.load() && ring.readableFrames() == 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            if (stallMs > 0 && !stalled && static_cast<double>(writtenFrames.load()) / cap->sampleRate() >= stallAtSec) {
+                stalled = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(stallMs));
+            }
+            for (size_t c = 0; c < A; ++c) {
+                for (size_t i = 0; i < n; ++i) {
+                    float v = in[i * A + c];
+                    mono[i] = v;
+                    double a = std::fabs(static_cast<double>(v));
+                    if (a > peaks[c]) peaks[c] = a;
+                    sumSq[c] += static_cast<double>(v) * v;
+                }
+                writers[c].write(mono.data(), n);
+            }
+            writtenFrames += n;
+        }
+    });
+
+    const uint32_t devCh = cap->channels();
+    auto cb = [&](const float* in, size_t frames, size_t channels) {
+        // real-time thread: only copies + lock-free push; no allocation, no locks
+        size_t done = 0;
+        while (done < frames) {
+            size_t take = std::min<size_t>(frames - done, 65536);
+            for (size_t i = 0; i < take; ++i)
+                for (size_t c = 0; c < A; ++c) scratch[i * A + c] = in[(done + i) * channels + arm[c]];
+            size_t w = ring.write(scratch.data(), take);
+            if (w < take) overrunFrames += take - w;
+            done += take;
+        }
+        capturedFrames += frames;
+    };
+    (void)devCh;
+    if (!cap->start(cb, err)) { stopWriter = true; writer.join(); return fail(err); }
+
+    JsonValue st = JsonValue::makeObject();
+    st.set("ok", JsonValue::makeBool(true));
+    st.set("event", JsonValue::makeString("started"));
+    st.set("backend", JsonValue::makeString(cap->backendName()));
+    st.set("sampleRate", JsonValue::makeInt(cap->sampleRate()));
+    st.set("deviceChannels", JsonValue::makeInt(cap->channels()));
+    st.set("armedChannels", JsonValue::makeInt(static_cast<int64_t>(A)));
+    st.set("latencyFrames", JsonValue::makeInt(cap->latencyFrames()));
+    emitLine(std::move(st));
+
+    std::atomic<bool> stopRequested{false};
+    std::thread stdinWatcher([&] {
+        char line[64];
+        while (std::fgets(line, sizeof(line), stdin)) {
+            if (std::strncmp(line, "stop", 4) == 0) break;
+        }
+        stopRequested = true;
+    });
+    stdinWatcher.detach();
+
+    const double duration = argNum("duration", 0);
+    auto t0 = std::chrono::steady_clock::now();
+    auto lastProgress = t0;
+    while (!stopRequested) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto now = std::chrono::steady_clock::now();
+        double el = std::chrono::duration<double>(now - t0).count();
+        if (duration > 0 && static_cast<double>(capturedFrames.load()) / cap->sampleRate() >= duration) break;
+        if (arg("progress", "1") == "1" && now - lastProgress > std::chrono::milliseconds(500)) {
+            lastProgress = now;
+            JsonValue p = JsonValue::makeObject();
+            p.set("event", JsonValue::makeString("progress"));
+            p.set("elapsedSec", JsonValue::makeNumber(el));
+            p.set("capturedFrames", JsonValue::makeInt(static_cast<int64_t>(capturedFrames.load())));
+            p.set("overrunFrames", JsonValue::makeInt(static_cast<int64_t>(overrunFrames.load())));
+            p.set("ringFill", JsonValue::makeNumber(static_cast<double>(ring.readableFrames()) / static_cast<double>(ring.capacityFrames())));
+            emitLine(std::move(p));
+        }
+    }
+    cap->stop();
+    stopWriter = true;
+    writer.join();
+
+    JsonValue files = JsonValue::makeArray();
+    bool allOk = true;
+    for (size_t i = 0; i < A; ++i) {
+        uint64_t fr = writers[i].frames();
+        allOk = writers[i].close() && allOk;
+        JsonValue f = JsonValue::makeObject();
+        f.set("channel", JsonValue::makeInt(arm[i]));
+        f.set("path", JsonValue::makeString(paths[i]));
+        f.set("frames", JsonValue::makeInt(static_cast<int64_t>(fr)));
+        f.set("peak", JsonValue::makeNumber(peaks[i]));
+        f.set("rms", JsonValue::makeNumber(fr ? std::sqrt(sumSq[i] / static_cast<double>(fr)) : 0.0));
+        files.push(std::move(f));
+    }
+    JsonValue o = JsonValue::makeObject();
+    o.set("ok", JsonValue::makeBool(allOk));
+    o.set("event", JsonValue::makeString("done"));
+    o.set("backend", JsonValue::makeString(cap->backendName()));
+    o.set("sampleRate", JsonValue::makeInt(cap->sampleRate()));
+    o.set("capturedFrames", JsonValue::makeInt(static_cast<int64_t>(capturedFrames.load())));
+    o.set("writtenFrames", JsonValue::makeInt(static_cast<int64_t>(writtenFrames.load())));
+    o.set("overrunFrames", JsonValue::makeInt(static_cast<int64_t>(overrunFrames.load())));
+    o.set("deviceXruns", JsonValue::makeInt(static_cast<int64_t>(cap->deviceXruns.load())));
+    o.set("format", JsonValue::makeString(pcm24 ? "pcm24" : "float32"));
+    o.set("files", std::move(files));
+    emitLine(std::move(o));
+    std::fflush(stdout);
+    std::_Exit(allOk ? 0 : 2);  // stdin watcher thread may still be blocked in fgets
+}
+
+int main(int argc, char** argv) {
+#if defined(_WIN32)
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    if (argc < 2) return fail("uso: jmc-signal-engine <devices|record|version>");
+    std::string cmd = argv[1];
+    parseArgs(argc, argv, 2);
+    if (cmd == "devices") return cmdDevices();
+    if (cmd == "record") return cmdRecord();
+    if (cmd == "version") {
+        JsonValue o = JsonValue::makeObject();
+        o.set("ok", JsonValue::makeBool(true));
+        o.set("name", JsonValue::makeString("jmc-signal-engine"));
+        o.set("version", JsonValue::makeString("3.2.0"));
+#if defined(_WIN32)
+        o.set("platform", JsonValue::makeString("windows"));
+        o.set("backends", JsonValue::makeString("wasapi-shared,wasapi-exclusive,asio,synthetic"));
+#else
+        o.set("platform", JsonValue::makeString("linux"));
+        o.set("backends", JsonValue::makeString("synthetic"));
+#endif
+        emitLine(std::move(o));
+        return 0;
+    }
+    return fail("comando desconocido: " + cmd);
+}
