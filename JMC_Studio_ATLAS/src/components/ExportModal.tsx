@@ -1,4 +1,5 @@
 import {exportRange,type ExportScope} from '../utils/avRange';
+import { exportClipsToSmf } from '../utils/midiNative';
 import { useEffect,useMemo, useState } from 'react';
 import {remainingSeconds,formatElapsed,type RenderTiming} from '../utils/sessionPlayback';
 import { CheckCircle2, Download, Film, Loader2, Sparkles, X } from 'lucide-react';
@@ -625,6 +626,34 @@ export function ExportModal({
                   </span>
                 </button>
                 <button type="button" disabled={!recordedTracks.length} onClick={()=>onWav(scope)} className="px-3 py-2 rounded border border-[#4a5361]">Guardar mezcla WAV</button>
+                {activeTracks.some((t) => (t.midiClip?.notes?.length ?? 0) > 0) && (
+                  <button
+                    type="button"
+                    data-testid="export-session-midi-btn"
+                    onClick={() => {
+                      const midiTracks = activeTracks
+                        .filter((t) => (t.midiClip?.notes?.length ?? 0) > 0)
+                        .map((t) => ({
+                          name: t.name,
+                          channel: t.midiClip!.isPercussion ? 9 : Math.max(0, (t.mix.midiInputChannel ?? 1) - 1),
+                          clip: t.midiClip!,
+                        }));
+                      const bytes = exportClipsToSmf(midiTracks, { bpm: 120 });
+                      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = 'JMC_Studio_ATLAS_Session.mid';
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      setTimeout(() => URL.revokeObjectURL(url), 30000);
+                    }}
+                    className="px-3 py-2 rounded border border-purple-500/50 bg-purple-950/40 hover:bg-purple-900/50 text-purple-200 text-xs font-semibold"
+                  >
+                    Exportar MIDI (.mid)
+                  </button>
+                )}
                 {lastExportReady && (
                   <button
                     type="button"

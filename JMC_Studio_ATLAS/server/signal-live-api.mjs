@@ -98,6 +98,21 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
         return sendJson(res, 200, engine.stopMidiRecording(body.trackIds ?? null));
       }
 
+      if (p === '/api/live/midi/playback/set' && req.method === 'POST') {
+        const body = await readJson(req, 4 * 1024 * 1024);
+        return sendJson(res, 200, engine.setMidiClipPlayback(body.trackId, body));
+      }
+
+      if (p === '/api/live/midi/playback/seek' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.seekMidiClipPlayback(body.trackId, body.targetSec));
+      }
+
+      if (p === '/api/live/midi/playback/stop' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.stopMidiClipPlayback(body.trackId ?? null));
+      }
+
       return false;
     } catch (e) {
       return sendJson(res, e.statusCode || 500, { ok: false, message: e instanceof Error ? e.message : String(e) });

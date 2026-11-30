@@ -342,6 +342,12 @@ export function createSignalLiveEngine() {
       recordStartMs: prev?.recordStartMs ?? 0,
       recordedNotes: prev?.recordedNotes ?? [],
       recordedControls: prev?.recordedControls ?? [],
+      playbackClip: prev?.playbackClip ?? null,
+      playbackPlaying: prev?.playbackPlaying ?? false,
+      playbackCursorSec: prev?.playbackCursorSec ?? 0,
+      loopStartSec: prev?.loopStartSec ?? null,
+      loopEndSec: prev?.loopEndSec ?? null,
+      playbackActivePitches: prev?.playbackActivePitches ?? new Map(), // `${ch}:${pitch}` -> { pitch, channel, endSec }
     };
     midiRoutes.set(key, route);
     return {
@@ -374,6 +380,102 @@ export function createSignalLiveEngine() {
     const evCh = Number(ev.channel ?? 0); // 0..15
     if (route.channel > 0 && evCh + 1 !== route.channel) return false;
     return true;
+  }
+
+  function queueControlToRoute(route, ev, sampleOffset = 0) {
+    const ch = Number(ev.channel ?? 0);
+    if (ev.type === 'cc' && ev.controller != null) {
+      const ctrlNum = Math.max(0, Math.min(127, Math.round(Number(ev.controller))));
+      if (ctrlNum === 64) route.sustainDown = Number(ev.value) >= 64;
+      const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
+      route.pendingEvents.push({ type: 'cc', kind: 2, pitch: ((ch & 0x0f) << 16) | ctrlNum, velocity: normVal, sampleOffset });
+    } else if (ev.type === 'pitch_bend') {
+      const raw = Number(ev.value) || 0;
+      const normVal = Math.max(0, Math.min(1, (raw + 8192) / 16383));
+      route.pendingEvents.push({ type: 'pitch_bend', kind: 2, pitch: ((ch & 0x0f) << 16) | 129, velocity: normVal, sampleOffset });
+    } else if (ev.type === 'channel_pressure') {
+      const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
+      route.pendingEvents.push({ type: 'channel_pressure', kind: 2, pitch: ((ch & 0x0f) << 16) | 128, velocity: normVal, sampleOffset });
+    }
+  }
+
+  function releasePlaybackNotes(route) {
+    let released = 0;
+    for (const active of route.playbackActivePitches.values()) {
+      route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: 0 });
+      released++;
+    }
+    route.playbackActivePitches.clear();
+    if (route.sustainDown) {
+      route.pendingEvents.push({ type: 'cc', kind: 2, pitch: 64, velocity: 0, sampleOffset: 0 });
+      route.sustainDown = false;
+    }
+    return released;
+  }
+
+  function chaseControlsAt(route, targetSec) {
+    const controls = route.playbackClip?.controls;
+    if (!Array.isArray(controls) || controls.length === 0) return;
+    const latestCc = new Map();
+    const latestPb = new Map();
+    for (const c of controls) {
+      if (c.timeSec > targetSec) continue;
+      const ch = Number(c.channel ?? 0);
+      if (c.type === 'cc' && c.controller != null) {
+        latestCc.set(`${ch}:${c.controller}`, c);
+      } else if (c.type === 'pitch_bend') {
+        latestPb.set(ch, c);
+      }
+    }
+    for (const ev of latestCc.values()) queueControlToRoute(route, ev, 0);
+    for (const ev of latestPb.values()) queueControlToRoute(route, ev, 0);
+  }
+
+  function setMidiClipPlayback(trackId, { clip, startSec = 0, playing = true, loopStartSec = null, loopEndSec = null } = {}) {
+    const key = String(trackId);
+    const route = midiRoutes.get(key);
+    if (!route) throw new Error(`No existe ruta MIDI configurada para pista ${trackId}.`);
+    releasePlaybackNotes(route);
+    route.playbackClip = clip
+      ? {
+          notes: [...(clip.notes ?? [])].sort((a, b) => a.startSec - b.startSec),
+          controls: [...(clip.controls ?? [])].sort((a, b) => a.timeSec - b.timeSec),
+        }
+      : null;
+    route.playbackCursorSec = Math.max(0, Number(startSec) || 0);
+    route.playbackPlaying = Boolean(playing && route.playbackClip);
+    route.loopStartSec = loopStartSec != null ? Math.max(0, Number(loopStartSec)) : null;
+    route.loopEndSec = loopEndSec != null ? Math.max(0, Number(loopEndSec)) : null;
+    if (route.playbackPlaying) {
+      chaseControlsAt(route, route.playbackCursorSec);
+    }
+    return {
+      ok: true,
+      trackId,
+      playing: route.playbackPlaying,
+      cursorSec: route.playbackCursorSec,
+      noteCount: route.playbackClip?.notes?.length ?? 0,
+      controlCount: route.playbackClip?.controls?.length ?? 0,
+    };
+  }
+
+  function seekMidiClipPlayback(trackId, targetSec = 0) {
+    const route = midiRoutes.get(String(trackId));
+    if (!route) throw new Error(`No existe ruta MIDI configurada para pista ${trackId}.`);
+    const released = releasePlaybackNotes(route);
+    route.playbackCursorSec = Math.max(0, Number(targetSec) || 0);
+    if (route.playbackClip) chaseControlsAt(route, route.playbackCursorSec);
+    return { ok: true, trackId, cursorSec: route.playbackCursorSec, releasedNotes: released };
+  }
+
+  function stopMidiClipPlayback(trackId = null) {
+    let released = 0;
+    for (const route of midiRoutes.values()) {
+      if (trackId != null && String(route.trackId) !== String(trackId)) continue;
+      route.playbackPlaying = false;
+      released += releasePlaybackNotes(route);
+    }
+    return { ok: true, releasedNotes: released };
   }
 
   function ingestMidiEvent(ev) {
@@ -413,22 +515,7 @@ export function createSignalLiveEngine() {
         }
         route.pendingEvents.push({ type: 'noteOff', pitch, velocity: 0, sampleOffset });
       } else if (ev.type === 'cc' || ev.type === 'pitch_bend' || ev.type === 'program_change' || ev.type === 'channel_pressure') {
-        if (ev.type === 'cc' && Number(ev.controller) === 64) {
-          route.sustainDown = Number(ev.value) >= 64;
-        }
-        // Forward expressive controllers to VSTi via IMidiMapping (wire kind = 2)
-        if (ev.type === 'cc' && ev.controller != null) {
-          const ctrlNum = Math.max(0, Math.min(127, Math.round(Number(ev.controller))));
-          const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
-          route.pendingEvents.push({ type: 'cc', kind: 2, pitch: ((ch & 0x0f) << 16) | ctrlNum, velocity: normVal, sampleOffset });
-        } else if (ev.type === 'pitch_bend') {
-          const raw = Number(ev.value) || 0;
-          const normVal = Math.max(0, Math.min(1, (raw + 8192) / 16383));
-          route.pendingEvents.push({ type: 'pitch_bend', kind: 2, pitch: ((ch & 0x0f) << 16) | 129, velocity: normVal, sampleOffset });
-        } else if (ev.type === 'channel_pressure') {
-          const normVal = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value)));
-          route.pendingEvents.push({ type: 'channel_pressure', kind: 2, pitch: ((ch & 0x0f) << 16) | 128, velocity: normVal, sampleOffset });
-        }
+        queueControlToRoute(route, ev, sampleOffset);
         if (route.recording) {
           route.recordedControls.push({
             id: `mc-${route.trackId}-${route.recordedControls.length + 1}`,
@@ -446,9 +533,9 @@ export function createSignalLiveEngine() {
 
   /**
    * Render the next realtime audio block from a track's persistent VSTi worker,
-   * draining queued MIDI events with exact sampleOffset.
+   * draining queued MIDI events with exact sampleOffset and optional live parameter changes.
    */
-  async function renderMidiRouteBlock(trackId, frames = 256) {
+  async function renderMidiRouteBlock(trackId, frames = 256, { params } = {}) {
     const route = midiRoutes.get(String(trackId));
     if (!route?.stream) throw new Error(`No hay VSTi realtime activo en pista ${trackId}.`);
     const rawEvents = route.pendingEvents.splice(0, route.pendingEvents.length);
@@ -461,7 +548,7 @@ export function createSignalLiveEngine() {
     }));
     const silent = new Float32Array(frames);
     const t0 = performance.now();
-    const res = await route.stream.process(silent, silent, { events });
+    const res = await route.stream.process(silent, silent, { events, params: params || undefined });
     const elapsedMs = performance.now() - t0;
     recordBlockLatency(elapsedMs, (frames / route.sampleRate) * 1000);
     let peak = 0;
@@ -470,6 +557,73 @@ export function createSignalLiveEngine() {
       if (a > peak) peak = a;
     }
     return { left: res.L, right: res.R, peak, eventsDispatched: events.length, elapsedMs };
+  }
+
+  /**
+   * Advance a track's editable MIDI clip sequencer by one audio block and render directly through its persistent VSTi (MIDI-05/MIDI-06).
+   */
+  async function advanceMidiPlaybackBlock(trackId, frames = 256, { params } = {}) {
+    const route = midiRoutes.get(String(trackId));
+    if (!route?.stream) throw new Error(`No hay VSTi realtime activo en pista ${trackId}.`);
+    const sr = route.sampleRate || 48000;
+    const blockDurSec = frames / sr;
+
+    if (route.playbackPlaying && route.playbackClip) {
+      let t0 = route.playbackCursorSec;
+      let t1 = t0 + blockDurSec;
+
+      // Handle loop wrap cleanly (release sounding notes before jumping back + chase CCs)
+      if (route.loopEndSec != null && route.loopStartSec != null && route.loopEndSec > route.loopStartSec && t0 >= route.loopEndSec) {
+        releasePlaybackNotes(route);
+        t0 = route.loopStartSec;
+        t1 = t0 + blockDurSec;
+        chaseControlsAt(route, t0);
+      }
+
+      // 1. Emit noteOff for active playback notes ending in [t0, t1)
+      for (const [pk, active] of [...route.playbackActivePitches.entries()]) {
+        if (active.endSec < t1) {
+          const off = Math.min(frames - 1, Math.max(0, Math.round((active.endSec - t0) * sr)));
+          route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: off });
+          route.playbackActivePitches.delete(pk);
+        }
+      }
+
+      // 2. Emit controls in [t0, t1)
+      for (const c of route.playbackClip.controls) {
+        if (c.timeSec >= t0 && c.timeSec < t1) {
+          const off = Math.min(frames - 1, Math.max(0, Math.round((c.timeSec - t0) * sr)));
+          queueControlToRoute(route, c, off);
+        }
+      }
+
+      // 3. Emit noteOn for clip notes starting in [t0, t1)
+      for (const n of route.playbackClip.notes) {
+        if (n.startSec >= t0 && n.startSec < t1) {
+          const off = Math.min(frames - 1, Math.max(0, Math.round((n.startSec - t0) * sr)));
+          const velNorm = Math.max(0.01, Math.min(1, (n.velocity ?? 100) / 127));
+          const ch = Number(n.channel ?? 0);
+          const pitch = Math.max(0, Math.min(127, Math.round(n.pitch)));
+          const endSec = n.startSec + Math.max(0.015, n.durationSec);
+          route.pendingEvents.push({ type: 'noteOn', pitch, velocity: velNorm, sampleOffset: off });
+          if (endSec < t1) {
+            const offEnd = Math.min(frames - 1, Math.max(off + 1, Math.round((endSec - t0) * sr)));
+            route.pendingEvents.push({ type: 'noteOff', pitch, velocity: 0, sampleOffset: offEnd });
+          } else {
+            route.playbackActivePitches.set(`${ch}:${pitch}`, { pitch, channel: ch, endSec });
+          }
+        }
+      }
+
+      route.playbackCursorSec = t1;
+    }
+
+    const rendered = await renderMidiRouteBlock(trackId, frames, { params });
+    return {
+      ...rendered,
+      cursorSec: route.playbackCursorSec,
+      activePlaybackNotes: route.playbackActivePitches.size,
+    };
   }
 
   function startMidiRecording(trackIds = null, startOffsetSec = 0) {
@@ -519,8 +673,9 @@ export function createSignalLiveEngine() {
         route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: 0 });
         cleared++;
       }
-      // Also send explicit noteOff for all 128 pitches only if needed, or held notes
       route.activeNotes.clear();
+      cleared += releasePlaybackNotes(route);
+      route.playbackPlaying = false;
       route.sustainDown = false;
     }
     return { ok: true, clearedNotes: cleared };
@@ -551,6 +706,10 @@ export function createSignalLiveEngine() {
     disconnectMidiPort,
     reconnectMidiPort,
     configureMidiRoute,
+    setMidiClipPlayback,
+    seekMidiClipPlayback,
+    stopMidiClipPlayback,
+    advanceMidiPlaybackBlock,
     ingestMidiEvent,
     renderMidiRouteBlock,
     startMidiRecording,

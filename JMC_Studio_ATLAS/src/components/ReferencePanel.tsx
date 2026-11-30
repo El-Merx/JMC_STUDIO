@@ -3,12 +3,19 @@ import * as React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import type { TrackState } from '../types/studio';
 import { wavBlob } from '../utils/reference';
+import { parseMidiFileToNativeTracks, type ParsedMidiTrack, type ParsedNativeMidiFile } from '../utils/midiNative';
 import { SmartEnginePanel } from './SmartEnginePanel';
+
+export interface NativeMidiTrackSelection {
+  parsedTrack: ParsedMidiTrack;
+  vstiPlugin?: { uid: string; name: string; path: string; vendor?: string; category?: string } | null;
+}
 
 interface Props {
  guide?: TrackState; rhythmGuide?: TrackState; backing:TrackState[]; free: number; time: number; bpm:number;
  onAnalyze:(progress:(s:string)=>void)=>Promise<string>; onScale:(factor:number)=>void; onClear:()=>void;
  onImport:(files:File[],guide:boolean,progress?:(s:string)=>void,neural?:boolean)=>Promise<string>;
+ onImportNativeMidi?: (parsed: ParsedNativeMidiFile, selections: NativeMidiTrackSelection[], adoptTempo: boolean) => Promise<string> | string;
  onGrid:(start:number,bpm:number,section:boolean)=>void;
  onClose:()=>void;
  onEdit:()=>void;
@@ -25,7 +32,7 @@ async function request(url:string,options:RequestInit={}){
  if(!res.ok){const body=await res.json().catch(()=>({}));throw Error(body.message||'Abre el estudio con el acceso directo de ATLAS para separar la canción.');}
  return res;
 }
-export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport,onGrid,onClose,onEdit,onAnalyze,onScale,onClear,onBusy,locked,onApplyMidiToSession,onApplyDenoisedToSession,onApplyStructureMarkers}:Props){
+export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport,onImportNativeMidi,onGrid,onClose,onEdit,onAnalyze,onScale,onClear,onBusy,locked,onApplyMidiToSession,onApplyDenoisedToSession,onApplyStructureMarkers}:Props){
  const gate=useRef(false);
  const [musicCancelable,setMusicCancelable]=useState(false);
  useEffect(()=>subscribeMusicCancellation(setMusicCancelable),[]);
@@ -38,6 +45,20 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
  const meterChanges=(tempoTrack?.referenceInfo?.grid?.meterBeats??[]).filter((m,i,a)=>i===0||m.numerator!==a[i-1].numerator||m.denominator!==a[i-1].denominator);
  const [busy,setBusy]=useState(false),[message,setMessage]=useState(''),[tempo,setTempo]=useState(String(tempoTrack?.referenceInfo?.grid?.bpm??bpm));
  const [start,setStart]=useState(time.toFixed(3));
+ // Native multitrack MIDI import state (MIDI-01..MIDI-03)
+ const [pendingMidiFile,setPendingMidiFile]=useState<File|null>(null);
+ const [parsedMidi,setParsedMidi]=useState<ParsedNativeMidiFile|null>(null);
+ const [selectedMidiTracks,setSelectedMidiTracks]=useState<Record<number,boolean>>({});
+ const [trackVstiMap,setTrackVstiMap]=useState<Record<number,string>>({});
+ const [adoptMidiTempo,setAdoptMidiTempo]=useState<boolean>(true);
+ const [vstiCatalog,setVstiCatalog]=useState<{uid:string;name:string;path:string;vendor?:string;category?:string}[]>([]);
+ useEffect(()=>{
+  fetch('/api/vst/catalog',{headers}).then(r=>r.ok?r.json():null).then(data=>{
+   const plugins=Array.isArray(data?.plugins)?data.plugins:[];
+   const insts=plugins.filter((p:{isInstrument?:boolean;category?:string;name?:string})=>p.isInstrument||/instrument|synth/i.test(String(p.category||'')));
+   setVstiCatalog(insts);
+  }).catch(()=>{});
+ },[]);
  useEffect(()=>{setTempo(String(tempoTrack?.referenceInfo?.grid?.bpm??bpm));},[tempoTrack?.referenceInfo?.grid?.bpm,bpm]);
  async function run(task:()=>Promise<string>){if(gate.current||locked)return;gate.current=true;onBusy(true);setBusy(true);try{setMessage(await task());}catch(e){setMessage(e instanceof Error?e.message:'Ocurrió un error al importar.');}finally{gate.current=false;setBusy(false);onBusy(false);}}
  async function separate(){
@@ -60,7 +81,45 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
    return await onImport(files,false,setMessage,neural);
   }finally{setCancelUrl(null);await request(url,{method:'DELETE'}).catch(()=>{});}
  }
- const choose=(files:File[],guideMode:boolean)=>run(async()=>{setMessage('Leyendo las pistas…');return onImport(files,guideMode,setMessage,neural);});
+ const choose=(files:File[],guideMode:boolean)=>run(async()=>{
+  const first=files[0];
+  if(guideMode&&first&&/\.midi?$/i.test(first.name)&&onImportNativeMidi){
+   setMessage('Analizando pistas MIDI nativas (sin conversión a WAV)…');
+   const bytes=new Uint8Array(await first.arrayBuffer());
+   const parsed=parseMidiFileToNativeTracks(bytes,first.name);
+   setPendingMidiFile(first);
+   setParsedMidi(parsed);
+   const sel:Record<number,boolean>={};
+   const vMap:Record<number,string>={};
+   const defaultVsti=vstiCatalog[0]?.uid??'';
+   for(const tr of parsed.tracks){sel[tr.index]=true;if(defaultVsti)vMap[tr.index]=defaultVsti;}
+   setSelectedMidiTracks(sel);
+   setTrackVstiMap(vMap);
+   setAdoptMidiTempo(true);
+   return `MIDI "${first.name}" listo: ${parsed.tracks.length} pista(s) editable(s) (${parsed.grid.bpm.toFixed(1)} BPM). Elige VSTi o importa directamente.`;
+  }
+  setMessage('Leyendo las pistas…');
+  return onImport(files,guideMode,setMessage,neural);
+ });
+ const confirmNativeMidiImport=()=>run(async()=>{
+  if(!parsedMidi||!onImportNativeMidi)return '';
+  const selections:NativeMidiTrackSelection[]=parsedMidi.tracks
+   .filter(tr=>selectedMidiTracks[tr.index]!==false)
+   .map(tr=>({parsedTrack:tr,vstiPlugin:vstiCatalog.find(v=>v.uid===trackVstiMap[tr.index])??null}));
+  if(selections.length===0)throw Error('Selecciona al menos una pista MIDI para importar.');
+  const res=await onImportNativeMidi(parsedMidi,selections,adoptMidiTempo);
+  setParsedMidi(null);
+  setPendingMidiFile(null);
+  return res;
+ });
+ const confirmSynthMidiWav=()=>run(async()=>{
+  if(!pendingMidiFile)return '';
+  const f=pendingMidiFile;
+  setParsedMidi(null);
+  setPendingMidiFile(null);
+  setMessage('Sintetizando copia opcional a audio (WAV)…');
+  return onImport([f],true,setMessage,neural);
+ });
  const apply=(section:boolean)=>{const t=Number(start),v=Number(tempo);if(!tempoTrack||start.trim()===''||!Number.isFinite(t)||t<0||t>=tempoTrack.durationSec||!Number.isFinite(v)||v<40||v>240){setMessage('Usa un punto dentro de la canción y un BPM entre 40 y 240.');return;}onGrid(t,v,section);setMessage('Cuadrícula actualizada en esta sesión.');};
  return <section className="jmc-reference jmc-smart-workspace" aria-labelledby="ref-heading" aria-busy={busy}>
   <header><div><small>JMC STUDIO · WORKSPACE</small><h2 id="ref-heading">Smart Session</h2></div><button type="button" disabled={busy} onClick={onClose} aria-label="Volver a grabación">Volver a grabación</button></header>
@@ -69,10 +128,42 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
   {musicCancelable&&<button type="button" onClick={()=>void cancelCurrentMusicRequest().then(()=>setMessage('Cancelando cálculo musical…')).catch(e=>setMessage(String(e.message||e)))}>Cancelar cálculo MIDI / tempo</button>}
   {cancelUrl&&<button type="button" onClick={()=>void request(cancelUrl,{method:"DELETE"}).then(()=>setMessage("Cancelando…")).catch(e=>setMessage(String(e.message||e)))}>Cancelar separación</button>}
   {locked&&<p className="jmc-smart-lock">Pausa o detén el transporte para importar audio o modificar el mapa de tempo.</p>}
-  <fieldset disabled={busy||locked}><legend>Guía de grabación</legend>
-   <label className="file-pick">Cargar canción o MIDI<input aria-label="Cargar canción o MIDI" type="file" accept="audio/*,.mid,.midi" onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void choose([f],true);}}/></label>
-   <p>Importar reemplaza el acompañamiento; conserva las tomas de cámara.</p><details className="reset-help"><summary>Formatos, límites y dependencias</summary><p>Importar otra canción o MIDI reemplaza el acompañamiento anterior, no las tomas de cámara. MIDI usa FluidSynth y GeneralUser GS, con descarga inicial (~34 MB más dependencias ligeras). Hasta 64 grupos, 32 MB y 15 min de audio, sujetos a memoria y espacio disponibles. Si excede el presupuesto estéreo, utiliza automáticamente pistas mono a 44,1 kHz con referencia estéreo. No elimina instrumentos.</p></details>
-   {backing.length>0&&<><div className="atlas-stem-list" aria-label="Canales de acompañamiento">{backing.map(t=><div key={t.id}><i style={{background:t.accentColor}}/><strong>{t.name}</strong><small>{Math.floor(t.durationSec/60)}:{String(Math.floor(t.durationSec%60)).padStart(2,'0')} · {t.mix.muted?'Silenciado':'Disponible'}</small></div>)}</div><button type="button" onClick={()=>{if(window.confirm('¿Quitar todo el acompañamiento? Las cámaras se conservan.'))onClear();}}>Quitar acompañamiento</button></>}
+  <fieldset disabled={busy||locked}><legend>Guía de grabación y MIDI Nativo</legend>
+   <label className="file-pick">Cargar canción o MIDI<input aria-label="Cargar canción o MIDI" data-testid="smart-file-input" type="file" accept="audio/*,.mid,.midi" onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void choose([f],true);}}/></label>
+   {parsedMidi&&<div className="rounded-lg border border-purple-500/40 bg-purple-950/20 p-3 my-2 space-y-2" data-testid="native-midi-import-dialog">
+    <div className="flex items-center justify-between gap-2 flex-wrap">
+     <div>
+      <strong className="text-sm text-purple-200">Importar MIDI Nativo Editable · {parsedMidi.fileName}</strong>
+      <p className="text-xs text-zinc-400">
+       {parsedMidi.tracks.length} pista(s) · {parsedMidi.grid.bpm.toFixed(1)} BPM · {parsedMidi.timeSignatures.map(ts=>`${ts.numerator}/${ts.denominator}`).join(' → ')} · PPQ {parsedMidi.ppq} · Sin conversión obligatoria a WAV
+      </p>
+     </div>
+     <button type="button" onClick={()=>{setParsedMidi(null);setPendingMidiFile(null);}} className="text-xs px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700">Cancelar</button>
+    </div>
+    <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+     {parsedMidi.tracks.map(tr=><div key={tr.index} className="flex items-center justify-between gap-2 text-xs bg-zinc-900/80 border border-zinc-800 rounded px-2 py-1.5 flex-wrap">
+      <label className="flex items-center gap-2 font-medium text-zinc-100">
+       <input type="checkbox" checked={selectedMidiTracks[tr.index]!==false} onChange={e=>setSelectedMidiTracks(prev=>({...prev,[tr.index]:e.target.checked}))}/>
+       <span>{tr.name}</span>
+       <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400">{tr.isPercussion?'Ch 10 Percusión':`Ch ${tr.channel+1}`} · {tr.noteCount} notas · {tr.suggestedFamily}</span>
+      </label>
+      <select aria-label={`Instrumento VSTi para ${tr.name}`} value={trackVstiMap[tr.index]??''} onChange={e=>setTrackVstiMap(prev=>({...prev,[tr.index]:e.target.value}))} className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-[11px] text-zinc-200 max-w-[200px]">
+       <option value="">Asignar VSTi después en Mezcla</option>
+       {vstiCatalog.map(v=><option key={v.uid} value={v.uid}>{v.name}{v.vendor?` (${v.vendor})`:''}</option>)}
+      </select>
+     </div>)}
+    </div>
+    <label className="flex items-center gap-2 text-xs text-zinc-300">
+     <input type="checkbox" checked={adoptMidiTempo} onChange={e=>setAdoptMidiTempo(e.target.checked)}/>
+     Adoptar mapa de tempo y compás del archivo MIDI ({parsedMidi.grid.bpm.toFixed(1)} BPM)
+    </label>
+    <div className="flex items-center gap-2 flex-wrap pt-1">
+     <button type="button" data-testid="import-midi-native-btn" onClick={()=>void confirmNativeMidiImport()} className="jmc-smart-action">Importar como pistas MIDI editables (VSTi · sin WAV)</button>
+     <button type="button" onClick={()=>void confirmSynthMidiWav()} className="text-xs px-2.5 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300">Sintetizar copia opcional a audio (WAV · FluidSynth)</button>
+    </div>
+   </div>}
+   <p>Los archivos MIDI se importan por defecto como pistas editables multipista listas para tus VSTi. Las tomas de cámara siempre se conservan.</p><details className="reset-help"><summary>Formatos, límites y dependencias</summary><p>MIDI nativo multipista (.mid/.midi) funciona localmente sin Python ni FluidSynth y conserva notas, CC, pitch bend, tempo y compases editables. Si prefieres sintetizar un WAV guía opcional, puedes usar el botón secundario (FluidSynth/GeneralUser GS). Hasta 64 grupos, 32 MB y 15 min de audio.</p></details>
+   {backing.length>0&&<><div className="atlas-stem-list" aria-label="Canales de acompañamiento">{backing.map(t=><div key={t.id}><i style={{background:t.accentColor}}/><strong>{t.name}</strong><small>{t.isInstrumentTrack&&t.midiClip?`MIDI · ${t.midiClip.notes.length} notas${t.mix.vstiInstrument?` · ${t.mix.vstiInstrument.pluginName}`:''}`:`${Math.floor(t.durationSec/60)}:${String(Math.floor(t.durationSec%60)).padStart(2,'0')}`} · {t.mix.muted?'Silenciado':'Disponible'}</small></div>)}</div><button type="button" onClick={()=>{if(window.confirm('¿Quitar todo el acompañamiento? Las cámaras se conservan.'))onClear();}}>Quitar acompañamiento</button></>}
    {tempoTrack&&<><strong className="guide-name">{tempoTrack.name}</strong><span className="jmc-smart-tag">{tempoTrack.referenceInfo?.midi?'MIDI':tempoTrack.referenceInfo?.source==='neural'?'Beat This! · comprobar pulso':'AUDIO / estimación'} · GUÍA DE TEMPO</span>
     <div className="jmc-smart-info"><div><small>Tempo inicial / estimado</small><strong>{tempoTrack.referenceInfo?.grid?.bpm.toFixed(1)??'—'}</strong><small>BPM</small></div><div><small>Duración</small><strong>{Math.floor(tempoTrack.durationSec/60)}:{String(Math.floor(tempoTrack.durationSec%60)).padStart(2,'0')}</strong></div><div><small>Pulsos del mapa</small><strong>{tempoTrack.referenceInfo?.grid?.beatTimesSec.length??0}</strong><small>{tempoTrack.referenceInfo?.midi?'Del archivo MIDI':'Estimación / ajuste'}</small></div></div>
     {tempoTrack.referenceInfo?.grid&&<svg className="jmc-smart-grid" viewBox="0 0 1000 36" preserveAspectRatio="none" aria-label="Mapa de pulsos de la referencia"><path d={tempoTrack.referenceInfo.grid.beatTimesSec.filter((_,i,a)=>i%Math.max(1,Math.ceil(a.length/300))===0).map(t=>`M${(t/Math.max(.001,tempoTrack.durationSec)*1000).toFixed(2)} 3v30`).join(' ')} stroke="var(--jmc-accent)" fill="none" strokeWidth="1.4"/></svg>}

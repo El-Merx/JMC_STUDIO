@@ -4,6 +4,7 @@ import { PluginBrowserDrawer } from './PluginBrowserDrawer';
 import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
 import {
   createVst3Instance,
+  deleteVst3Instance,
   getVst3Catalog,
   getVst3Instance,
   openVst3NativeGui,
@@ -47,6 +48,7 @@ interface MixerPanelProps {
   onUpdateMaster: (patch: Partial<MasterSettings>) => void;
   onUpdateMetronome: (patch: Partial<MetronomeSettings>) => void;
   onCreateInstrumentTrack?: () => void;
+  onOpenPianoRoll?: (trackId: number) => void;
 }
 
 const ROOM_OPTIONS: { value: ReverbRoomType; label: string }[] = [
@@ -70,6 +72,7 @@ function LegacyMixerPanel({
   onSelectArm,
   onUpdateMaster,
   onUpdateMetronome,
+  onOpenPianoRoll,
 }: MixerPanelProps & {
   catalog: VstCatalogResponse | null;
   selectedInsertId: string | null;
@@ -102,7 +105,7 @@ function LegacyMixerPanel({
               <div
                 key={track.id}
                 data-testid={`mixer-strip-${idx}`} data-signal-kind={track.audioOnly?'audio':'visual'}
-                className={`jmc-channel relative flex flex-col min-w-[184px] flex-1 px-3 pt-3 pb-3 transition-colors ${
+                className={`jmc-channel relative flex flex-col min-w-[176px] flex-1 px-2.5 pt-2 pb-2 transition-colors ${
                   isArmed
                     ? 'bg-gradient-to-b from-[#191C24] to-[#111319]'
                     : 'bg-gradient-to-b from-[#13151B] to-[#0C0E12]'
@@ -180,6 +183,20 @@ function LegacyMixerPanel({
                     </button>
                   </div>
                 </div>
+
+                {/* Native MIDI / Instrument Piano Roll Launcher */}
+                {(track.isInstrumentTrack || track.midiClip) && onOpenPianoRoll && (
+                  <button
+                    type="button"
+                    data-testid={`open-piano-roll-${track.id}`}
+                    onClick={() => onOpenPianoRoll(track.id)}
+                    className="mb-1 w-full px-1.5 py-0.5 rounded bg-[#2B1638] hover:bg-[#3B1E4D] border border-[#C084FC]/45 text-[#F3E8FF] text-[9px] font-semibold flex items-center justify-between gap-1"
+                    title="Abrir editor MIDI Piano Roll (notas, velocidad, CC y cuantización)"
+                  >
+                    <span>🎹 Piano Roll</span>
+                    <span className="font-mono text-[#D8B4FE]">{track.midiClip?.notes.length ?? 0}n</span>
+                  </button>
+                )}
 
                 {/* Direct Per-Channel Ordered Insert Rack (JMC DSP + VST3/VSTi) */}
                 <ChannelInsertRack
@@ -610,6 +627,11 @@ export function MixerPanel(props: MixerPanelProps) {
     try {
       const res = await createVst3Instance({ pluginPath, classIndex, trackId: targetScope });
       const i = res.instance;
+      if (targetScope === 'master' && i.instrument) {
+        await deleteVst3Instance(i.instanceId).catch(() => {});
+        setErrorMsg('Los instrumentos VSTi solo se insertan en pistas MIDI/Instrumento, no en el bus Master.');
+        return;
+      }
       const slot: VstPluginSlot = {
         instanceId: i.instanceId,
         pluginUid: `${i.pluginPath}#${i.classIndex}`,
@@ -630,6 +652,7 @@ export function MixerPanel(props: MixerPanelProps) {
       setSelectedInsert({ scopeKey: targetScope, id: item.id });
       setVstLiveInfo(i);
       setInspect(true);
+      if (typeof window !== 'undefined' && window.innerWidth < 1400) setBrowserOpen(false);
       setStatusMsg(`${i.name} insertado en ${targetLabel}.`);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error insertando plugin VST3.');
@@ -640,11 +663,13 @@ export function MixerPanel(props: MixerPanelProps) {
     setTargetScope(scopeKey);
     setSelectedInsert({ scopeKey, id: item.id });
     setInspect(true);
+    if (typeof window !== 'undefined' && window.innerWidth < 1400) setBrowserOpen(false);
   }
 
   function handleFocusBrowser(scopeKey: string) {
     setTargetScope(scopeKey);
     setBrowserOpen(true);
+    if (typeof window !== 'undefined' && window.innerWidth < 1400) setInspect(false);
   }
 
   function updateDspParam(slotId: string, paramKey: string, val: number) {

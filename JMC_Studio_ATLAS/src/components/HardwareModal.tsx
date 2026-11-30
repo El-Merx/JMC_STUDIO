@@ -4,13 +4,17 @@ import { useState } from 'react';
 import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
 import { StorageManagerPanel } from './StorageManagerPanel';
+import { StudioGuideContent } from './StudioGuideModal';
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   Camera,
+  HardDrive,
   Headphones,
   Loader2,
   Mic,
+  Music2,
   RefreshCw,
   ShieldCheck,
   X,
@@ -39,6 +43,8 @@ interface HardwareModalProps {
   onRunLatencyCalibration: () => Promise<PulseCalibrationResult | null>;
 }
 
+type HardwareTab = 'audio' | 'midi' | 'storage' | 'guide';
+
 export function HardwareModal({
   open,
   devices,
@@ -54,6 +60,7 @@ export function HardwareModal({
   onInputClipChange,
   onRunLatencyCalibration,
 }: HardwareModalProps) {
+  const [activeTab, setActiveTab] = useState<HardwareTab>('audio');
   const [precision,setPrecision]=useState<AudioPrecision>(readAudioPrecision);
   const [precisionMessage,setPrecisionMessage]=useState('');
   const [calibrating, setCalibrating] = useState(false);
@@ -116,22 +123,23 @@ export function HardwareModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="hardware-modal-title"
+      data-testid="hardware-modal"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-[2px] p-4"
     >
-      <div className="w-full max-w-xl bg-[#121419] border border-[#303540] rounded-lg shadow-[0_24px_64px_rgba(0,0,0,0.85)] overflow-hidden">
-        <div className="jmc-divider h-[5px] w-full" aria-hidden="true" />
+      <div className="w-full max-w-2xl bg-[#121419] border border-[#303540] rounded-lg shadow-[0_24px_64px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col max-h-[88vh]">
+        <div className="jmc-divider h-[5px] w-full shrink-0" aria-hidden="true" />
 
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#252932] studio-header-bar">
+        <div className="flex items-center justify-between px-5 py-3 border-b border-[#252932] studio-header-bar shrink-0">
           <div>
             <h2
               id="hardware-modal-title"
               className="font-display text-sm font-bold uppercase tracking-wider text-white"
             >
-              Dispositivos de PC y Audio Profesional
+              Centro de Configuración · Dispositivos y Estudio
             </h2>
             <p className="text-xs text-[#9CA3AF] mt-0.5">
-              Configura tu cámara, interfaz, monitoreo y calibración de latencia
+              Audio profesional, cámaras, controladores MIDI LIVE, almacenamiento multiunidad y guía
             </p>
           </div>
           <button
@@ -144,8 +152,40 @@ export function HardwareModal({
           </button>
         </div>
 
+        {/* Tab Bar */}
+        <div role="tablist" aria-label="Secciones de configuración" className="flex items-center gap-1 px-4 py-2 bg-[#0D0F14] border-b border-[#252932] shrink-0 overflow-x-auto">
+          {[
+            { id: 'audio' as HardwareTab, label: 'Audio y Cámaras', icon: Mic },
+            { id: 'midi' as HardwareTab, label: 'MIDI LIVE', icon: Music2 },
+            { id: 'storage' as HardwareTab, label: 'Almacenamiento', icon: HardDrive },
+            { id: 'guide' as HardwareTab, label: 'Guía / Ayuda', icon: BookOpen },
+          ].map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`hardware-tab-${tab.id}`}
+                onClick={() => setActiveTab(tab.id)}
+                className={`px-3 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                  active
+                    ? 'bg-jmc-accent text-[#090A0C]'
+                    : 'bg-[#161922] text-[#A1A1AA] hover:text-white border border-[#262B36]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
         {/* Body */}
-        <div className="p-5 space-y-4 max-h-[76vh] overflow-y-auto">
+        <div className="p-5 space-y-4 overflow-y-auto flex-1">
+          {activeTab === 'audio' && <>
           {/* Permission Status / Error Banner */}
           {permissionError && (
             <div className="p-3 rounded bg-[#2B1214] border border-[#EF4444]/55 text-xs text-[#FECACA] flex items-start gap-2.5">
@@ -497,12 +537,14 @@ export function HardwareModal({
             )}
           </div>
           <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
-          <MidiLivePanel />
-          <StorageManagerPanel />
+          </>}
+          {activeTab === 'midi' && <MidiLivePanel />}
+          {activeTab === 'storage' && <StorageManagerPanel />}
+          {activeTab === 'guide' && <StudioGuideContent compact />}
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-5 py-3 border-t border-[#252932] bg-[#0E1015]">
+        <div className="flex items-center justify-between px-5 py-3 border-t border-[#252932] bg-[#0E1015] shrink-0">
           <button
             type="button"
             onClick={onRefreshDevices}

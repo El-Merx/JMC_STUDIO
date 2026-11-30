@@ -109,6 +109,11 @@ export function ChannelInsertRack({
     try {
       const res = await createVst3Instance({ pluginPath, classIndex, trackId: scopeKey });
       const i = res.instance;
+      if (scopeKey === 'master' && i.instrument) {
+        await deleteVst3Instance(i.instanceId).catch(() => {});
+        setErr('Los instrumentos VSTi solo se insertan en pistas de instrumento/MIDI, no en el bus Master.');
+        return;
+      }
       const slot: VstPluginSlot = {
         instanceId: i.instanceId,
         pluginUid: `${i.pluginPath}#${i.classIndex}`,
@@ -237,10 +242,11 @@ export function ChannelInsertRack({
       {!err && notice && <p role="status" className="text-[9px] text-[#38BDF8] mb-1 truncate" title={notice}>{notice}</p>}
 
       {items.length > 0 && (
-        <ul className="space-y-0.5 mb-1">
+        <ul className="space-y-0.5 mb-1 max-h-[108px] overflow-y-auto pr-0.5">
           {items.map((it, idx) => {
             const active = it.kind === 'dsp' ? it.dsp.enabled : it.vst.enabled && !it.vst.bypassed;
             const label = it.kind === 'dsp' ? SIGNAL_DSP_CATALOG[it.dsp.type]?.label || it.dsp.type : it.vst.pluginName;
+            const isInst = it.kind === 'vst3' && Boolean(it.vst.isInstrument);
             const selected = selectedInsertId === it.id;
             const isGuiBusy = it.kind === 'vst3' && guiBusyId === it.vst.instanceId;
             return (
@@ -250,7 +256,9 @@ export function ChannelInsertRack({
                   selected ? 'ring-1 ring-jmc-accent ' : ''
                 }${
                   active
-                    ? it.kind === 'vst3'
+                    ? isInst
+                      ? 'bg-[#2B1638] border-[#C084FC]/60 text-[#F3E8FF]'
+                      : it.kind === 'vst3'
                       ? 'bg-[#1D162C] border-[#7C3AED]/50 text-[#EDE9FE]'
                       : 'bg-[#111E26] border-[#0EA5E9]/45 text-[#E0F2FE]'
                     : 'bg-[#14161B] border-[#262932] text-[#71717A] line-through'
@@ -263,12 +271,12 @@ export function ChannelInsertRack({
                   onDoubleClick={() => void handleOpenGui(it)}
                   title={
                     it.kind === 'vst3'
-                      ? `${label} (VST3) · Clic: inspector · Doble clic: abrir editor original`
+                      ? `${label} (${isInst ? 'Instrumento VSTi' : 'Efecto VST3'}) · Clic: inspector · Doble clic: abrir editor original`
                       : `${label} (JMC DSP) · Clic: abrir controles en inspector`
                   }
                   className="truncate text-left flex-1 min-w-0"
                 >
-                  {label}
+                  {isInst ? '🎹 ' : ''}{label}
                 </button>
                 <div className="flex items-center gap-0.5 shrink-0">
                   <button

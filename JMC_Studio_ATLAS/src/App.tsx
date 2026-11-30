@@ -18,7 +18,9 @@ import { cameras, sessionChannels, masterGuide, chooseTempoTrack, migrateBacking
 import { musicRequest, scaleGrid } from './utils/musicClient';
 import { exportMasterWav } from './utils/wavExport';
 import { VisualInspector } from './components/VisualInspector';
-import { ReferencePanel } from './components/ReferencePanel';
+import { ReferencePanel, type NativeMidiTrackSelection } from './components/ReferencePanel';
+import { MidiPianoRollModal } from './components/MidiPianoRollModal';
+import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
@@ -206,6 +208,7 @@ export default function App() {
   const [hardwareModalOpen, setHardwareModalOpen] = useState<boolean>(false);
   const [exportModalOpen, setExportModalOpen] = useState<boolean>(false);
   const [projectsModalOpen, setProjectsModalOpen] = useState<boolean>(false);
+  const [pianoRollTrackId, setPianoRollTrackId] = useState<number | null>(null);
   const [inputClipping, setInputClipping] = useState<boolean>(false);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
 
@@ -2172,7 +2175,104 @@ export default function App() {
       </section>}
 
       {referenceOpen && <ReferencePanel guide={guide} rhythmGuide={rhythmGuide} backing={tracks.filter(t=>t.audioOnly)} onAnalyze={analyzeRhythm} onScale={setTempoScale} onClear={clearBacking} free={cameraTracks.filter(t=>!t.blob).length} time={currentTimeSec} bpm={metronome.bpm}
-        onImport={addSessionAudio} onGrid={setGuideGrid} onClose={()=>switchWorkspace('record')} onEdit={()=>switchWorkspace('edit')} onBusy={onSmartBusy} locked={status!=='stopped'&&status!=='paused'}
+        onImport={addSessionAudio}
+        onImportNativeMidi={async (parsed: ParsedNativeMidiFile, selections: NativeMidiTrackSelection[], adoptTempo: boolean) => {
+          const palette = ['#c084fc', '#38bdf8', '#34d399', '#fbbf24', '#f472b6', '#a78bfa'];
+          const createdTracks: TrackState[] = [];
+          setTracks((prev) => {
+            let nextId = prev.reduce((m, t) => Math.max(m, t.id), 7) + 1;
+            const additions: TrackState[] = selections.map((sel, idx) => {
+              const trId = nextId++;
+              const vsti = sel.vstiPlugin
+                ? {
+                    instanceId: `vsti-${trId}-${Date.now()}`,
+                    pluginUid: sel.vstiPlugin.uid,
+                    pluginName: sel.vstiPlugin.name,
+                    pluginPath: sel.vstiPlugin.path,
+                    vendor: sel.vstiPlugin.vendor,
+                    category: sel.vstiPlugin.category || 'Instrument',
+                    isInstrument: true,
+                    enabled: true,
+                    bypassed: false,
+                    latencySamples: 0,
+                    parameters: {},
+                    midiChannel: sel.parsedTrack.channel + 1,
+                  }
+                : null;
+              const t: TrackState = {
+                id: trId,
+                name: sel.parsedTrack.name,
+                accentColor: palette[idx % palette.length],
+                mirrored: false,
+                fitMode: 'cover',
+                zoom: 1,
+                blob: null,
+                videoUrl: null,
+                audioBuffer: null,
+                durationSec: parsed.durationSec,
+                trimStartSec: 0,
+                startSec: 0,
+                source: 'uploaded',
+                audioOnly: true,
+                isInstrumentTrack: true,
+                midiClip: {
+                  ...sel.parsedTrack.clip,
+                  targetVstiInstanceId: vsti?.instanceId ?? null,
+                },
+                referenceInfo:
+                  idx === 0
+                    ? {
+                        role: 'master',
+                        midi: true,
+                        source: 'manual',
+                        grid: parsed.grid,
+                      }
+                    : undefined,
+                mix: {
+                  ...createDefaultMixSettings(),
+                  vstiInstrument: vsti,
+                  monitorMode: 'auto',
+                  inputMonitorEnabled: true,
+                  midiInputDeviceId: 'all',
+                  midiInputChannel: sel.parsedTrack.channel + 1,
+                },
+              };
+              createdTracks.push(t);
+              return t;
+            });
+            return [...prev, ...additions];
+          });
+          if (adoptTempo && Number.isFinite(parsed.grid.bpm)) {
+            updateMetronomeFromControl({ bpm: Math.max(40, Math.min(240, Math.round(parsed.grid.bpm))) });
+          }
+          // Best-effort sync to SIGNAL LIVE MIDI router & clip sequencer
+          for (const tr of createdTracks) {
+            fetch('/api/live/midi/route', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
+              body: JSON.stringify({
+                trackId: tr.id,
+                deviceId: 'all',
+                channel: tr.mix.midiInputChannel ?? 0,
+                vstiPluginPath: tr.mix.vstiInstrument?.pluginPath ?? null,
+                armed: true,
+                monitorMode: 'auto',
+              }),
+            })
+              .then(() =>
+                fetch('/api/live/midi/playback/set', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
+                  body: JSON.stringify({ trackId: tr.id, clip: tr.midiClip, startSec: 0, playing: false }),
+                })
+              )
+              .catch(() => {});
+          }
+          const msg = `MIDI nativo "${parsed.fileName}" importado: ${selections.length} pista(s) editable(s) sin WAV (${parsed.grid.bpm.toFixed(1)} BPM).`;
+          setBannerNotice(msg);
+          return msg;
+        }}
+        onGrid={setGuideGrid} onClose={()=>switchWorkspace('record')} onEdit={()=>switchWorkspace('edit')} onBusy={onSmartBusy} locked={status!=='stopped'&&status!=='paused'}
         onApplyMidiToSession={(notes, mode, name) => {
           setTracks((prev) => {
             const nextId = prev.reduce((m, t) => Math.max(m, t.id), 7) + 1;
@@ -2428,8 +2528,51 @@ export default function App() {
             });
             setBannerNotice('Pista de instrumento VSTi/MIDI creada. Inserta un VSTi desde el navegador de plugins.');
           }}
+          onOpenPianoRoll={(trackId) => setPianoRollTrackId(trackId)}
         />
       )}
+
+      {pianoRollTrackId !== null && (() => {
+        const midiTrack = tracks.find((t) => t.id === pianoRollTrackId);
+        if (!midiTrack) return null;
+        return (
+          <MidiPianoRollModal
+            track={midiTrack}
+            bpm={metronome.bpm}
+            onUpdateClip={(tid, nextClip) => {
+              const dur = Math.max(
+                midiTrack.durationSec,
+                1,
+                ...nextClip.notes.map((n) => n.startSec + n.durationSec + 0.5)
+              );
+              setTracks((prev) =>
+                prev.map((t) => (t.id === tid ? { ...t, midiClip: nextClip, durationSec: dur } : t))
+              );
+              fetch('/api/live/midi/playback/set', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
+                body: JSON.stringify({ trackId: tid, clip: nextClip, startSec: currentTimeSec, playing: false }),
+              }).catch(() => {});
+            }}
+            onOpenVstiGui={(tid) => {
+              const tr = tracks.find((t) => t.id === tid);
+              const vsti = tr?.mix.vstiInstrument;
+              if (!vsti?.pluginPath) return;
+              fetch('/api/vst/gui/open', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
+                body: JSON.stringify({
+                  instanceId: vsti.instanceId,
+                  pluginPath: vsti.pluginPath,
+                  title: `${vsti.pluginName} · ${tr?.name ?? ''}`,
+                  params: vsti.parameters ?? {},
+                }),
+              }).catch(() => {});
+            }}
+            onClose={() => setPianoRollTrackId(null)}
+          />
+        );
+      })()}
 
       {/* Local Sessions (IndexedDB) Modal */}
       <ProjectsModal
