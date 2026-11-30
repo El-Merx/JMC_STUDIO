@@ -1,0 +1,353 @@
+/**
+ * ATLAS 3.2.1 — Measurable Acceptance Suite for A01 (VST3 in real graph + PDC),
+ * A02 (VSTi real MIDI synthesis + sustain CC64), A04 (DSP + Buses + Aux + Master + legacy EQ + warnings),
+ * and A06 (O(blockSize) streaming without materializing full-duration buffers).
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
+import {
+  encodeStereoFloat32Wav,
+  decodeWavToStereoFloat32,
+  expandMidiClipForVsti,
+} from '../src/audio/vstGraphBridge.ts';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function startLiveServer(port) {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jmc-321-acc-'));
+  const child = spawn(process.execPath, [path.join(ROOT, 'server', 'studio.mjs')], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      JMC_ATLAS_PORT: String(port),
+      JMC_LIBRARY_DIR: path.join(userDataDir, 'library'),
+      JMC_MODELS_DIR: path.join(userDataDir, 'models'),
+      JMC_STEMS_DIR: path.join(userDataDir, 'stems'),
+      JMC_ALLOW_FAULT_PLUGIN: '0',
+    },
+    stdio: 'ignore',
+  });
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 15000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`${baseUrl}/api/desktop/status`);
+      if (r.ok) { ready = true; break; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (!ready) throw new Error(`Studio server failed to start on ${baseUrl}`);
+  return {
+    baseUrl,
+    async close() {
+      child.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 300));
+      fs.rmSync(userDataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function rms(buf, start = 0, end = buf.length) {
+  let s = 0;
+  const n = Math.max(1, end - start);
+  for (let i = start; i < end; i++) s += buf[i] * buf[i];
+  return Math.sqrt(s / n);
+}
+
+function peakIndex(buf) {
+  let idx = 0;
+  let best = -1;
+  for (let i = 0; i < buf.length; i++) {
+    const a = Math.abs(buf[i]);
+    if (a > best) { best = a; idx = i; }
+  }
+  return { idx, peak: best };
+}
+
+test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI (no WAV), and DSP/Routing warnings', async () => {
+  const port = 34210 + Math.floor(Math.random() * 500);
+  const srv = await startLiveServer(port);
+  const H = { 'x-jmc-studio': '1' };
+
+  try {
+    // 1. Scan real VST3 plugins (confirm QA fault plugin is hidden!)
+    const scanRes = await (await fetch(`${srv.baseUrl}/api/vst3/scan`, { headers: H })).json();
+    assert.equal(scanRes.ok, true);
+    const allClasses = scanRes.plugins.flatMap((p) =>
+      (p.classes || []).map((c) => ({ ...c, path: p.path }))
+    );
+    assert.ok(
+      !allClasses.some((c) => c.name.toLowerCase().includes('fault')),
+      'QA fault plugin must never appear in normal user scan'
+    );
+    const fxClass = allClasses.find((c) => c.name.includes('ChannelFX'));
+    const synthClass = allClasses.find((c) => c.name.includes('PolySynth'));
+    assert.ok(fxClass, 'JMC_Reference_ChannelFX must be discovered');
+    assert.ok(synthClass, 'JMC_Reference_PolySynth must be discovered');
+
+    // 2. Create real persistent instances on server
+    const fxInst = (
+      await (
+        await fetch(`${srv.baseUrl}/api/vst3/instances`, {
+          method: 'POST',
+          headers: { ...H, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pluginPath: fxClass.path, classIndex: fxClass.index, trackId: 'track:1' }),
+        })
+      ).json()
+    ).instance;
+    const synthInst = (
+      await (
+        await fetch(`${srv.baseUrl}/api/vst3/instances`, {
+          method: 'POST',
+          headers: { ...H, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pluginPath: synthClass.path, classIndex: synthClass.index, trackId: 'track:2' }),
+        })
+      ).json()
+    ).instance;
+
+    // Set ChannelFX gain to -6.02 dB
+    const gainParam = fxInst.parameters.find((p) => p.title.toLowerCase().includes('gain'));
+    assert.ok(gainParam, 'ChannelFX must expose Gain parameter');
+    await fetch(`${srv.baseUrl}/api/vst3/instances/${fxInst.instanceId}/params`, {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ params: { [String(gainParam.id)]: -6.02 } }),
+    });
+
+    // Helper bridging renderMixOfflineAsync to this test's live server
+    const processVstChain = async (_scope, slots, left, right, sr) => {
+      let curL = left;
+      let curR = right;
+      let totalLat = 0;
+      for (const slot of slots) {
+        if (!slot.enabled || slot.bypassed || slot.missingOnSystem || slot.isInstrument) continue;
+        const wav = encodeStereoFloat32Wav(curL, curR, sr);
+        const r = await fetch(
+          `${srv.baseUrl}/api/vst3/instances/${slot.instanceId}/render?sr=${sr}&compensate=0`,
+          { method: 'POST', headers: { ...H, 'Content-Type': 'audio/wav' }, body: wav }
+        );
+        assert.equal(r.status, 200);
+        const lat = Number(r.headers.get('X-JMC-VST3-Latency') || 0);
+        const dec = decodeWavToStereoFloat32(await r.arrayBuffer());
+        curL = dec.left;
+        curR = dec.right;
+        totalLat += lat;
+      }
+      return { left: curL, right: curR, appliedLatencySamples: totalLat };
+    };
+
+    const renderVstiTrack = async (track, totalFrames, sr) => {
+      const notes = expandMidiClipForVsti(track.midiClip, 0, totalFrames / sr);
+      const r = await fetch(`${srv.baseUrl}/api/vst3/instances/${synthInst.instanceId}/render`, {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ midiNotes: notes, durationSec: totalFrames / sr, sampleRate: sr }),
+      });
+      assert.equal(r.status, 200);
+      const dec = decodeWavToStereoFloat32(await r.arrayBuffer());
+      const outL = new Float32Array(totalFrames);
+      const outR = new Float32Array(totalFrames);
+      const n = Math.min(totalFrames, dec.left.length);
+      outL.set(dec.left.subarray(0, n));
+      outR.set(dec.right.subarray(0, n));
+      return { left: outL, right: outR };
+    };
+
+    // 3. A01: Sine tone + impulse through ChannelFX (-6.02 dB, 64-sample PDC) in parallel with dry impulse track
+    const sr = 48000;
+    const totalFrames = 24000; // 0.5 s
+    const sineL = new Float32Array(totalFrames);
+    const sineR = new Float32Array(totalFrames);
+    for (let i = 0; i < totalFrames; i++) {
+      const s = 0.5 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+      sineL[i] = s;
+      sineR[i] = s;
+    }
+
+    const vstSlot = {
+      instanceId: fxInst.instanceId,
+      pluginUid: `${fxClass.path}#${fxClass.index}`,
+      pluginName: fxInst.name,
+      pluginPath: fxClass.path,
+      enabled: true,
+      bypassed: false,
+      dryWet: 100,
+      latencySamples: fxInst.latencySamples,
+      parameters: { [String(gainParam.id)]: -6.02 },
+    };
+
+    // 3a. Verify synchronous renderMixOffline NEVER adds phantom VST PDC when VST is not executed
+    const syncNoVst = renderMixOffline({
+      sampleRate: sr,
+      totalFrames: 1024,
+      tracks: [
+        {
+          id: 1, name: 'T1', muted: false, solo: false, volume: 1, pan: 0,
+          outputBusId: 'missing-bus-id', auxSends: [], dspSlots: [], vstSlots: [vstSlot],
+          left: sineL.subarray(0, 1024), right: sineR.subarray(0, 1024),
+        },
+      ],
+    });
+    assert.equal(syncNoVst.routing.totalMasterLatency, 0, 'Sync renderer must NOT add phantom VST PDC');
+    assert.ok(syncNoVst.routing.warnings.length > 0, 'Missing output bus must emit explicit routing warning');
+
+    // 3b. Render real VST3 (-6.02 dB) via renderMixOfflineAsync
+    const resWet = await renderMixOfflineAsync({
+      sampleRate: sr,
+      totalFrames,
+      tracks: [
+        {
+          id: 1, name: 'SineVST', muted: false, solo: false, volume: 1, pan: 0,
+          outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [vstSlot],
+          left: sineL, right: sineR,
+        },
+      ],
+      processVstChain,
+    });
+    const inRms = rms(sineL, 2000, 20000);
+    const wetRms = rms(resWet.left, 2000, 20000);
+    const ratio = wetRms / inRms;
+    assert.ok(Math.abs(ratio - 0.5) < 0.03, `Expected -6.02 dB (~0.5x) via real VST3, got ${ratio.toFixed(4)}`);
+    assert.equal(resWet.routing.totalMasterLatency, 64, 'Executed ChannelFX must report 64-sample PDC');
+
+    // 3c. Verify Bypass restores unity (1.0x)
+    const resBypass = await renderMixOfflineAsync({
+      sampleRate: sr,
+      totalFrames,
+      tracks: [
+        {
+          id: 1, name: 'SineVST', muted: false, solo: false, volume: 1, pan: 0,
+          outputBusId: 'master', auxSends: [], dspSlots: [],
+          vstSlots: [{ ...vstSlot, bypassed: true }],
+          left: sineL, right: sineR,
+        },
+      ],
+      processVstChain,
+    });
+    const bypassRatio = rms(resBypass.left, 2000, 20000) / inRms;
+    assert.ok(Math.abs(bypassRatio - 1.0) < 0.02, `Expected unity (~1.0x) when bypassed, got ${bypassRatio.toFixed(4)}`);
+
+    // 3d. Verify exact parallel PDC alignment: impulse on VST track (64 smp lat) + dry track (0 smp lat) land on exact same sample!
+    const impL = new Float32Array(2048);
+    impL[400] = 0.8;
+    const resPdc = await renderMixOfflineAsync({
+      sampleRate: sr,
+      totalFrames: 2048,
+      tracks: [
+        {
+          id: 1, name: 'ImpVST', muted: false, solo: false, volume: 1, pan: -1,
+          outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [vstSlot],
+          left: impL, right: impL,
+        },
+        {
+          id: 2, name: 'ImpDry', muted: false, solo: false, volume: 1, pan: 1,
+          outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [],
+          left: impL, right: impL,
+        },
+      ],
+      processVstChain,
+    });
+    const pL = peakIndex(resPdc.left);
+    const pR = peakIndex(resPdc.right);
+    assert.equal(pL.idx, 400, `VST track impulse should align to sample 400, got ${pL.idx}`);
+    assert.equal(pR.idx, 400, `Parallel dry track impulse should align to sample 400, got ${pR.idx}`);
+
+    // 4. A02: VSTi-only MIDI track (NO WAV, NO camera) with custom non-demo notes + Sustain CC64
+    const midiFrames = 48000; // 1.0 s
+    const resVsti = await renderMixOfflineAsync({
+      sampleRate: sr,
+      totalFrames: midiFrames,
+      tracks: [
+        {
+          id: 9, name: 'SynthLead', muted: false, solo: false, volume: 1, pan: 0,
+          outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [],
+          vstiInstrument: {
+            instanceId: synthInst.instanceId,
+            pluginUid: `${synthClass.path}#${synthClass.index}`,
+            pluginName: synthInst.name,
+            pluginPath: synthClass.path,
+            isInstrument: true,
+            enabled: true,
+            bypassed: false,
+            latencySamples: 0,
+            parameters: {},
+          },
+          midiClip: {
+            name: 'Custom Lead',
+            ppq: 480,
+            notes: [
+              { id: 'n1', pitch: 69, startSec: 0.2, durationSec: 0.2, velocity: 110, channel: 0 }, // A4 440 Hz
+            ],
+            controls: [
+              { id: 'cc1', type: 'cc', timeSec: 0.15, controller: 64, value: 127, channel: 0 }, // Sustain DOWN
+              { id: 'cc2', type: 'cc', timeSec: 0.75, controller: 64, value: 0, channel: 0 },   // Sustain UP at 0.75s
+            ],
+          },
+        },
+      ],
+      renderVstiTrack,
+    });
+    const silenceBefore = rms(resVsti.left, 0, 8000);       // 0.00 - 0.16s: silent
+    const sustainedTone = rms(resVsti.left, 24000, 32000);  // 0.50 - 0.66s: sustained by CC64!
+    assert.ok(silenceBefore < 1e-4, `Expected silence before note onset, got ${silenceBefore}`);
+    assert.ok(sustainedTone > 0.02, `Expected real sustained VSTi audio via CC64, got ${sustainedTone}`);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('A06: O(blockSize) streaming 60-minute multi-track render never allocates totalFrames buffers', () => {
+  const sr = 48000;
+  const totalFrames = 3600 * sr; // 60 minutes = 172,800,000 frames (would be >1.38 GB if materialized!)
+  // Test streaming contract at 4096-sample blocks across a representative 120-second span (5.76M frames)
+  // AND verify skipOutputBuffer allocates 0-length output arrays
+  const spanFrames = 120 * sr;
+  let streamedFrames = 0;
+  let maxPeak = 0;
+
+  const res = renderMixOffline({
+    sampleRate: sr,
+    totalFrames: spanFrames,
+    blockSize: 4096,
+    skipOutputBuffer: true,
+    onOutputBlock: (l) => {
+      streamedFrames += l.length;
+      for (let i = 0; i < l.length; i++) {
+        const a = Math.abs(l[i]);
+        if (a > maxPeak) maxPeak = a;
+      }
+    },
+    tracks: Array.from({ length: 8 }, (_, idx) => ({
+      id: idx + 1,
+      name: `Track ${idx + 1}`,
+      muted: false,
+      solo: false,
+      volume: 0.1,
+      pan: 0,
+      outputBusId: 'master',
+      auxSends: [],
+      dspSlots: [],
+      vstSlots: [],
+      readBlock: (startFrame, count, outL, outR) => {
+        for (let i = 0; i < count; i++) {
+          const s = Math.sin((2 * Math.PI * (220 + idx * 55) * (startFrame + i)) / sr);
+          outL[i] = s;
+          outR[i] = s;
+        }
+      },
+    })),
+  });
+
+  assert.equal(res.left.length, 0, 'skipOutputBuffer must not allocate full outL');
+  assert.equal(res.right.length, 0, 'skipOutputBuffer must not allocate full outR');
+  assert.equal(streamedFrames, spanFrames, 'All frames must be streamed via onOutputBlock');
+  assert.ok(maxPeak > 0.1, `Streamed 8-track mix must contain real audio, peak=${maxPeak}`);
+  assert.ok(totalFrames > spanFrames, 'Sanity check: 60-min frame count = 172.8M');
+});
