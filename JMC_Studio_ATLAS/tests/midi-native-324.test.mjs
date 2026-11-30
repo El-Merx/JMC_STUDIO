@@ -53,16 +53,23 @@ function buildThreeTrackSmfFixture() {
   return new Uint8Array(midi.toArray());
 }
 
-test('D01: Electron main.cjs permits WebMIDI strictly on local origin while renderer enforces sysex:false and hardening stays intact', () => {
+test('D01 & Section 33: Electron main.cjs permits WebMIDI strictly on local origin while midiLiveService enforces sysex:false, hardening stays intact, and version 3.3.0 is coherent', () => {
   const mainCjs = fs.readFileSync(path.join(APP_DIR, 'desktop', 'main.cjs'), 'utf8');
-  const midiLiveTsx = fs.readFileSync(path.join(APP_DIR, 'src', 'components', 'MidiLivePanel.tsx'), 'utf8');
+  const midiServiceTs = fs.readFileSync(path.join(APP_DIR, 'src', 'audio', 'midiLiveService.ts'), 'utf8');
+  const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8'));
+  const studioMjs = fs.readFileSync(path.join(APP_DIR, 'server', 'studio.mjs'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(APP_DIR, 'index.html'), 'utf8');
   assert.match(mainCjs, /'midi'/, 'desktop/main.cjs must allow midi permission on trusted local origin');
   assert.match(mainCjs, /'midiSysex'/, 'desktop/main.cjs must handle Chromium M124+ BlockMidiByDefault midiSysex prompt on trusted local origin');
   assert.match(mainCjs, /trusted\(/, 'desktop/main.cjs must restrict permissions strictly to trusted local origin');
   assert.match(mainCjs, /contextIsolation:\s*true/, 'contextIsolation must remain enabled');
   assert.match(mainCjs, /sandbox:\s*true/, 'sandbox must remain enabled');
   assert.match(mainCjs, /nodeIntegration:\s*false/, 'nodeIntegration must remain disabled');
-  assert.match(midiLiveTsx, /requestMIDIAccess\(\{\s*sysex:\s*false\s*\}\)/, 'Renderer must request non-SysEx WebMIDI (sysex: false)');
+  assert.match(midiServiceTs, /requestMIDIAccess\(\{\s*sysex:\s*false\s*\}\)/, 'Persistent midiLiveService must request non-SysEx WebMIDI (sysex: false)');
+  assert.equal(pkg.version, '3.3.0', 'package.json version must be unified at 3.3.0');
+  assert.ok(mainCjs.includes('3.3.0'), 'desktop/main.cjs must declare 3.3.0');
+  assert.ok(studioMjs.includes('3.3.0'), 'server/studio.mjs must declare 3.3.0');
+  assert.ok(indexHtml.includes('3.3.0'), 'index.html must declare 3.3.0');
 });
 
 test('MIDI-01/MIDI-02/MIDI-07: 3-track SMF with CC11/CC64/PitchBend + 3/4->4/4 + tempo change parses & round-trips without WAV', () => {

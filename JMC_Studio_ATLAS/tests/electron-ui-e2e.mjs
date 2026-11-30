@@ -157,22 +157,59 @@ try {
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
 
-  // 1. Verify Home screen rendered with ATLAS 3.2.1
+  // 1. Verify Home screen + PROJECT REVOLUTION ATLAS WORKSPACE modular shell (Browser + Inspector + Bottom Dock)
   const homeInfo = await waitUntil(
     cdp,
     `(() => {
       const h1 = document.querySelector('#atlas-home-title');
-      if (!h1) return null;
-      return { title: h1.textContent?.trim(), hero: document.querySelector('.atlas-home-hero small')?.textContent?.trim() };
+      const shell = document.querySelector('[data-testid="atlas-workspace-shell"]');
+      const browser = document.querySelector('[data-testid="atlas-browser-dock"]');
+      const inspector = document.querySelector('[data-testid="atlas-smart-inspector"]');
+      const dock = document.querySelector('[data-testid="atlas-bottom-dock"]');
+      if (!h1 || !shell || !browser || !inspector || !dock) return null;
+      return {
+        title: h1.textContent?.trim(),
+        hero: document.querySelector('.atlas-home-hero small')?.textContent?.trim(),
+        hasShell: true,
+        hasBrowser: true,
+        hasInspector: true,
+        hasBottomDock: true,
+      };
     })()`,
-    'Home screen #atlas-home-title'
+    'Home screen & ATLAS WORKSPACE modular shell'
   );
-  recordStep('home_render', homeInfo);
+  recordStep('home_render_revolution_shell', homeInfo);
+
+  // 1b. Open Bottom Dock -> SIGNAL TRACE, verify live WebSocket PCM output sink & non-zero masterPeak with transport STOPPED (RT-01)
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-dock"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-trace-panel"]'))`, 'SIGNAL TRACE panel in Bottom Dock');
+  const homeShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e-revolution-home.png'), Buffer.from(homeShot.data, 'base64'));
+
+  const rtSinkCheck = await cdp.eval(`(async () => {
+    const H = { 'x-jmc-studio': '1', 'Content-Type': 'application/json' };
+    await fetch('/api/live/diagnostic', { method: 'POST', headers: H, body: JSON.stringify({ testTone: true }) });
+    await new Promise(r => setTimeout(r, 180));
+    const trace = await fetch('/api/live/trace', { headers: { 'x-jmc-studio': '1' } }).then(r => r.json());
+    await fetch('/api/live/midi/panic', { method: 'POST', headers: H, body: JSON.stringify({}) });
+    return {
+      engineRunning: trace.engineRunning,
+      outputSinksConnected: trace.outputSinksConnected,
+      blocksRendered: trace.blocksRendered,
+      masterPeak: trace.masterPeak,
+    };
+  })()`);
+  if (!rtSinkCheck.engineRunning || rtSinkCheck.outputSinksConnected < 1 || rtSinkCheck.blocksRendered < 1 || rtSinkCheck.masterPeak <= 0.005) {
+    throw new Error('RT-01 realtime PCM output sink check failed in Electron: ' + JSON.stringify(rtSinkCheck));
+  }
+  recordStep('signal_realtime_pcm_sink_rt01', rtSinkCheck);
+  // Collapse bottom dock so subsequent views have full vertical height
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-dock"]')?.click(); true;`);
 
   // Enable QA synthetic option in UI without touching production code paths
   await cdp.eval(`window.__JMC_QA_MODE__ = true; true;`);
 
-  // 2. Open HardwareModal -> verify tabbed Config Center (Audio, MIDI LIVE, Almacenamiento, Guía) + D01 WebMIDI permission + configure SIGNAL CORE synthetic multichannel [1,2,4,8]
+  // 2. Open HardwareModal -> verify tabbed Config Center (Audio, MIDI LIVE, SIGNAL TRACE, Almacenamiento, Guía) + D01 WebMIDI permission + configure SIGNAL CORE synthetic multichannel [1,2,4,8]
   await cdp.eval(`(() => {
     const btn = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Dispositivos'));
     if (!btn) throw new Error('Botón Dispositivos no encontrado');
@@ -192,16 +229,18 @@ try {
   }
   recordStep('webmidi_permission_d01', webMidiCheck);
 
-  // Verify tabbed panels in HardwareModal (MIDI LIVE, Almacenamiento, Guía)
+  // Verify tabbed panels in HardwareModal (MIDI LIVE, SIGNAL TRACE, Almacenamiento, Guía)
   await cdp.eval(`document.querySelector('[data-testid="hardware-tab-midi"]')?.click(); true;`);
   await waitUntil(cdp, `document.querySelector('[role="dialog"]')?.textContent?.includes('MIDI LIVE')`, 'MIDI LIVE tab');
+  await cdp.eval(`document.querySelector('[data-testid="hardware-tab-trace"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-trace-panel"]'))`, 'SIGNAL TRACE tab');
   await cdp.eval(`document.querySelector('[data-testid="hardware-tab-storage"]')?.click(); true;`);
   await waitUntil(cdp, `document.querySelector('[role="dialog"]')?.textContent?.includes('Almacenamiento y Ubicaciones')`, 'Storage tab');
   await cdp.eval(`document.querySelector('[data-testid="hardware-tab-guide"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-guide-content"]'))`, 'Guide tab');
   await cdp.eval(`document.querySelector('[data-testid="hardware-tab-audio"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('select[aria-label="Backend de captura nativa"]'))`, 'Return to Audio tab');
-  recordStep('midi_and_storage_panels_ui', { midiLive: true, storageManager: true, studioGuide: true });
+  recordStep('midi_and_storage_panels_ui', { midiLive: true, signalTrace: true, storageManager: true, studioGuide: true });
 
   await cdp.eval(`(() => {
     const sel = document.querySelector('select[aria-label="Backend de captura nativa"]');
@@ -379,7 +418,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.2.4');
+    setter.call(inp, 'E2E Electron 3.3.0');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -387,16 +426,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.2.4')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.3.0')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.2.4');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.3.0');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.2.4', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.3.0', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

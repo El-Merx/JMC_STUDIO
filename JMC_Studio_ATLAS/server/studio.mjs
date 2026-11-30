@@ -138,7 +138,7 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.2.4',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.3.0',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
@@ -250,7 +250,7 @@ async function handle(req,res){
  if(req.method==='HEAD')res.end();else await pipeline(fs.createReadStream(file),res);
 }
 const server=http.createServer((req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Security-Policy',`default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ws://localhost:${port} ws://127.0.0.1:${port}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`);handle(req,res).catch(e=>{if(!res.headersSent&&!res.destroyed)json(res,[400,413].includes(e.statusCode)?e.statusCode:500,{message:e.message});else res.destroy();});});
-attachSignalLiveWebSocket(server,{signalLive,port});
+attachSignalLiveWebSocket(server,{signalLive:liveApi,port});
 server.on('error',e=>{console.error(e.code==='EADDRINUSE'?'El puerto '+port+' está ocupado. Cierra ATLAS o configura JMC_ATLAS_PORT; no se detuvo ningún proceso ajeno.':e.message);process.exitCode=1;});
 await cleanAtlasJobs(jobsRoot).catch(e=>console.warn('Limpieza temporal:',e.message));
 server.listen(port,'127.0.0.1',()=>{

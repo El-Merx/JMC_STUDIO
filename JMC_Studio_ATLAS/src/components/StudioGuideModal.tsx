@@ -57,7 +57,7 @@ export function StudioGuideContent({ compact = false }: StudioGuideContentProps)
       <div className="flex items-center gap-2 text-amber-300">
         <BookOpen className="w-4 h-4 shrink-0" />
         <p className="font-semibold">
-          Guía rápida de JMC Studio ATLAS 3.2.4 — Workspace Pro + MIDI Nativo
+          Guía rápida de JMC Studio ATLAS 3.3.0 — Workspace Pro + MIDI Nativo
         </p>
       </div>
       <div className="grid grid-cols-1 gap-2.5">

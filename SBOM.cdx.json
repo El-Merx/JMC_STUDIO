@@ -1,20 +1,20 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:bfa9276b-3f1d-47cc-aa82-cc934a96f374",
+  "serialNumber": "urn:uuid:a0e04c91-f779-45f7-abdf-88dc59f9da11",
   "version": 1,
   "metadata": {
     "component": {
       "type": "application",
-      "bom-ref": "pkg:generic/jmc-studio-atlas@3.2.4",
+      "bom-ref": "pkg:generic/jmc-studio-atlas@3.3.0",
       "name": "JMC Studio ATLAS",
-      "version": "3.2.4"
+      "version": "3.3.0"
     },
     "tools": [
       {
         "vendor": "JMC Studio",
         "name": "atlas-sbom-generator",
-        "version": "3.2.4"
+        "version": "3.3.0"
       }
     ]
   },
