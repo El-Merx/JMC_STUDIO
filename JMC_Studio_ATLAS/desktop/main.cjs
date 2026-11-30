@@ -15,7 +15,8 @@ function status(){return new Promise(resolve=>{const req=http.get({hostname:'127
 const wait=ms=>new Promise(r=>setTimeout(r,ms));let child=null,win=null,splash=null,closing=false,closeBusy=false,engineReady=false,quitting=false;
 function shutdown(){return new Promise(resolve=>{const req=http.request({hostname:'127.0.0.1',port,path:'/api/desktop/shutdown',method:'POST',headers:{'x-jmc-desktop-token':token},timeout:1200},res=>{res.resume();res.on('end',()=>resolve(res.statusCode===200));});req.on('error',()=>resolve(false));req.on('timeout',()=>{req.destroy();resolve(false);});req.end();});}
 function trusted(url){try{return new URL(url).origin===origin}catch{return false}}
-function allowed(p,details){if(['media','speaker-selection','fullscreen'].includes(p))return true;if(p==='midi')return !(details&&details.sysex);return false;}
+// Chromium M124+ (BlockMidiByDefault) routes requestMIDIAccess({ sysex: false }) through 'midiSysex' while Blink still enforces sysexEnabled=false.
+function allowed(p){return ['media','speaker-selection','fullscreen','midi','midiSysex'].includes(p);}
 const SPLASH_MS=Number(process.env.JMC_SPLASH_MS??15000);
 const iconFile=path.join(__dirname,'JMC-ATLAS-Beta-2.0.ico');
 async function openSplash(){

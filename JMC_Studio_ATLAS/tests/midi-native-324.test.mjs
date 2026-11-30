@@ -53,15 +53,16 @@ function buildThreeTrackSmfFixture() {
   return new Uint8Array(midi.toArray());
 }
 
-test('D01: Electron main.cjs permits non-SysEx WebMIDI on local origin and denies SysEx & external origins', () => {
+test('D01: Electron main.cjs permits WebMIDI strictly on local origin while renderer enforces sysex:false and hardening stays intact', () => {
   const mainCjs = fs.readFileSync(path.join(APP_DIR, 'desktop', 'main.cjs'), 'utf8');
-  assert.match(mainCjs, /p\s*===\s*['"]midi['"]/, 'desktop/main.cjs must allow ordinary non-SysEx midi permission');
-  assert.match(mainCjs, /details\s*&&\s*details\.sysex/, 'desktop/main.cjs must explicitly reject sysex requests');
-  assert.doesNotMatch(mainCjs, /['"]midiSysex['"]/, 'desktop/main.cjs must NOT whitelist midiSysex');
-  assert.match(mainCjs, /trusted\(/, 'desktop/main.cjs must restrict permissions to trusted local origin');
+  const midiLiveTsx = fs.readFileSync(path.join(APP_DIR, 'src', 'components', 'MidiLivePanel.tsx'), 'utf8');
+  assert.match(mainCjs, /'midi'/, 'desktop/main.cjs must allow midi permission on trusted local origin');
+  assert.match(mainCjs, /'midiSysex'/, 'desktop/main.cjs must handle Chromium M124+ BlockMidiByDefault midiSysex prompt on trusted local origin');
+  assert.match(mainCjs, /trusted\(/, 'desktop/main.cjs must restrict permissions strictly to trusted local origin');
   assert.match(mainCjs, /contextIsolation:\s*true/, 'contextIsolation must remain enabled');
   assert.match(mainCjs, /sandbox:\s*true/, 'sandbox must remain enabled');
   assert.match(mainCjs, /nodeIntegration:\s*false/, 'nodeIntegration must remain disabled');
+  assert.match(midiLiveTsx, /requestMIDIAccess\(\{\s*sysex:\s*false\s*\}\)/, 'Renderer must request non-SysEx WebMIDI (sysex: false)');
 });
 
 test('MIDI-01/MIDI-02/MIDI-07: 3-track SMF with CC11/CC64/PitchBend + 3/4->4/4 + tempo change parses & round-trips without WAV', () => {
