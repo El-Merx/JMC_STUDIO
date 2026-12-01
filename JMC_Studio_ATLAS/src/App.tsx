@@ -42,7 +42,7 @@ import {
 } from './utils/workspaceLayout';
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
-import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, toNativeChannelIndices, type NativeMonitorProfile } from './utils/signalCoreClient';
+import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, toNativeChannelIndices, getNativeWorkspaceStatus, type NativeMonitorProfile } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import {
@@ -1166,6 +1166,26 @@ export default function App() {
       throw error;
     }finally{nativeMonitorBusyRef.current=false;}
   };
+
+  useEffect(()=>{
+    if(nativeMonitorPhase!=='active')return;
+    let alive=true,pending=false;
+    const check=async()=>{
+      if(pending||nativeMonitorBusyRef.current)return;
+      pending=true;
+      try{
+        const current=await getNativeWorkspaceStatus();
+        if(alive&&!nativeMonitorBusyRef.current&&current.state!=='active'){
+          const message=current.lastError||'La sesión ASIO dejó de estar activa.';
+          midiLiveService.markNativeMonitoringLost(message);
+          setNativeMonitorPhase('error');setBannerNotice(message+' Cierra la sesión antes de volver a WebAudio.');
+        }
+      }catch{ /* Connection failure alone is not permission to resume compatibility audio. */ }
+      finally{pending=false;}
+    };
+    void check();const timer=setInterval(()=>void check(),1500);
+    return()=>{alive=false;clearInterval(timer);};
+  },[nativeMonitorPhase]);
 
   // Playback progress loop driven by the exact AudioContext master clock (supports Loop A–B & 40ms video drift correction)
   const startPlaybackLoop = useCallback(
