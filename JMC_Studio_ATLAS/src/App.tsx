@@ -42,7 +42,7 @@ import {
 } from './utils/workspaceLayout';
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
-import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
+import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, toNativeChannelIndices } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import {
@@ -1412,7 +1412,7 @@ export default function App() {
           const wavBlobObj = new Blob([wavAb], { type: 'audio/wav' });
           const audioBuffer = await studioAudioEngine.decodeAudioBlob(wavBlobObj);
           if (!audioBuffer) {
-            throw new Error(`No se pudo decodificar el canal nativo ${ch.channel}.`);
+            throw new Error(`No se pudo decodificar la entrada física ${ch.channel + 1}.`);
           }
           decodedEntries.push({
             channel: ch.channel,
@@ -1429,7 +1429,8 @@ export default function App() {
             const palette = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#f97316', '#22d3ee', '#c084fc'];
             for (const entry of decodedEntries) {
               const existingIdx = next.findIndex(
-                (t) => t.audioOnly && t.inputRoute?.leftChannel === entry.channel
+                (t) => t.audioOnly && t.inputRoute?.leftChannel === entry.channel &&
+                  t.inputRoute.deviceId === (hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native')
               );
               const url = URL.createObjectURL(entry.blob);
               if (existingIdx >= 0) {
@@ -1449,8 +1450,8 @@ export default function App() {
                 maxId += 1;
                 next.push({
                   id: maxId,
-                  name: `In ${entry.channel} (${hardware.settings.audioDriverBackend?.toUpperCase() || 'SIGNAL'})`,
-                  accentColor: palette[(entry.channel - 1) % palette.length],
+                  name: `In ${entry.channel + 1} (${hardware.settings.audioDriverBackend?.toUpperCase() || 'SIGNAL'})`,
+                  accentColor: palette[entry.channel % palette.length],
                   mirrored: false,
                   fitMode: 'cover',
                   zoom: 1,
@@ -1840,8 +1841,9 @@ export default function App() {
                   const res = await startNativeRecording({
                     backend: apiBackend,
                     device: hardware.settings.nativeAudioDeviceId || undefined,
-                    arm: armedChannels,
+                    arm: toNativeChannelIndices(armedChannels),
                     sampleRate,
+                    block: bufferFrames,
                     format,
                     realtime: true,
                   });
