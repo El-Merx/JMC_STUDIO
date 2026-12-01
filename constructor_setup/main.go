@@ -15,7 +15,8 @@ import (
 	"time"
 )
 
-const installerVersion = "3.5.4.1"
+const installerVersion = "3.5.4"
+const hotfixVersion = "3.5.4.1"
 
 type setupOptions struct {
 	verifyOnly bool
@@ -234,11 +235,11 @@ func run() error {
 
 	var ui *bootstrapUI
 	if runtime.GOOS == "windows" && !opts.silent && !opts.verifyOnly {
-		ui = startBootstrapUI("JMC Studio ATLAS "+installerVersion+" - Preparando instalador", "Iniciando preparacion del instalador...")
+		ui = startBootstrapUI("JMC Studio ATLAS "+installerVersion+" - Preparando instalacion ("+hotfixVersion+")", "Iniciando preparacion del instalador...")
 		defer ui.Close()
 	}
 
-	fmt.Printf("JMC Studio ATLAS %s precompiled - Instalador Profesional (%s)\n", installerVersion, opts.mode)
+	fmt.Printf("JMC Studio ATLAS %s (Instalador %s) precompiled - Instalador Profesional (%s)\n", installerVersion, hotfixVersion, opts.mode)
 	baseTemp := opts.stagingDir
 	if baseTemp != "" {
 		if err = os.MkdirAll(baseTemp, 0700); err != nil {
