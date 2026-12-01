@@ -549,6 +549,9 @@ export function createSignalLiveEngine() {
       eventsDelivered: prev?.eventsDelivered ?? 0,
       lastPeak: prev?.lastPeak ?? 0,
       lastRms: prev?.lastRms ?? 0,
+      tailActive: prev?.tailActive ?? false,
+      tailSilentBlocks: prev?.tailSilentBlocks ?? 0,
+      outputChannel: prev?.outputChannel ?? 0, // 0 = preserve source channel (0..15), 1..16 = explicit remap
       stream,
       pendingEvents: prev?.pendingEvents ?? [],
       activeNotes: prev?.activeNotes ?? new Map(), // `${deviceId}:${ch}:${pitch}` -> { pitch, startSec, velocity, channel, deviceId }
@@ -624,13 +627,17 @@ export function createSignalLiveEngine() {
   function releasePlaybackNotes(route) {
     let released = 0;
     for (const active of route.playbackActivePitches.values()) {
-      route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: 0 });
+      route.pendingEvents.push({ type: 'noteOff', channel: active.channel ?? 0, pitch: active.pitch, velocity: 0, sampleOffset: 0 });
       released++;
     }
     route.playbackActivePitches.clear();
     if (route.sustainDown) {
       route.pendingEvents.push({ type: 'cc', kind: 2, pitch: 64, velocity: 0, sampleOffset: 0 });
       route.sustainDown = false;
+    }
+    if (released > 0) {
+      route.tailActive = true;
+      route.tailSilentBlocks = 0;
     }
     return released;
   }
@@ -753,7 +760,9 @@ export function createSignalLiveEngine() {
         const pitch = Math.max(0, Math.min(127, Math.round(Number(ev.pitch))));
         const noteKey = `${deviceId}:${ch}:${pitch}`;
         route.activeNotes.set(noteKey, { pitch, startSec: timeSec, velocity: vel127, channel: ch, deviceId });
-        route.pendingEvents.push({ type: 'noteOn', pitch, velocity: velNorm, sampleOffset });
+        route.pendingEvents.push({ type: 'noteOn', channel: ch, pitch, velocity: velNorm, sampleOffset });
+        route.tailActive = true;
+        route.tailSilentBlocks = 0;
       } else if (ev.type === 'noteOff' || (ev.type === 'noteOn' && Number(ev.velocity) === 0)) {
         const pitch = Math.max(0, Math.min(127, Math.round(Number(ev.pitch))));
         const noteKey = `${deviceId}:${ch}:${pitch}`;
@@ -762,7 +771,10 @@ export function createSignalLiveEngine() {
           route.activeNotes.delete(noteKey);
           if (route.recording) finalizeRecordedNote(route, active, timeSec);
         }
-        route.pendingEvents.push({ type: 'noteOff', pitch, velocity: 0, sampleOffset });
+        route.pendingEvents.push({ type: 'noteOff', channel: ch, pitch, velocity: 0, sampleOffset });
+        // F05: Keep rendering natural release tail after Note Off until true silence
+        route.tailActive = true;
+        route.tailSilentBlocks = 0;
       } else if (ev.type === 'cc' || ev.type === 'pitch_bend' || ev.type === 'program_change' || ev.type === 'channel_pressure') {
         queueControlToRoute(route, ev, sampleOffset);
         if (route.recording) {
@@ -782,19 +794,28 @@ export function createSignalLiveEngine() {
 
   /**
    * Render the next realtime audio block from a track's persistent VSTi worker,
-   * draining queued MIDI events with exact sampleOffset and optional live parameter changes.
+   * draining queued MIDI events with exact sampleOffset, preserved MIDI channel (0..15), and optional live parameter changes.
    */
   async function renderMidiRouteBlock(trackId, frames = 256, { params } = {}) {
     const route = midiRoutes.get(String(trackId));
     if (!route?.stream) throw new Error(`No hay VSTi realtime activo en pista ${trackId}.`);
     const rawEvents = route.pendingEvents.splice(0, route.pendingEvents.length);
-    const events = rawEvents.map((e) => ({
-      offset: e.sampleOffset ?? 0,
-      kind: e.kind ?? (e.type === 'noteOn' ? 1 : 0),
-      on: e.type === 'noteOn',
-      pitch: e.pitch,
-      velocity: e.velocity ?? 0.8,
-    }));
+    const events = rawEvents.map((e) => {
+      const kind = e.kind ?? (e.type === 'noteOn' ? 1 : 0);
+      let packedPitch = e.pitch;
+      if (kind !== 2) {
+        const srcCh = Number.isFinite(Number(e.channel)) ? (Number(e.channel) & 0x0f) : 0;
+        const effCh = route.outputChannel > 0 ? ((route.outputChannel - 1) & 0x0f) : srcCh;
+        packedPitch = (effCh << 8) | (Number(e.pitch) & 0x7f);
+      }
+      return {
+        offset: e.sampleOffset ?? 0,
+        kind,
+        on: e.type === 'noteOn',
+        pitch: packedPitch,
+        velocity: e.velocity ?? 0.8,
+      };
+    });
     const silent = new Float32Array(frames);
     const t0 = performance.now();
     const res = await route.stream.process(silent, silent, { events, params: params || undefined });
@@ -805,11 +826,30 @@ export function createSignalLiveEngine() {
       const a = Math.max(Math.abs(res.L[i]), Math.abs(res.R[i]));
       if (a > peak) peak = a;
     }
+    // F05: Track natural release tail energy; stop tail only after sustained silence with no held notes/sustain
+    const hasLiveSource =
+      route.activeNotes.size > 0 ||
+      route.playbackActivePitches.size > 0 ||
+      route.sustainDown ||
+      route.pendingEvents.length > 0 ||
+      peak > 1e-5;
+    if (hasLiveSource) {
+      route.tailSilentBlocks = 0;
+      if (peak > 1e-5 || route.activeNotes.size > 0 || route.playbackActivePitches.size > 0 || route.sustainDown) {
+        route.tailActive = true;
+      }
+    } else if (route.tailActive) {
+      route.tailSilentBlocks = (route.tailSilentBlocks || 0) + 1;
+      const minTailBlocks = Math.max(24, Math.ceil((route.stream.tailSamples || 0) / Math.max(1, frames)));
+      if (route.tailSilentBlocks >= minTailBlocks) {
+        route.tailActive = false;
+      }
+    }
     return { left: res.L, right: res.R, peak, eventsDispatched: events.length, elapsedMs };
   }
 
   /**
-   * Advance a track's editable MIDI clip sequencer by one audio block and render directly through its persistent VSTi (MIDI-05/MIDI-06).
+   * Advance a track's editable MIDI clip sequencer by one audio block and render directly through its persistent VSTi (MIDI-05/MIDI-06/F03).
    */
   async function advanceMidiPlaybackBlock(trackId, frames = 256, { params } = {}) {
     const route = midiRoutes.get(String(trackId));
@@ -833,8 +873,10 @@ export function createSignalLiveEngine() {
       for (const [pk, active] of [...route.playbackActivePitches.entries()]) {
         if (active.endSec < t1) {
           const off = Math.min(frames - 1, Math.max(0, Math.round((active.endSec - t0) * sr)));
-          route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: off });
+          route.pendingEvents.push({ type: 'noteOff', channel: active.channel ?? 0, pitch: active.pitch, velocity: 0, sampleOffset: off });
           route.playbackActivePitches.delete(pk);
+          route.tailActive = true;
+          route.tailSilentBlocks = 0;
         }
       }
 
@@ -851,13 +893,16 @@ export function createSignalLiveEngine() {
         if (n.startSec >= t0 && n.startSec < t1) {
           const off = Math.min(frames - 1, Math.max(0, Math.round((n.startSec - t0) * sr)));
           const velNorm = Math.max(0.01, Math.min(1, (n.velocity ?? 100) / 127));
-          const ch = Number(n.channel ?? 0);
+          const ch = Number(n.channel ?? 0) & 0x0f;
           const pitch = Math.max(0, Math.min(127, Math.round(n.pitch)));
           const endSec = n.startSec + Math.max(0.015, n.durationSec);
-          route.pendingEvents.push({ type: 'noteOn', pitch, velocity: velNorm, sampleOffset: off });
+          route.pendingEvents.push({ type: 'noteOn', channel: ch, pitch, velocity: velNorm, sampleOffset: off });
+          route.eventsDelivered++;
+          route.tailActive = true;
+          route.tailSilentBlocks = 0;
           if (endSec < t1) {
             const offEnd = Math.min(frames - 1, Math.max(off + 1, Math.round((endSec - t0) * sr)));
-            route.pendingEvents.push({ type: 'noteOff', pitch, velocity: 0, sampleOffset: offEnd });
+            route.pendingEvents.push({ type: 'noteOff', channel: ch, pitch, velocity: 0, sampleOffset: offEnd });
           } else {
             route.playbackActivePitches.set(`${ch}:${pitch}`, { pitch, channel: ch, endSec });
           }
@@ -975,7 +1020,13 @@ export function createSignalLiveEngine() {
       const shouldRun =
         Boolean(route.stream) &&
         !route.stream.faulted &&
-        (monitoring || route.playbackPlaying || route.activeNotes.size > 0 || route.pendingEvents.length > 0);
+        (monitoring ||
+          route.playbackPlaying ||
+          route.activeNotes.size > 0 ||
+          route.playbackActivePitches.size > 0 ||
+          route.sustainDown ||
+          route.tailActive ||
+          route.pendingEvents.length > 0);
       if (!shouldRun) {
         route.lastPeak *= 0.85;
         route.lastRms *= 0.85;
@@ -1292,6 +1343,9 @@ export function createSignalLiveEngine() {
         vstiPluginName: r.vstiPluginName,
         latencySamples: r.stream?.latencySamples ?? 0,
         activeNoteCount: r.activeNotes.size + r.playbackActivePitches.size,
+        tailActive: Boolean(r.tailActive),
+        sustainDown: Boolean(r.sustainDown),
+        outputChannel: r.outputChannel ?? 0,
         eventsDelivered: r.eventsDelivered,
         lastPeak: Number(r.lastPeak.toFixed(4)),
         lastRms: Number(r.lastRms.toFixed(4)),
@@ -1350,7 +1404,7 @@ export function createSignalLiveEngine() {
     for (const route of midiRoutes.values()) {
       if (trackId != null && String(route.trackId) !== String(trackId)) continue;
       for (const active of route.activeNotes.values()) {
-        route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: 0 });
+        route.pendingEvents.push({ type: 'noteOff', channel: active.channel ?? 0, pitch: active.pitch, velocity: 0, sampleOffset: 0 });
         cleared++;
       }
       route.activeNotes.clear();

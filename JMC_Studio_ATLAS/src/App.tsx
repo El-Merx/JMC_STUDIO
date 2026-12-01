@@ -6,7 +6,7 @@ import { origin } from './utils/originRuntime';
 import * as ReactU1 from "react";
 import * as JsxU1 from "react/jsx-runtime";
 import {createDesktopExtras,captureRoute,inspectMidi,clearInspectedMidi,readRoute,streamMatches} from "./utils/desktopU1.mjs";
-import {midiMeterAt,type MeterBeatGrid} from './utils/tempoAnalysis';
+import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from './utils/tempoAnalysis';
 import {matchRecordedAudio,plausibleAvMatch} from './utils/avAlign';
 import {exportRange,visualPlan,captureVideoTrim,type ExportScope} from './utils/avRange';
 import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMovedClips,clipExtent,clipSourceTime,clipVisible,regionStart,type ClipRegion} from './utils/clipEditing';
@@ -434,22 +434,26 @@ export default function App() {
     }
 
     const referenceTracks = activeTracksRef.current.filter(
-      (track) => track.id !== excludeTrackId && Boolean(track.videoUrl)
+      (track) => track.id !== excludeTrackId && (Boolean(track.videoUrl) || Boolean(track.referenceInfo?.grid))
     );
     const guide = chooseTempoTrack(referenceTracks, excludeTrackId);
 
-    if (!guide?.audioBuffer) {
+    if (!guide || (!guide.referenceInfo?.grid && !guide.audioBuffer)) {
       referenceBeatGridRef.current = null;
       if (referenceTracks.length > 0) {
         setBannerNotice(
-          'La primera capa no tiene audio decodificado para seguir su pulso. La reproducción seguirá, pero el clic usará el BPM manual.'
+          'La guía no tiene mapa métrico ni audio decodificado para seguir su pulso. El clic usará el BPM manual.'
         );
       }
       return null;
     }
 
-    const analysis = guide.referenceInfo ? guide.referenceInfo.grid : analyzeReferenceTempo(originalClipAudio(guide.audioBuffer));
-    if (!analysis || (analysis.confidence < 0.16 && !(guide.referenceInfo?.source==='neural'&&analysis.confidenceMeasured===false))) {
+    const analysis = guide.referenceInfo?.grid
+      ? guide.referenceInfo.grid
+      : guide.audioBuffer
+      ? analyzeReferenceTempo(originalClipAudio(guide.audioBuffer))
+      : null;
+    if (!analysis || (analysis.confidence < 0.16 && !(guide.referenceInfo?.source==='neural'&&analysis.confidenceMeasured===false) && !guide.referenceInfo?.midi)) {
       referenceBeatGridRef.current = null;
       setBannerNotice(
         'No pude detectar un pulso estable en la primera capa. La guía seguirá sonando, pero el clic conservará el BPM manual. Puedes apagar el clic si no coincide.'
@@ -459,12 +463,14 @@ export default function App() {
 
     const guideOffsetSec = (guide.startSec??0)+guide.mix.syncOffsetMs / 1000;
     const guideTrimSec = guide.audioOnly ? Math.max(0, guide.trimStartSec || 0) : 0;
-    // Convert positions in the stored AudioBuffer into the project timeline,
-    // matching the same trim + user offset rules used by track playback.
-    referenceBeatGridRef.current = analysis.beatTimesSec
-      .map((beat) => beat - guideTrimSec + guideOffsetSec + (metronomeRef.current.clickOffsetMs??0)/1000)
-      .filter(Number.isFinite);
-    if(analysis.meterBeats?.length===referenceBeatGridRef.current.length)referenceBeatGridRef.current.meterBeats=analysis.meterBeats;
+    const shiftSec = -guideTrimSec + guideOffsetSec + (metronomeRef.current.clickOffsetMs??0)/1000;
+    // F02: Convert beat positions into project timeline while preserving exact meterBeats pairing
+    const paired = buildPairedMetricGrid(analysis.beatTimesSec, analysis.meterBeats, shiftSec);
+    if (!paired) {
+      referenceBeatGridRef.current = null;
+      return null;
+    }
+    referenceBeatGridRef.current = paired;
     const currentSettings = metronomeRef.current;
     const beats = referenceBeatGridRef.current;
     const metric = midiMeterAt(beats,beats.meterBeats,positionSec);
@@ -2351,13 +2357,18 @@ export default function App() {
         metronome={metronome}
         metroBeat={metroBeat}
         autoMeter={activeMidiMeter}
+        autoSourceLabel={
+          rhythmGuide?.referenceInfo?.grid
+            ? `${rhythmGuide.referenceInfo.midi ? 'MIDI' : rhythmGuide.referenceInfo.source === 'manual' ? 'Manual' : 'Guía'} · ${rhythmGuide.name}`
+            : null
+        }
         hasAnyTakes={hasAnyTakes}
         armedTrackName={armedTrack?.name ?? 'Pista 1'}
         savedProjectsCount={savedProjects.length}
         toolbarOpen={toolbarOpen}
         mixerOpen={mixerOpen}
         projectName={currentProjectName}
-        versionLabel="3.5.2"
+        versionLabel="3.5.3"
         onRewindToStart={handleRewindToStart}
         onPlayPause={() => void handlePlayPause()}
         onStop={() => { if (statusRef.current === 'recording' || statusRef.current === 'counting_in') void stopRecordingTake(); else stopAll(); }}
@@ -2440,7 +2451,7 @@ export default function App() {
           <div className="flagship-hero-copy">
             <div className="flex items-center gap-2.5 mb-2">
               <img src="/jmc-icon.png" alt="" width="40" height="40" className="rounded-[10px] shrink-0" />
-              <small className="flagship-hero-eyebrow">JMC STUDIO ATLAS · FLAGSHIP GLASS / 3.5.2 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
+              <small className="flagship-hero-eyebrow">JMC STUDIO ATLAS · FLAGSHIP GLASS / 3.5.3 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
             </div>
             <h1 id="atlas-home-title">JMC Studio</h1>
             <p>Estación audiovisual de precisión: grabación multicámara, SIGNAL Console, VST3/VSTi en tiempo real, MIDI nativo y exportación profesional.</p>
@@ -2664,7 +2675,11 @@ export default function App() {
             return [...prev, ...additions.filter((a) => !existingIds.has(a.id))];
           });
           if (adoptTempo && Number.isFinite(parsed.grid.bpm)) {
-            updateMetronomeFromControl({ bpm: Math.max(40, Math.min(240, Math.round(parsed.grid.bpm))) });
+            const hasMetricMap = (parsed.grid.beatTimesSec?.length ?? 0) >= 2;
+            updateMetronomeFromControl({
+              bpm: Math.max(40, Math.min(240, Math.round(parsed.grid.bpm * 10) / 10)),
+              followReferenceTempo: hasMetricMap,
+            });
           }
           for (let i = 0; i < additions.length; i++) {
             const tr = additions[i];
@@ -3231,7 +3246,7 @@ export default function App() {
             }),
           }).catch(() => {});
         }}
-        buildLabel={`ATLAS 3.5.2 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
+        buildLabel={`ATLAS 3.5.3 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
       />
       </div>
 

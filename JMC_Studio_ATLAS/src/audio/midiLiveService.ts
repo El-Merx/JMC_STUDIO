@@ -483,7 +483,7 @@ class MidiLiveService {
         body: JSON.stringify({
           trackId: track.id,
           gain: faderToGain(track.mix.volume),
-          pan: track.mix.pan / 100,
+          pan: Math.max(-1, Math.min(1, Number(track.mix.pan) || 0)),
           muted: track.mix.muted,
           solo: track.mix.solo,
           monitorMode: monMode,
@@ -617,6 +617,8 @@ class MidiLiveService {
         continue;
       }
       try {
+        // F03: Ensure the track's VSTi route is open & synced before starting clip playback
+        await this.syncTrackToEngine(t, false);
         const r = await fetch('/api/live/midi/playback/set', {
           method: 'POST',
           headers: { ...H, 'Content-Type': 'application/json' },

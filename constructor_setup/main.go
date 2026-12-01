@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const installerVersion = "3.5.2"
+const installerVersion = "3.5.3"
 
 type setupOptions struct {
 	verifyOnly bool

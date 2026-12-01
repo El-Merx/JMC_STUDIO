@@ -993,7 +993,7 @@ private:
         reusedEventList_.events.clear();
         for (const ScheduledEvent& e : evs) {
             if (e.kind == 2) {
-                // S06: Audio-thread safe MIDI CC/PitchBend/Aftertouch via IMidiMapping -> IParameterChanges ONLY (never call ctrl->setParamNormalized here!)
+                // S06/F05: Audio-thread safe MIDI CC/PitchBend/Aftertouch via IMidiMapping -> IParameterChanges ONLY
                 if (midiMap_) {
                     auto ctrlNum = static_cast<CtrlNumber>(e.pitch & 0xFFFF);
                     auto ch = static_cast<int16>((e.pitch >> 16) & 0x0F);
@@ -1015,25 +1015,26 @@ private:
             ev.flags = Event::kIsLive;
             int16 ch = static_cast<int16>((e.pitch >> 8) & 0x0F);
             int16 notePitch = static_cast<int16>(e.pitch & 0xFF);
+            int32 noteId = (static_cast<int32>(ch) << 8) | static_cast<int32>(notePitch);
             if (e.kind == 3) {
                 ev.type = Event::kPolyPressureEvent;
                 ev.polyPressure.channel = ch;
                 ev.polyPressure.pitch = notePitch;
                 ev.polyPressure.pressure = e.velocity;
-                ev.polyPressure.noteId = notePitch;
+                ev.polyPressure.noteId = noteId;
             } else if (e.kind == 1 || e.on) {
                 ev.type = Event::kNoteOnEvent;
                 ev.noteOn.channel = ch;
                 ev.noteOn.pitch = notePitch;
                 ev.noteOn.velocity = e.velocity;
                 ev.noteOn.length = 0;
-                ev.noteOn.noteId = notePitch;
+                ev.noteOn.noteId = noteId;
             } else {
                 ev.type = Event::kNoteOffEvent;
                 ev.noteOff.channel = ch;
                 ev.noteOff.pitch = notePitch;
                 ev.noteOff.velocity = 0.0f;
-                ev.noteOff.noteId = notePitch;
+                ev.noteOff.noteId = noteId;
             }
             reusedEventList_.events.push_back(ev);
         }
@@ -1068,17 +1069,22 @@ private:
             return false;
         }
 
-        // Extract main stereo output cleanly (handling mono-out duplication & zero-bus safety)
-        if (!outScratch_.empty() && activeOut_[0] && !outScratch_[0].empty()) {
-            std::memcpy(outL, outScratch_[0][0].data(), nf * sizeof(float));
-            if (outScratch_[0].size() >= 2) {
-                std::memcpy(outR, outScratch_[0][1].data(), nf * sizeof(float));
+        // F03: Sum all active output buses into stereo outL/outR so multi-output VSTi (e.g. drums/bass) never drop buses 1+
+        std::memset(outL, 0, nf * sizeof(float));
+        std::memset(outR, 0, nf * sizeof(float));
+        for (size_t b = 0; b < outScratch_.size(); ++b) {
+            if (b >= activeOut_.size() || !activeOut_[b] || outScratch_[b].empty()) continue;
+            const float* srcL = outScratch_[b][0].data();
+            const float* srcR = outScratch_[b].size() >= 2 ? outScratch_[b][1].data() : srcL;
+            if (b == 0) {
+                std::memcpy(outL, srcL, nf * sizeof(float));
+                std::memcpy(outR, srcR, nf * sizeof(float));
             } else {
-                std::memcpy(outR, outScratch_[0][0].data(), nf * sizeof(float));
+                for (size_t i = 0; i < nf; ++i) {
+                    outL[i] += srcL[i];
+                    outR[i] += srcR[i];
+                }
             }
-        } else {
-            std::memset(outL, 0, nf * sizeof(float));
-            std::memset(outR, 0, nf * sizeof(float));
         }
         return true;
     }

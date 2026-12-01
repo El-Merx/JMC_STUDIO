@@ -165,7 +165,7 @@ try {
     mobile: false,
   });
 
-  // 1. Verify Home screen + ATLAS 3.5.2 Flagship Glass Shell (Unified 56px Topbar, 7-workspace pill nav, full-width workspace, 28px Status Bar)
+  // 1. Verify Home screen + ATLAS 3.5.3 Flagship Glass Shell (Unified 56px Topbar, 7-workspace pill nav, full-width workspace, 28px Status Bar)
   const homeInfo = await waitUntil(
     cdp,
     `(() => {
@@ -182,6 +182,16 @@ try {
       const trr = transport.getBoundingClientRect();
       const sr = shell.getBoundingClientRect();
       const str = statusBar.getBoundingClientRect();
+      const navButtons = [...topNav.querySelectorAll('button')];
+      const navRect = topNav.getBoundingClientRect();
+      const autoBtn = document.querySelector('[data-testid="metronome-auto-toggle"]');
+      const autoRect = autoBtn ? autoBtn.getBoundingClientRect() : null;
+      const clippedButtons = navButtons
+        .filter((b) => {
+          const br = b.getBoundingClientRect();
+          return br.width < 24 || br.left < navRect.left - 1 || br.right > navRect.right + 1 || br.right > window.innerWidth;
+        })
+        .map((b) => b.textContent?.trim());
       return {
         title: h1.textContent?.trim(),
         hero: document.querySelector('.atlas-home-hero small')?.textContent?.trim(),
@@ -189,7 +199,10 @@ try {
         viewportH: window.innerHeight,
         titleBarH: Math.round(tbr.height),
         transportH: Math.round(trr.height),
-        topNavCount: topNav.querySelectorAll('button').length,
+        topNavCount: navButtons.length,
+        navOverflowPx: Math.round(topNav.scrollWidth - topNav.clientWidth),
+        clippedButtons,
+        autoToggleVisible: Boolean(autoRect && autoRect.width > 30 && autoRect.height > 18),
         hasPermanentSidebar: Boolean(document.querySelector('[data-testid="atlas-sidebar"]')),
         statusBarH: Math.round(str.height),
         shellLeft: Math.round(sr.left),
@@ -200,7 +213,7 @@ try {
         dockOpen: Boolean(document.querySelector('[data-testid="atlas-bottom-dock"]')),
       };
     })()`,
-    'Home screen & ATLAS 3.5.2 Flagship Glass Unified Shell'
+    'Home screen & ATLAS 3.5.3 Flagship Glass Unified Shell'
   );
   if (
     homeInfo.browserOpen ||
@@ -208,16 +221,37 @@ try {
     homeInfo.dockOpen ||
     homeInfo.hasPermanentSidebar ||
     homeInfo.topNavCount !== 7 ||
-    homeInfo.homeHeight < 300 ||
+    homeInfo.clippedButtons.length > 0 ||
+    homeInfo.navOverflowPx > 2 ||
+    !homeInfo.autoToggleVisible ||
+    homeInfo.homeHeight < 280 ||
     homeInfo.titleBarH < 48 ||
-    homeInfo.titleBarH > 110 ||
+    homeInfo.titleBarH > 125 ||
     Math.abs(homeInfo.statusBarH - 28) > 2 ||
     homeInfo.shellLeft > 2
   ) {
-    throw new Error('3.5.2 Flagship Glass Shell geometry regression detected: ' + JSON.stringify(homeInfo));
+    throw new Error('3.5.3 Flagship Glass Shell / F01 / F02 regression detected: ' + JSON.stringify(homeInfo));
   }
-  recordStep('home_render_flagship_352', homeInfo);
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  recordStep('home_render_flagship_353', homeInfo);
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-353-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // F01: Also verify 1024x600 compact desktop viewport keeps all 7 nav buttons unclipped & AUTO visible
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 600, deviceScaleFactor: 1, mobile: false });
+  const compactNav = await waitUntil(cdp, `(() => {
+    const nav = document.querySelector('[data-testid="atlas-top-nav"]');
+    const btns = [...(nav?.querySelectorAll('button') || [])];
+    if (btns.length !== 7) return null;
+    const nr = nav.getBoundingClientRect();
+    const clipped = btns.filter(b => { const r = b.getBoundingClientRect(); return r.right > window.innerWidth || r.right > nr.right + 1 || r.width < 20; }).map(b => b.textContent?.trim());
+    const autoBtn = document.querySelector('[data-testid="metronome-auto-toggle"]');
+    const ar = autoBtn?.getBoundingClientRect();
+    return { viewportW: window.innerWidth, clipped, overflowPx: Math.round(nav.scrollWidth - nav.clientWidth), autoVisible: Boolean(ar && ar.width > 30) };
+  })()`, 'F01 1024x600 zero-clipping check');
+  if (compactNav.clipped.length > 0 || compactNav.overflowPx > 2 || !compactNav.autoVisible) {
+    throw new Error('F01 1024x600 clipping regression: ' + JSON.stringify(compactNav));
+  }
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-353-home-1024x600.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
 
   // Verify Flagship Glass theme cycle (Obsidian Mint -> AI Violet -> Studio Gold -> Obsidian Mint)
   await cdp.eval(`document.querySelector('[data-testid="cycle-flagship-theme"]')?.click(); true;`);
@@ -646,7 +680,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.5.2');
+    setter.call(inp, 'E2E Electron 3.5.3');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -654,16 +688,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.2')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.3')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.2');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.3');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.2', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.3', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

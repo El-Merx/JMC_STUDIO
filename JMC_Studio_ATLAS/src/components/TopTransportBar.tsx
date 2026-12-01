@@ -52,6 +52,7 @@ interface TopTransportBarProps {
   metronome: MetronomeSettings;
   metroBeat: number;
   autoMeter?: MidiMeterBeat;
+  autoSourceLabel?: string | null;
   hasAnyTakes: boolean;
   armedTrackName: string;
   savedProjectsCount: number;
@@ -114,12 +115,13 @@ export function TopTransportBar({
   metronome,
   metroBeat,
   autoMeter,
+  autoSourceLabel = null,
   hasAnyTakes,
   armedTrackName,
   savedProjectsCount,
   toolbarOpen,
   projectName = 'Nueva sesión',
-  versionLabel = '3.5.2',
+  versionLabel = '3.5.3',
   onRewindToStart,
   onPlayPause,
   onStop,
@@ -327,6 +329,31 @@ export function TopTransportBar({
             </button>
           </div>
 
+          {/* Always-visible AUTO / MANUAL Smart Metronome toggle (F02) */}
+          <button
+            type="button"
+            data-testid="metronome-auto-toggle"
+            onClick={() => onUpdateMetronome({ followReferenceTempo: !metronome.followReferenceTempo })}
+            aria-label={
+              metronome.followReferenceTempo
+                ? 'Metrónomo en modo AUTO (siguiendo mapa de guía). Clic para cambiar a MANUAL'
+                : 'Metrónomo en modo MANUAL. Clic para activar modo AUTO (seguir mapa de guía)'
+            }
+            aria-pressed={metronome.followReferenceTempo}
+            title={
+              metronome.followReferenceTempo
+                ? autoSourceLabel
+                  ? `AUTO activo · Siguiendo: ${autoSourceLabel}`
+                  : 'AUTO activo · Esperando mapa de guía MIDI o Smart Session'
+                : autoSourceLabel
+                ? `MANUAL · Mapa disponible (${autoSourceLabel}). Clic para volver a AUTO`
+                : 'MANUAL · Importa un MIDI o analiza una guía en Smart Session para usar AUTO'
+            }
+            className={`flagship-btn sm mono ${metronome.followReferenceTempo ? 'on' : ''}`}
+          >
+            {metronome.followReferenceTempo ? 'AUTO' : 'MANUAL'}
+          </button>
+
           {/* Click / Loop / Metronome Popover */}
           <button
             type="button"
@@ -351,15 +378,20 @@ export function TopTransportBar({
             <Repeat className="w-3.5 h-3.5" />
           </button>
 
-          {/* Compact Metronome Extras Popover (Auto/Manual, Signature, Count-in, Phase) */}
+          {/* Compact Metronome Extras Popover (Meter, Count-in, Phase, Active Source) */}
           <div className="relative">
             <button
               type="button"
+              data-testid="metronome-meter-btn"
               onClick={() => setMetroExtraOpen((v) => !v)}
               aria-expanded={metroExtraOpen}
               aria-label="Ajustes de compás y pre-conteo"
-              title="Compás, seguimiento AUTO/MANUAL, pre-conteo y fase del clic"
-              className={`flagship-btn sm mono ${metroExtraOpen ? 'on' : ''}`}
+              title={
+                autoMeter
+                  ? `Compás activo del mapa: ${autoMeter.numerator}/${autoMeter.denominator} (Compás ${autoMeter.bar}) · Clic para pre-conteo y fase`
+                  : `Compás ${meterDisplay} · Clic para cambiar compás, pre-conteo y fase del clic`
+              }
+              className={`flagship-btn sm mono ${metroExtraOpen || autoMeter ? 'on' : ''}`}
             >
               {meterDisplay}
             </button>

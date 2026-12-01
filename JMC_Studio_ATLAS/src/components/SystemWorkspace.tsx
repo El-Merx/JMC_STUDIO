@@ -118,6 +118,13 @@ export function SystemWorkspace({
   const [backendStatus, setBackendStatus] = useState<{ version?: string; commit?: string; pid?: number } | null>(null);
   const [rtBlockSize, setRtBlockSize] = useState<number>(() => midiLiveService.getSnapshot().blockSize || 256);
   const [diagExportStatus, setDiagExportStatus] = useState<string>('');
+  const [autoOpenPluginGui, setAutoOpenPluginGui] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('jmc.atlas.autoOpenPluginGui') !== 'false';
+    } catch {
+      return true;
+    }
+  });
 
   useEffect(() => {
     setSection(initialSection);
@@ -145,7 +152,7 @@ export function SystemWorkspace({
       const liveSnap = midiLiveService.getSnapshot();
       const report = {
         app: 'JMC Studio ATLAS Native Engine',
-        version: backendStatus?.version || '3.5.2',
+        version: backendStatus?.version || '3.5.3',
         commit: backendStatus?.commit || import.meta.env.VITE_JMC_COMMIT || 'local',
         generatedAt: new Date().toISOString(),
         audio: {
@@ -441,6 +448,29 @@ export function SystemWorkspace({
                 <p>Rutas de escaneo multiunidad, caché incremental, reescaneo completo aislado y diagnóstico de módulos.</p>
               </div>
             </header>
+            <div className="atlas-sys-card flex items-center justify-between gap-3">
+              <div>
+                <strong className="text-xs text-[#EDF1F7]">Abrir interfaz del plugin al insertarlo</strong>
+                <p className="text-[11px] text-[#94a3b8] m-0">
+                  Abre automáticamente la ventana nativa VST3/VSTi al insertar manualmente un plugin en consola (no se abre al escanear ni al cargar proyectos).
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                data-testid="pref-auto-open-plugin-gui"
+                aria-label="Abrir interfaz del plugin al insertarlo"
+                checked={autoOpenPluginGui}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setAutoOpenPluginGui(next);
+                  try {
+                    localStorage.setItem('jmc.atlas.autoOpenPluginGui', next ? 'true' : 'false');
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+              />
+            </div>
             <div className="atlas-sys-card atlas-sys-plugins-host">
               <PluginBrowserDrawer
                 open={true}
@@ -682,7 +712,7 @@ export function SystemWorkspace({
                 </div>
                 <div>
                   <dt>Versión</dt>
-                  <dd>{backendStatus?.version || '3.5.2'}</dd>
+                  <dd>{backendStatus?.version || '3.5.3'}</dd>
                 </div>
                 <div>
                   <dt>Edición UI</dt>

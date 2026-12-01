@@ -138,7 +138,7 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.5.2',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.5.3',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});

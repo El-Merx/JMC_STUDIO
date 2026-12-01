@@ -756,7 +756,28 @@ export function MixerPanel(props: MixerPanelProps) {
       setSelectedInsert({ scopeKey: targetScope, id: item.id });
       setVstLiveInfo(i);
       // S11: Never auto-open Inspector when inserting a plugin; user opens Inspector explicitly if desired.
-      setStatusMsg(`${i.name} insertado en ${targetLabel}.`);
+      // F04: Auto-open native VST3/VSTi GUI on explicit manual insertion when preference is enabled (default: true).
+      let autoOpenGui = true;
+      try {
+        autoOpenGui = localStorage.getItem('jmc.atlas.autoOpenPluginGui') !== 'false';
+      } catch {
+        autoOpenGui = true;
+      }
+      if (autoOpenGui && !props.locked) {
+        setStatusMsg(`${i.name} insertado en ${targetLabel} · Abriendo interfaz nativa…`);
+        void openVst3NativeGui(slot.instanceId)
+          .then((r) => {
+            setStatusMsg(
+              `${i.name} insertado en ${targetLabel} · Interfaz nativa ${r.focused ? 'enfocada' : 'abierta'}${r.hwnd ? ` (${r.hwnd})` : ''}.`
+            );
+          })
+          .catch(() => {
+            // Non-blocking: plugin may lack a native GUI or host may be headless; keep insert & audio untouched.
+            setStatusMsg(`${i.name} insertado en ${targetLabel} (sin interfaz nativa disponible; usa el botón UI para reintentar).`);
+          });
+      } else {
+        setStatusMsg(`${i.name} insertado en ${targetLabel}.`);
+      }
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error insertando plugin VST3.');
     }

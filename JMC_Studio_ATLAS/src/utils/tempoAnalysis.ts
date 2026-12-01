@@ -5,6 +5,90 @@ export function midiMeterAt(times:readonly number[], meters:readonly MidiMeterBe
  let lo=0,hi=times.length;while(lo<hi){const mid=(lo+hi)>>1;if(times[mid]<=position+.000001)lo=mid+1;else hi=mid;}
  return meters[Math.max(0,lo-1)];
 }
+
+export interface PlannedMetronomeClick {
+  timeSec: number;
+  beatIndex: number;
+  beatInBar: number;
+  beatsPerBar: number;
+  bar: number;
+  numerator: number;
+  denominator: number;
+  quarterBpm: number;
+  isAccent: boolean;
+  freq: number;
+}
+
+/**
+ * F02: Safely pairs beat times with per-beat metric metadata after applying guide offset/trim/clickOffset,
+ * guaranteeing monotonic finite times without ever silently dropping `meterBeats`.
+ */
+export function buildPairedMetricGrid(
+  beatTimesSec: readonly number[],
+  meterBeats?: readonly MidiMeterBeat[],
+  shiftSec: number = 0
+): MeterBeatGrid | null {
+  if (!beatTimesSec || beatTimesSec.length < 2) return null;
+  const hasMeters = Boolean(meterBeats && meterBeats.length === beatTimesSec.length);
+  const times: number[] = [];
+  const meters: MidiMeterBeat[] = [];
+  for (let i = 0; i < beatTimesSec.length; i++) {
+    const t = beatTimesSec[i] + shiftSec;
+    if (!Number.isFinite(t)) continue;
+    if (times.length > 0 && t <= times[times.length - 1]) continue;
+    times.push(t);
+    if (hasMeters && meterBeats) meters.push(meterBeats[i]);
+  }
+  if (times.length < 2) return null;
+  const out = times as MeterBeatGrid;
+  if (hasMeters && meters.length === times.length) {
+    out.meterBeats = meters;
+  }
+  return out;
+}
+
+/**
+ * F02: Deterministic click event planner over a metric grid (used for verification & scheduling parity).
+ * Respects variable time signatures (e.g. 3/4 -> 4/4 accents at 0, 3, 7, 11...), 6/8 compound accents,
+ * tempo changes on bar/beat boundaries, seek position, and window end.
+ */
+export function planMetricMetronomeEvents(
+  grid: MeterBeatGrid,
+  fromSec: number = 0,
+  toSec: number = Number.POSITIVE_INFINITY,
+  fallbackNumerator: number = 4,
+  fallbackDenominator: number = 4,
+  fallbackBpm: number = 120
+): PlannedMetronomeClick[] {
+  const events: PlannedMetronomeClick[] = [];
+  const meters = grid.meterBeats?.length === grid.length ? grid.meterBeats : undefined;
+  let idx = 0;
+  while (idx < grid.length && grid[idx] < fromSec - 0.006) idx++;
+  for (; idx < grid.length; idx++) {
+    const t = grid[idx];
+    if (t > toSec + 1e-6) break;
+    const m = meters?.[idx];
+    const numerator = m?.numerator ?? fallbackNumerator;
+    const denominator = m?.denominator ?? fallbackDenominator;
+    const beatInBar = m ? m.beat : ((idx % numerator) + numerator) % numerator;
+    const isCompound68 = numerator === 6 && denominator === 8;
+    const isAccent = beatInBar === 0;
+    const freq = isAccent ? 1320 : isCompound68 && beatInBar === 3 ? 990 : 880;
+    events.push({
+      timeSec: t,
+      beatIndex: idx,
+      beatInBar,
+      beatsPerBar: numerator,
+      bar: m?.bar ?? Math.floor(idx / numerator) + 1,
+      numerator,
+      denominator,
+      quarterBpm: m?.quarterBpm ?? fallbackBpm,
+      isAccent,
+      freq,
+    });
+  }
+  return events;
+}
 export interface ReferenceTempoAnalysis {
   meter?:string;
   meterBeats?:MidiMeterBeat[];

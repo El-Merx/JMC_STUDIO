@@ -1,6 +1,6 @@
 import {readAudioPrecision,precisionContextOptions,setAudioTarget,scheduleTransportEnvelope,TRANSPORT_FADE_SEC} from './audioPrecision';
 import {actualChannels} from "../utils/desktopU1.mjs";
-import {midiMeterAt,type MeterBeatGrid} from '../utils/tempoAnalysis';
+import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from '../utils/tempoAnalysis';
 import {countInPhase} from '../utils/avAlign';
 import { jmcResolveFx, jmcApplyNativeFx, jmcCreatePeak, jmcGateTarget, jmcCreatePeakGuard, jmcApplyPeakGuard, jmcReadFxAnalysis, type NativeFxSettings } from './nativeFx';
 import { renderMixOfflineAsync, type OfflineTrackSource } from './offlineMixRenderer';
@@ -1736,17 +1736,17 @@ export class StudioAudioEngine {
         ? exactStartAudioTime
         : ctx.currentTime + startOffsetSec;
 
-    const usableGrid = referenceBeatGridSec && referenceBeatGridSec.length >= 2
-      ? referenceBeatGridSec
-          .filter((beat, index, beats) =>
-            Number.isFinite(beat) && (index === 0 || beat > beats[index - 1])
-          )
+    const pairedGrid = referenceBeatGridSec
+      ? buildPairedMetricGrid(
+          referenceBeatGridSec,
+          (referenceBeatGridSec as MeterBeatGrid).meterBeats,
+          0
+        )
       : null;
+    const usableGrid = pairedGrid;
 
     if (usableGrid) {
-      // The first recorded take becomes the timing master. Clicks are scheduled
-      // against detected beat positions on that recording's own timeline, so a
-      // live tempo fluctuation cannot make a fixed-BPM click drift away from it.
+      // The first recorded take or MIDI metric guide becomes the timing master.
       this.metroBeatGridSec = usableGrid;
       this.metroGridAnchorAudioTime = anchor;
       this.metroGridOffsetSec = Math.max(0, initialBeatOffsetSec);
@@ -1784,7 +1784,7 @@ export class StudioAudioEngine {
 
       while (this.metroNextNoteTime < this.ctx.currentTime + scheduleAheadSec) {
         const beatIndex = this.metroCurrentBeatIndex;
-        const metric = usableGrid && (referenceBeatGridSec as MeterBeatGrid)?.meterBeats?.length===usableGrid.length ? (referenceBeatGridSec as MeterBeatGrid).meterBeats?.[this.metroGridIndex] : undefined;
+        const metric = usableGrid && usableGrid.meterBeats?.length === usableGrid.length ? usableGrid.meterBeats[this.metroGridIndex] : undefined;
         const beatsPerBar = metric?.numerator ?? liveTimings.beatsPerBar;
         const beatInBar = metric?.beat ?? ((beatIndex % beatsPerBar)+beatsPerBar)%beatsPerBar;
         const freq = metric ? (beatInBar===0?1320:metric.numerator===6&&metric.denominator===8&&beatInBar===3?990:880) : liveTimings.accentFrequencies[beatInBar] ?? 880;

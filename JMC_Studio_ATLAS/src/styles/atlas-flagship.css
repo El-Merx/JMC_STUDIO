@@ -234,7 +234,7 @@ body:has(.jmc-app[data-theme="flagship-gold"]) {
   border: 1px solid var(--accent-border, rgba(46, 230, 197, 0.35));
 }
 
-/* Segmented Pill Navigation (7 Workspaces — Single Row at 1366x768) */
+/* Segmented Pill Navigation (7 Workspaces — Zero Clipping on All Desktop Viewports, F01) */
 .jmc-app.flagship-shell .flagship-pill-group,
 .jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group {
   display: inline-flex !important;
@@ -245,11 +245,9 @@ body:has(.jmc-app[data-theme="flagship-gold"]) {
   background: rgba(5, 7, 11, 0.78);
   border: 1px solid var(--border, var(--jmc-border));
   border-radius: 999px !important;
-  flex: 0 1 auto;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex: 0 0 auto;
+  overflow: visible;
 }
-.flagship-pill-group::-webkit-scrollbar { display: none; }
 
 .jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button {
   border: none !important;
@@ -1085,16 +1083,39 @@ body:has(.jmc-app[data-theme="flagship-gold"]) {
   border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
 }
 
-/* Responsive Breakpoints (1366x768 priority, 1920x1080, 800x540 min) */
-@media (max-width: 1240px) {
+/* Responsive Breakpoints (1920x1080 single-row 56px; <=1560px including 1366x768 & 1024x600 clean 2-row zero-clipping, F01) */
+@media (max-width: 1560px) {
   .flagship-topbar {
-    height: auto;
-    min-height: 52px;
+    height: auto !important;
+    min-height: 56px;
     flex-wrap: wrap;
-    padding: 6px 10px;
-    gap: 6px;
+    padding: 6px 12px;
+    gap: 6px 10px;
   }
+  .flagship-brand { order: 1; }
+  .jmc-app.flagship-shell .flagship-pill-group,
+  .jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group {
+    order: 2;
+  }
+  .flagship-topbar-right {
+    order: 3;
+    margin-left: auto;
+  }
+  .flagship-transport-oled {
+    order: 4;
+    flex: 1 0 100%;
+    justify-content: center;
+    border-radius: 12px;
+    padding: 3px 10px;
+  }
+}
+
+@media (max-width: 1120px) {
   .flagship-hw-pill .hw-txt { display: none; }
+  .jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button {
+    font-size: 11px;
+    padding: 4px 6px !important;
+  }
 }
 
 @media (max-width: 980px) {
