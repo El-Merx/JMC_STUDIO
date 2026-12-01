@@ -24,7 +24,7 @@ function StartSmoke([string]$target){
  try{
   $ok=$false;for($i=0;$i -lt 120;$i++){Start-Sleep -Milliseconds 500;$proc.Refresh();if($proc.HasExited){throw "Electron exited $($proc.ExitCode)"};try{$s=Invoke-RestMethod -Uri 'http://127.0.0.1:3011/api/desktop/status' -TimeoutSec 2;if($s.version -eq '3.5.2' -and $s.commit -eq $env:GITHUB_SHA){$ok=$true;break}}catch{}}
   if(!$ok){throw 'Bundled server did not start with 3.5.2'}
-  $page=Invoke-WebRequest -Uri 'http://127.0.0.1:3011/' -UseBasicParsing;if($page.StatusCode -ne 200 -or $page.Content -notmatch '3\.5\.1'){throw 'Unexpected dist html'}
+  $page=Invoke-WebRequest -Uri 'http://127.0.0.1:3011/' -UseBasicParsing;if($page.StatusCode -ne 200 -or $page.Content -notmatch '3\.5\.2'){throw 'Unexpected dist html'}
   Start-Sleep -Seconds 18;$proc.Refresh();if($proc.HasExited -or !$proc.MainWindowHandle){throw 'Window not opened'}
   Write-Host "Electron startup / server status OK; version $($s.version) commit $($s.commit) from $target"
  }finally{
