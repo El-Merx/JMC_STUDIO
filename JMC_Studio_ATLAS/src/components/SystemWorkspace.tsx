@@ -583,7 +583,7 @@ export function SystemWorkspace({
             <div className="atlas-sys-card">
               <StorageManagerPanel />
             </div>
-            {onImportNativeTake&&<div className="atlas-sys-card"><NativeTakeRecoveryPanel idle={!nativeTakeImportBusy&&(status==='stopped'||status==='paused')} onImport={onImportNativeTake}/></div>
+            {onImportNativeTake&&<div className="atlas-sys-card"><NativeTakeRecoveryPanel idle={!nativeTakeImportBusy&&(status==='stopped'||status==='paused')} onImport={onImportNativeTake}/></div>}
           </div>
         )}
 
