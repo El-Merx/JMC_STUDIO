@@ -11,9 +11,11 @@ public:
         return type==kAudio && dir==kOutput ? 2 : PluginBase::getBusCount(type,dir);
     }
     tresult PLUGIN_API getBusInfo(MediaType type, BusDirection dir, int32 i, BusInfo& b) override {
-        if(type==kAudio && dir==kOutput && i==1){
+        if(type==kAudio && dir==kOutput && i>=0 && i<2){
             b.mediaType=kAudio;b.direction=kOutput;b.channelCount=2;
-            setStr128(b.name,"QA Aux");b.busType=kAux;b.flags=0;
+            setStr128(b.name,i==0?"QA Main":"QA Aux");
+            b.busType=i==0?kMain:kAux;
+            b.flags=i==0?BusInfo::kDefaultActive:0;
             return kResultOk;
         }
         return PluginBase::getBusInfo(type,dir,i,b);
