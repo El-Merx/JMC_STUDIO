@@ -1,9 +1,9 @@
-name: ATLAS 3.5.4.1 Windows x64 consolidated engineering
+name: ATLAS Foundation Windows x64 installer
 on:
   workflow_dispatch:
   push:
-    # Foundation uses a focused core workflow until a consolidated candidate is requested.
-    branches: [main, 'engineering/**', '!engineering/atlas-foundation']
+    # This copy is committed only to Foundation, preserving the protected branches.
+    branches: ['engineering/atlas-foundation']
   pull_request:
 permissions:
   contents: read
@@ -180,13 +180,14 @@ jobs:
           name: atlas-3.5.4.1-ci-evidence-${{ github.run_id }}
           path: ci-evidence/
           if-no-files-found: warn
-      - name: Upload private Windows x64 engineering candidate installer (private validation only)
+      - name: Upload Foundation Windows x64 installer for physical validation
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: atlas-3.5.4.1-candidate-setup-${{ github.run_id }}
+          name: atlas-foundation-setup-${{ github.run_id }}
           path: |
             .ci-output/JMC_Studio_ATLAS_3.5.4.1_Setup.exe
             ci-evidence/setup-hash.txt
             SBOM.cdx.json
+            FOUNDATION_STATUS.md
           if-no-files-found: error
