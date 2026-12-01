@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { signalDevices, signalVersion, startRecording } from './signal-core.mjs';
+import { createAudioDeviceOwner } from './audio-device-owner.mjs';
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -31,7 +32,7 @@ async function readJsonBody(req, maxBytes = 64 * 1024) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
 }
 
-export function signalCoreApi({ record = startRecording, startupTimeoutMs = 15000 } = {}) {
+export function signalCoreApi({ record = startRecording, startupTimeoutMs = 15000, owner = createAudioDeviceOwner(), workspace = null } = {}) {
   const sessions = new Map();
   let activeRecordingId = null;
 
@@ -44,6 +45,7 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
       } catch { try { sess.handle.kill(); } catch {} }
       finally { clearTimeout(timer); }
     }
+    if (!sess.handle) sess.lease?.release();
     if (activeRecordingId === sess.id) activeRecordingId = null;
     sessions.delete(sess.id);
     if (sess.dir) await rm(sess.dir, { recursive: true, force: true }).catch(() => {});
@@ -78,10 +80,12 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
         // Check again after reading the asynchronous body and reserve BEFORE creating the directory.
         if (activeRecordingId) return sendJson(res, 409, { ok: false, message: 'Ya existe una sesion de grabacion nativa activa.', activeSessionId: activeRecordingId });
         const id = `rec-${randomUUID().slice(0, 12)}`;
+        const attached = Boolean(workspace?.active());
+        const lease = attached ? null : owner.acquire('capture',id);
         activeRecordingId = id;
         let dir;
         try { dir = await mkdtemp(path.join(os.tmpdir(), 'jmc-sig-rec-')); }
-        catch (e) { if (activeRecordingId === id) activeRecordingId = null; throw e; }
+        catch (e) { lease?.release(); if (activeRecordingId === id) activeRecordingId = null; throw e; }
         const sess = {
           id,
           dir,
@@ -96,12 +100,13 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
           progress: { elapsedSec: 0, capturedFrames: 0, overrunFrames: 0, ringFill: 0 },
           result: null,
           handle: null,
+          lease,
         };
         sessions.set(id, sess);
         activeRecordingId = id;
 
         try {
-          const h = record({
+          const h = (attached ? workspace.record : record)({
             backend,
             device: typeof body.device === 'string' ? body.device : undefined,
             arm,
@@ -126,6 +131,7 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
           });
           h.done.then((finalRes) => {
             sess.result = finalRes;
+            sess.lease?.release();
             sess.state = finalRes?.ok ? 'done' : 'error';
             if (activeRecordingId === id) activeRecordingId = null;
           });
@@ -156,10 +162,11 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
             format,
             arm,
             startedInfo: sess.startedInfo,
+            attachedToWorkspace: attached,
           });
         } catch (e) {
           await cleanupSession(sess);
-          return sendJson(res, 500, { ok: false, message: String(e.message || e) });
+          return sendJson(res, e.statusCode || 500, { ok: false, message: String(e.message || e) });
         }
       }
 
