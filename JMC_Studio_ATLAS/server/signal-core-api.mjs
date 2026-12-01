@@ -31,14 +31,18 @@ async function readJsonBody(req, maxBytes = 64 * 1024) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
 }
 
-export function signalCoreApi() {
+export function signalCoreApi({ record = startRecording, startupTimeoutMs = 15000 } = {}) {
   const sessions = new Map();
   let activeRecordingId = null;
 
   async function cleanupSession(sess) {
     if (!sess) return;
-    if (sess.state === 'recording' && sess.handle) {
-      try { await sess.handle.stop(); } catch { try { sess.handle.kill(); } catch { /* ignore */ } }
+    if (sess.handle && ['starting', 'recording'].includes(sess.state)) {
+      let timer;
+      try {
+        await Promise.race([sess.handle.stop(), new Promise(resolve => { timer = setTimeout(() => { sess.handle.kill(); resolve(); }, 3000); })]);
+      } catch { try { sess.handle.kill(); } catch {} }
+      finally { clearTimeout(timer); }
     }
     if (activeRecordingId === sess.id) activeRecordingId = null;
     sessions.delete(sess.id);
@@ -59,23 +63,32 @@ export function signalCoreApi() {
           return sendJson(res, 409, { ok: false, message: 'Ya existe una sesión de grabación nativa activa.', activeSessionId: activeRecordingId });
         }
         const body = await readJsonBody(req);
-        const backend = ['synthetic', 'wasapi-shared', 'wasapi-exclusive', 'asio'].includes(body.backend)
-          ? body.backend
-          : 'synthetic';
-        const sampleRate = [44100, 48000, 88200, 96000].includes(Number(body.sampleRate)) ? Number(body.sampleRate) : 48000;
+        const backend = body.backend;
+        if (!['synthetic', 'wasapi-shared', 'wasapi-exclusive', 'asio'].includes(backend))
+          return sendJson(res, 400, { ok: false, message: 'Backend nativo no valido; no se aplica fallback sintetico.' });
+        const sampleRate = Number(body.sampleRate ?? 48000);
+        const block = Number(body.block ?? 256);
+        if (![44100, 48000, 88200, 96000, 192000].includes(sampleRate) || !Number.isInteger(block) || block < 16 || block > 32768)
+          return sendJson(res, 400, { ok: false, message: 'Frecuencia o buffer solicitado no valido.' });
         const format = body.format === 'pcm24' ? 'pcm24' : 'float32';
-        const arm = Array.isArray(body.arm)
-          ? body.arm.map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < 32)
-          : [0, 1];
-        if (!arm.length) return sendJson(res, 400, { ok: false, message: 'Debes armar al menos un canal.' });
+        const arm = Array.isArray(body.arm) ? [...new Set(body.arm)] : [0, 1];
+        if (!arm.length || arm.some(c => !Number.isInteger(c) || c < 0 || c >= 32))
+          return sendJson(res, 400, { ok: false, message: 'Canales de entrada invalidos.' });
 
+        // Check again after reading the asynchronous body and reserve BEFORE creating the directory.
+        if (activeRecordingId) return sendJson(res, 409, { ok: false, message: 'Ya existe una sesion de grabacion nativa activa.', activeSessionId: activeRecordingId });
         const id = `rec-${randomUUID().slice(0, 12)}`;
-        const dir = await mkdtemp(path.join(os.tmpdir(), 'jmc-sig-rec-'));
+        activeRecordingId = id;
+        let dir;
+        try { dir = await mkdtemp(path.join(os.tmpdir(), 'jmc-sig-rec-')); }
+        catch (e) { if (activeRecordingId === id) activeRecordingId = null; throw e; }
         const sess = {
           id,
           dir,
           backend,
           sampleRate,
+          requestedSampleRate: sampleRate,
+          requestedBlockFrames: block,
           format,
           arm,
           state: 'starting',
@@ -88,7 +101,7 @@ export function signalCoreApi() {
         activeRecordingId = id;
 
         try {
-          const h = startRecording({
+          const h = record({
             backend,
             device: typeof body.device === 'string' ? body.device : undefined,
             arm,
@@ -96,7 +109,7 @@ export function signalCoreApi() {
             prefix: 'take',
             sampleRate,
             deviceChannels: Number.isInteger(body.deviceChannels) ? body.deviceChannels : undefined,
-            block: Number.isInteger(body.block) ? body.block : 256,
+            block,
             format,
             durationSec: Number.isFinite(Number(body.durationSec)) && Number(body.durationSec) > 0 ? Number(body.durationSec) : undefined,
             realtime: body.realtime !== false,
@@ -106,6 +119,7 @@ export function signalCoreApi() {
           h.on('started', (info) => {
             sess.state = 'recording';
             sess.startedInfo = info;
+            sess.sampleRate = info.sampleRate;
           });
           h.on('progress', (pr) => {
             sess.progress = pr;
@@ -116,26 +130,32 @@ export function signalCoreApi() {
             if (activeRecordingId === id) activeRecordingId = null;
           });
 
-          // Wait briefly for either started event or early failure
-          await Promise.race([
-            new Promise((resolve) => h.once('started', resolve)),
-            h.done,
-            new Promise((resolve) => setTimeout(resolve, 2000)),
-          ]);
-          if (sess.state === 'error') {
+          // A configured preference is not an active device. Require the native started event.
+          let startupTimer;
+          try {
+            await Promise.race([
+              new Promise(resolve => h.once('started', resolve)),
+              h.done,
+              new Promise(resolve => { startupTimer = setTimeout(resolve, startupTimeoutMs); }),
+            ]);
+          } finally { clearTimeout(startupTimer); }
+          if (!sess.startedInfo || sess.state === 'error') {
             const errRes = sess.result;
             await cleanupSession(sess);
-            return sendJson(res, 400, errRes || { ok: false, message: 'No se pudo iniciar la grabación nativa.' });
+            return sendJson(res, 400, { ...errRes, ok: false, message: errRes?.message || errRes?.error || 'El driver no confirmo el inicio de captura.' });
           }
           return sendJson(res, 201, {
             ok: true,
             sessionId: id,
             state: sess.state,
-            backend,
-            sampleRate,
+            backend: sess.startedInfo.backend || backend,
+            sampleRate: sess.sampleRate,
+            requestedSampleRate: sampleRate,
+            requestedBlockFrames: block,
+            blockFrames: sess.startedInfo.blockFrames || null,
             format,
             arm,
-            startedInfo: sess.startedInfo || null,
+            startedInfo: sess.startedInfo,
           });
         } catch (e) {
           await cleanupSession(sess);
@@ -157,6 +177,10 @@ export function signalCoreApi() {
             state: sess.state,
             backend: sess.backend,
             sampleRate: sess.sampleRate,
+            requestedSampleRate: sess.requestedSampleRate,
+            requestedBlockFrames: sess.requestedBlockFrames,
+            blockFrames: sess.startedInfo?.blockFrames || null,
+            startedInfo: sess.startedInfo || null,
             format: sess.format,
             arm: sess.arm,
             progress: sess.progress,
