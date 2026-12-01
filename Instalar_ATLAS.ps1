@@ -80,11 +80,10 @@ function Run-Logged([string]$exe,[string[]]$arguments,[string]$opLabel='') {
  Write-SetupLog ('Ejecutando: '+[IO.Path]::GetFileName($exe)+' '+($arguments -join ' '))
  $id=[guid]::NewGuid().ToString('N');$stdout=$detailLog+'.'+$id+'.stdout';$stderr=$detailLog+'.'+$id+'.stderr'
  $proc=Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
- while(!$proc.HasExited){
+ $null=$proc.Handle
+ while(!$proc.WaitForExit(40)){
   Pump-Ui
-  Start-Sleep -Milliseconds 40
  }
- $proc.Refresh()
  $code=$proc.ExitCode
  try { Add-Content -LiteralPath $detailLog -Value "EXIT: $code; stdout=$stdout; stderr=$stderr" -Encoding UTF8 } catch {}
  if($Silent){

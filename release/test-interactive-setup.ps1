@@ -159,6 +159,7 @@ if(Test-Path -LiteralPath $interactiveTarget){Remove-Item -LiteralPath $interact
 
 Write-Host '=== INTERACTIVE GUI TEST 1: Clean Install (NO --silent) ==='
 $proc=Start-Process -FilePath $setup -ArgumentList @('"--target='+$interactiveTarget+'"') -PassThru
+$null=$proc.Handle
 try {
  # 1. Wait for immediate Go Win32 bootstrap window
  $bootWin=$null
@@ -247,6 +248,7 @@ Set-Content -LiteralPath $userFile -Value 'atlas-3541-interactive-upgrade-preser
 $userHash=Get-AtlasSha256 $userFile
 
 $proc2=Start-Process -FilePath $setup -PassThru
+$null=$proc2.Handle
 try {
  $wizWin2=$null
  for($i=0;$i -lt 1200;$i++){
