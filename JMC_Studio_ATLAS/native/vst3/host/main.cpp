@@ -181,7 +181,9 @@ static bool loadHosted(Hosted& h, std::string& err) {
     }
     double sr = argNum("sr", 48000);
     int block = static_cast<int>(argNum("block", 512));
-    if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err)) return false;
+    const double mask = argNum("output-bus-mask", 1);
+    if (!std::isfinite(mask) || mask < 1 || mask > 4294967295.0 || std::floor(mask) != mask) { err = "invalid_output_bus_mask"; return false; }
+    if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err, static_cast<uint32_t>(mask))) return false;
     std::string stateIn = arg("state-in");
     if (!stateIn.empty()) {
         std::vector<uint8_t> raw = readFileBytes(stateIn);
@@ -392,6 +394,7 @@ static int cmdStream() {
     ready.set("maxBlock", JsonValue::makeInt(static_cast<int64_t>(h.maxBlock())));
     ready.set("instrument", JsonValue::makeBool(h.isInstrument()));
     ready.set("outputBusCount", JsonValue::makeInt(static_cast<int64_t>(h.outputBusCount())));
+    ready.set("activeOutputBusMask", JsonValue::makeInt(static_cast<int64_t>(h.activeOutputBusMask())));
     emit(std::move(ready));
 
     // Preallocate stream buffers once outside the realtime loop
@@ -419,7 +422,7 @@ static int cmdStream() {
             continue;
         }
         if (hdr[0] == 0xFFFFFFFDu) {       // U01: explicit output bus bitmask control frame
-            h.setOutputBusMask(hdr[1]);
+            if (!h.setOutputBusMask(hdr[1])) return failStream("output_bus_not_active");
             continue;
         }
         touchDeadline(blockTimeout);
