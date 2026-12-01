@@ -471,7 +471,7 @@ try {
 
   // S09: With ONLY MIDI notes (0 camera takes, 0 WAVs), Play button MUST be enabled AND Edición must show a visible MIDI clip (NOT 'Sin toma')!
   const midiPlayCheck = await waitUntil(cdp, `(() => {
-    const playBtn = document.querySelector('button[aria-label="Reproducir"], button[aria-label="Pausar"]');
+    const playBtn = document.querySelector('button[aria-label^="Reproducir"], button[aria-label^="Pausar"]');
     return playBtn && !playBtn.disabled ? { playEnabled: true } : null;
   })()`, 'S09 Play button enabled for MIDI-only session');
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
