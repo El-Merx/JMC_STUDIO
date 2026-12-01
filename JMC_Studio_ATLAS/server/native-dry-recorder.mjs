@@ -20,7 +20,7 @@ async function writeAll(file,buffer,position) {
     off+=bytesWritten;
   }
 }
-export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',format='float32',durationSec, queueBlocks=128}) {
+export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',format='float32',durationSec, queueBlocks=128, onCheckpoint=null}) {
   if(!Array.isArray(arm)||!arm.length||new Set(arm).size!==arm.length||arm.some(c=>!Number.isInteger(c)||c<0||c>=profile.inputChannels))throw new Error('Invalid native recording channels');
   if(!['float32','pcm24'].includes(format)||!Number.isInteger(queueBlocks)||queueBlocks<1||queueBlocks>512||!/^[a-zA-Z0-9_-]+$/.test(prefix))throw new Error('Invalid native recording format');
   const ev=new EventEmitter(),bytes=format==='pcm24'?3:4;
@@ -28,6 +28,7 @@ export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',for
   const maxFrames=Math.floor((0xffffffff-37)/bytes);
   queueBlocks=Math.min(queueBlocks,Math.max(1,Math.floor(32*1024*1024/(profile.blockFrames*profile.inputChannels*4))));
   const limit=durationSec>0?Math.min(maxFrames,Math.ceil(durationSec*profile.sampleRate)):maxFrames;
+  let checkpointFrames=0;
   let accepted=0,written=0,firstSequence=null,lastSequence=null,fault='',running=false,stopping=false,pending=null,finalizing=false,initialized=false,resolveDone;
   ev.done=new Promise(resolve=>{resolveDone=resolve;});
   function fail(reason){fault ||= String(reason?.message||reason);stopping=true;running=false;drain();}
@@ -64,6 +65,13 @@ export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',for
         written+=block.frames;
         for(const {f,peak,squares} of stats){f.peak=Math.max(f.peak,peak);f.squares+=squares;}
         ev.emit('progress',{elapsedSec:written/profile.sampleRate,capturedFrames:accepted,overrunFrames:0,ringFill:queue.length/queueBlocks});
+        // Commit only complete, aligned prefixes of every channel. A crash after this
+        // checkpoint can lose the tail, never manufacture missing samples.
+        if(onCheckpoint && written-checkpointFrames>=profile.sampleRate){
+          for(const f of files)await f.handle.sync();
+          await onCheckpoint({frames:written,sampleRate:profile.sampleRate});
+          checkpointFrames=written;
+        }
       }
     }).catch(e=>{fault ||= e.message;stopping=true;running=false;queue.length=0;}).finally(()=>{
       pending=null;if(queue.length)drain();else if(stopping)void finalize();
