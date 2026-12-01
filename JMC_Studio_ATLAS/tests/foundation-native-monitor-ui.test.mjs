@@ -43,6 +43,10 @@ test('Renderer ASIO validation mode switches routes, preserves negotiated format
   await svc.configureOutputProfile({sampleRate:96000,blockSize:64});
   assert.equal(calls.length,count);assert.equal(svc.getSnapshot().sampleRate,44100);
   await svc.closeNativeMonitoring();
+  const restoredOutput=calls.findLast(c=>c.url==='/api/live/output');
+  assert.ok(restoredOutput,'Compatibility output must be restarted after native close');
+  assert.equal(restoredOutput.body.sampleRate,compat.sampleRate);
+  assert.equal(restoredOutput.body.blockSize,compat.blockSize);
   assert.equal(svc.getSnapshot().sampleRate,compat.sampleRate);
   assert.equal(svc.getSnapshot().blockSize,compat.blockSize);
   assert.equal(svc.getSnapshot().audioOutputActive,false);
@@ -54,5 +58,12 @@ test('Renderer ASIO validation mode switches routes, preserves negotiated format
   assert.equal(await svc.ensureAudioOutput(),false);
   await svc.reconcileWorkspaceTracks([voice,piano],0,12,0);
   assert.equal(calls.length,afterFailure,'Ambiguous failure cannot silently rebuild compatibility routes');
+  await svc.closeNativeMonitoring();
+  failOpen=false;
+  await svc.openNativeMonitoring(wanted,0);
+  svc.markNativeMonitoringLost('Driver disconnected');
+  assert.equal(await svc.ensureAudioOutput(),false);
+  assert.equal(svc.getSnapshot().audioOutputActive,false);
+  assert.match(svc.getSnapshot().lastError,/disconnected/);
   await svc.closeNativeMonitoring();
 });
