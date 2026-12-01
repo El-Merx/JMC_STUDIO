@@ -5,7 +5,7 @@ export function isDrums(t: Pick<TrackState,'name'>){
  return /\b(drums?|drumkit|bateria|batería|kit de bateria)\b/i.test(t.name.normalize('NFD').replace(/[\u0300-\u036f]/g,''));
 }
 export function cameras(tracks:TrackState[], template:number){return tracks.filter(t=>t.id<8&&!t.audioOnly).slice(0,template);}
-export function sessionChannels(tracks:TrackState[], template:number){return [...cameras(tracks,template),...tracks.filter(t=>t.audioOnly&&(t.blob||t.pagedPcmSessionId||t.isInstrumentTrack||t.midiClip))];}
+export function sessionChannels(tracks:TrackState[], template:number){return [...cameras(tracks,template),...tracks.filter(t=>t.audioOnly&&(t.blob||t.audioBuffer||t.pagedPcmSessionId||t.isInstrumentTrack||t.midiClip))];}
 export function masterGuide(tracks:TrackState[]){return tracks.find(t=>t.audioOnly&&t.referenceInfo&&t.referenceInfo.role!=='rhythm')??tracks.find(t=>t.audioOnly&&t.referenceInfo);}
 export function tempoPriority(t:TrackState){
  if(t.referenceInfo?.source==='manual'||t.referenceInfo?.midi)return 0;
@@ -17,7 +17,7 @@ export function tempoPriority(t:TrackState){
 /** Old sessions used the eight camera slots for audio; migrate without deleting any take. */
 export function migrateBacking(tracks:TrackState[], defaults:TrackState[], analyze?:(b:AudioBuffer)=>import('./reference').ReferenceGrid|null){
  const camera=defaults.map(t=>tracks.find(x=>x.id===t.id&&!x.audioOnly)??t);
- const candidates=tracks.filter(t=>t.audioOnly&&(t.blob||t.pagedPcmSessionId||t.isInstrumentTrack||t.midiClip));
+ const candidates=tracks.filter(t=>t.audioOnly&&(t.blob||t.audioBuffer||t.pagedPcmSessionId||t.isInstrumentTrack||t.midiClip));
  // Existing track IDs are project identities, not positions in the mixer. Only migrate
  // legacy camera-slot audio or duplicate/invalid IDs, without colliding with valid saved IDs.
  const reserved=new Set(candidates.map(t=>t.id).filter(id=>Number.isSafeInteger(id)&&id>=8));
