@@ -22,13 +22,22 @@ async function readJson(req, maxBytes = 4 * 1024 * 1024) {
   return total ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
 }
 
-export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
-  const engine = createSignalLiveEngine();
+export function signalLiveApi({ allowedVstRoots = defaultScanRoots, engine = createSignalLiveEngine(), workspace = null, enableNativeWorkspace = false } = {}) {
 
   async function handle(req, res, url) {
     try {
       const p = url.pathname;
 
+      if (p === '/api/live/native-workspace' && req.method === 'GET') {
+        return sendJson(res, 200, { ...workspace?.status(), enabled: enableNativeWorkspace });
+      }
+      if (p === '/api/live/native-workspace' && req.method === 'POST') {
+        if (!workspace || !enableNativeWorkspace) return sendJson(res, 409, {ok:false,message:'La integración del motor bidireccional todavía está reservada para validación técnica.'});
+        const body=await readJson(req,32*1024);
+        if (body.action==='start') return sendJson(res,200,await workspace.start(body.profile));
+        if (body.action==='stop') return sendJson(res,200,await workspace.stop());
+        return sendJson(res,400,{ok:false,message:'Acción de sesión nativa no válida.'});
+      }
       if (p === '/api/live/status' && req.method === 'GET') {
         return sendJson(res, 200, engine.getStatus());
       }
@@ -188,7 +197,7 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
   return {
     handle,
     engine,
-    active: () => engine.active(),
-    shutdown: () => engine.shutdown(),
+    active: () => Boolean(workspace?.active()) || engine.active(),
+    shutdown: async () => { if(workspace) await workspace.stop({force:true}); await engine.shutdown(); },
   };
 }
