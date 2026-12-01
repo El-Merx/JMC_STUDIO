@@ -284,6 +284,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     muted = false,
     solo = false,
     nativeInput = null,
+    instanceId = null,
+    stateBase64 = null,
   }) {
     if (nativeClock) {
       sampleRate = nativeClock.profile.sampleRate;
@@ -300,6 +302,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
           sampleRate,
           block: blockSize,
           params,
+          stateBase64,
           timeoutMs: 2500,
           startupTimeoutMs: 25000,
           ...transportContext,
@@ -319,6 +322,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       trackId,
       pluginPath: pluginPath || null,
       pluginName: pluginPath ? path.basename(pluginPath) : null,
+      instanceId,
       classIndex,
       sampleRate,
       blockSize,
@@ -573,6 +577,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     busId, // undefined = keep prev; 'master' or MixBusConfig.id
     vstiPluginPath = undefined,
     vstiClassIndex = 0,
+    instanceId,
+    params,
+    stateBase64,
     sampleRate = realtimeSampleRate || 48000,
     blockSize = realtimeBlockSize || 256,
     armed = true,
@@ -585,6 +592,12 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     const effBlock = nativeClock?.profile.blockFrames ?? (Number(blockSize) || realtimeBlockSize || 256);
     const effPath = vstiPluginPath !== undefined ? vstiPluginPath : (prev?.vstiPluginPath ?? null);
 
+    const effInstance = instanceId === undefined ? (prev?.instanceId ?? null) : instanceId;
+    const sameIdentity = prev?.vstiPluginPath === effPath && prev?.vstiClassIndex === vstiClassIndex && prev?.instanceId === effInstance;
+    const effParams = { ...(sameIdentity ? prev?.params : {}), ...(params || {}) };
+    const effState = stateBase64 === undefined ? (sameIdentity ? prev?.stateBase64 : null) : stateBase64;
+    const effOutputBusMask = outputBusMask !== undefined ? ((Number(outputBusMask) >>> 0) || 1) : (prev?.outputBusMask ?? 1);
+    const missingBus = stream?.activeOutputBusMask !== undefined && (effOutputBusMask & ~stream.activeOutputBusMask) !== 0;
     const needsNewStream =
       Boolean(effPath) &&
       (!stream ||
@@ -592,19 +605,26 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
         prev?.vstiPluginPath !== effPath ||
         prev?.vstiClassIndex !== vstiClassIndex ||
         prev?.sampleRate !== effSr ||
-        prev?.blockSize !== effBlock);
+        prev?.blockSize !== effBlock || !sameIdentity || missingBus || (stateBase64 !== undefined && effState !== prev?.stateBase64));
 
     if (needsNewStream) {
+      if (prev?.stream && (prev.recording || prev.playbackPlaying || prev.activeNotes.size || prev.playbackActivePitches.size || prev.sustainDown)) throw new Error('Stop playback and release held notes before changing the VST instance, format or output buses.');
       // S04: Open and validate replacement stream BEFORE closing previous stream (preserves state on failure)
       const nextStream = await openStream({
         pluginPath: effPath,
         classIndex: vstiClassIndex,
         sampleRate: effSr,
         block: effBlock,
+        params: effParams,
+        stateBase64: effState,
+        outputBusMask: effOutputBusMask,
         timeoutMs: 2500,
         startupTimeoutMs: 25000,
         ...transportContext,
       });
+      if (nextStream.instrument === false || (nextStream.activeOutputBusMask !== undefined && (effOutputBusMask & ~nextStream.activeOutputBusMask) !== 0)) {
+        await nextStream.close(); throw new Error('Plugin is not an instrument or requested output buses are unavailable.');
+      }
       if (stream) {
         try { await stream.close(); } catch { /* ignore */ }
       }
@@ -614,12 +634,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       stream = null;
     }
 
-    const effOutputBusMask =
-      outputBusMask !== undefined
-        ? ((Number(outputBusMask) >>> 0) || 1)
-        : (prev?.outputBusMask ?? 1);
-    if (stream && typeof stream.setOutputBusMask === 'function') {
-      stream.setOutputBusMask(effOutputBusMask);
+    if (stream && typeof stream.setOutputBusMask === 'function' && stream.setOutputBusMask(effOutputBusMask) === false) {
+      throw new Error('Cannot select inactive VST output buses.');
     }
 
     const effOutputChannel =
@@ -634,6 +650,10 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       vstiPluginPath: effPath,
       vstiPluginName: effPath ? path.basename(effPath) : null,
       vstiClassIndex,
+      instanceId: effInstance,
+      params: effParams,
+      stateBase64: effState,
+      pendingParams: needsNewStream ? {} : { ...(prev?.pendingParams || {}), ...Object.fromEntries(Object.entries(params || {}).filter(([k,v]) => prev?.params?.[k] !== v)) },
       sampleRate: effSr,
       blockSize: effBlock,
       armed: Boolean(armed),
@@ -1017,7 +1037,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     route.eventsSentToVsti = (route.eventsSentToVsti || 0) + events.length;
     const silent = new Float32Array(frames);
     const t0 = performance.now();
-    const res = await route.stream.process(silent, silent, { events, params: params || undefined });
+    const nextParams = { ...route.pendingParams, ...(params || {}) };
+    route.pendingParams = {};
+    const res = await route.stream.process(silent, silent, { events, params: nextParams });
     const elapsedMs = performance.now() - t0;
     recordBlockLatency(elapsedMs, (frames / route.sampleRate) * 1000);
     let peak = 0;
@@ -1177,8 +1199,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     if (outputChannel !== undefined) route.outputChannel = Math.max(0, Math.min(16, Math.round(Number(outputChannel) || 0)));
     if (typeof drumMap === 'string') route.drumMap = drumMap || 'none';
     if (outputBusMask !== undefined) {
-      route.outputBusMask = (Number(outputBusMask) >>> 0) || 1;
-      route.stream?.setOutputBusMask?.(route.outputBusMask);
+      const mask = (Number(outputBusMask) >>> 0) || 1;
+      if (route.stream?.setOutputBusMask?.(mask) === false) return { ok: false, message: 'Reconfigure instrument to activate requested output buses.' };
+      route.outputBusMask = mask;
     }
     return {
       ok: true,
@@ -1193,6 +1216,19 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       drumMap: route.drumMap,
       outputBusMask: route.outputBusMask,
     };
+  }
+
+  function updatePluginInstanceParams(instanceId, params) {
+    if (!instanceId || !params || typeof params !== 'object') return {ok:false,updated:0};
+    const valid = Object.fromEntries(Object.entries(params).filter(([k,v]) => /^\d+$/.test(k) && Number.isFinite(Number(v))).map(([k,v]) => [k,Number(v)]));
+    let updated = 0;
+    for (const route of midiRoutes.values()) if (route.instanceId === instanceId) {
+      route.params = {...route.params,...valid}; route.pendingParams = {...route.pendingParams,...valid}; updated++;
+    }
+    for (const session of monitorSessions.values()) if (session.instanceId === instanceId) {
+      updateMonitorParams(session.trackId,{params:valid}); updated++;
+    }
+    return {ok:updated>0,updated};
   }
 
   function registerTrackAudioTap(sourceKey, fn) {
@@ -1875,6 +1911,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     setBuses,
     registerTrackAudioTap,
     updateTrackMix,
+    updatePluginInstanceParams,
     setMasterMix,
     setTransportContext,
     setDiagnosticControls,
