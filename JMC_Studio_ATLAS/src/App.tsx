@@ -13,7 +13,7 @@ import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMoved
 import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
 import { recordingStart, trackEnd, type EditorMarker } from './utils/editorMath';
 import { RecoveryPanel } from './components/RecoveryPanel';
-import { snapshotTrack, restorePcm } from './utils/recovery';
+import { snapshotTracks, restorePcm, restoreSavedTrackFields } from './utils/recovery';
 import { cameras, sessionChannels, masterGuide, chooseTempoTrack, migrateBacking, prepareBacking } from './utils/backingTracks';
 import { musicRequest, scaleGrid } from './utils/musicClient';
 import { exportMasterWav } from './utils/wavExport';
@@ -171,6 +171,7 @@ export default function App() {
   const [template, setTemplate] = useState<GridTemplate>(4);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
   const [tracks, setTracks] = useState<TrackState[]>(createInitialTracks);
+  const [workspaceGeneration,setWorkspaceGeneration]=useState(0);
   const [armedTrackId, setArmedTrackId] = useState<number>(0);
   // Camera capture and MIDI audition are independent targets.
   const [armedMidiTrackId, setArmedMidiTrackId] = useState<number | null>(null);
@@ -647,13 +648,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    for (const t of activeTracks) {
-      if (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument) {
-        void midiLiveService.syncTrackToEngine(t, t.id === (t.id >= 8 ? armedMidiTrackId : armedTrackId));
-      } else {
-        void midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId);
-      }
-    }
+    void midiLiveService.reconcileWorkspaceTracks(activeTracks,armedTrackId,armedMidiTrackId,workspaceGeneration);
     // S10: Configure live vocal/audio input monitor (mutually exclusive: off | direct | vst3; never double-routed)
     const monitoredAudioTrack =
       activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && (t.mix.monitorMode === 'on' || (!t.mix.monitorMode && t.mix.inputMonitorEnabled))) ??
@@ -687,7 +682,7 @@ export default function App() {
         });
       }
     }
-  }, [activeTracks, armedTrackId, armedMidiTrackId]);
+  }, [activeTracks, armedTrackId, armedMidiTrackId, workspaceGeneration]);
 
   useEffect(() => {
     void midiLiveService.applyOutputSink(hardware.settings.audioOutputDeviceId);
@@ -2358,7 +2353,7 @@ export default function App() {
           metronome,
           master,
           exportVisual,
-          tracks: tracks.map(snapshotTrack),
+          tracks: snapshotTracks(tracks),
           loopRange, markers,
         };
         await saveProjectToDb(record);
@@ -2407,11 +2402,11 @@ export default function App() {
           record.tracks, async (st) => {
             let videoUrl: string | null = null;
             let audioBuffer: AudioBuffer | null = null;
-            if (st.blob) {
-              audioBuffer = st.pcm ? restorePcm(st.pcm,studioAudioEngine.ensureContext()) : await studioAudioEngine.decodeAudioBlob(st.blob);
-              videoUrl = URL.createObjectURL(st.blob);pendingUrls.push(videoUrl);
-            }
+            if (st.pcm) audioBuffer = restorePcm(st.pcm,studioAudioEngine.ensureContext());
+            else if (st.blob) audioBuffer = await studioAudioEngine.decodeAudioBlob(st.blob);
+            if (st.blob) { videoUrl = URL.createObjectURL(st.blob);pendingUrls.push(videoUrl); }
             return {
+              ...restoreSavedTrackFields(st),
               visualFx: st.visualFx,
               id: st.id,
               name: st.name,
@@ -2444,6 +2439,9 @@ export default function App() {
           });
           return restored;
         });
+        setArmedMidiTrackId(null);
+        setArmedTrackId(0);
+        setWorkspaceGeneration(v=>v+1);
         committed=true;setTemplate(record.template);
         setAspectRatio(record.aspectRatio);
         setDurationMode(record.durationMode);
@@ -2512,6 +2510,7 @@ export default function App() {
 
   const handleNewEmptyProject = useCallback(() => {
     stopAll();studioAudioEngine.retainTrackGraphs(new Set());clearInspectedMidi();setLastExportFile(null);
+    setArmedMidiTrackId(null);setArmedTrackId(0);setWorkspaceGeneration(v=>v+1);
     setTracks((prev) => {
       prev.forEach((t) => {
         if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
