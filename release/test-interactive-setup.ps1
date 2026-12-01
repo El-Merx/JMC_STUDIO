@@ -259,9 +259,9 @@ try {
  Write-Host ("Completion screen visible; button='$($btnFinish.Title)'")
  if($btnFinish.Title -ne 'Finalizar'){throw "Installation finished in error state (button='$($btnFinish.Title)')"}
 
- # Uncheck auto-launch and click Finalizar
+ # Uncheck auto-launch (checked by default) and click Finalizar
  $chkLaunch=Find-VisibleChildContains $wizWin.Handle 'Abrir JMC Studio ATLAS'
- if($null -ne $chkLaunch){[AtlasGuiProbe]::UncheckIfChecked($chkLaunch.Handle)}
+ if($null -ne $chkLaunch){[void][AtlasGuiProbe]::SendMessage($chkLaunch.Handle,[AtlasGuiProbe]::BM_CLICK,[IntPtr]::Zero,[IntPtr]::Zero);Start-Sleep -Milliseconds 150}
  [void][AtlasGuiProbe]::ClickButtonAsync($btnFinish.Handle)
 
  if(!$proc.WaitForExit(30000)){throw 'Setup.exe did not exit cleanly after clicking Finalizar'}
@@ -269,6 +269,13 @@ try {
 } finally {
  if(!$proc.HasExited){Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue}
 }
+
+# Ensure no Electron/Node process from interactiveTarget is running before Upgrade test
+Start-Sleep -Milliseconds 500
+try {
+ $lingering=Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($interactiveTarget+'\',[StringComparison]::OrdinalIgnoreCase) }
+ foreach($lp in $lingering){Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue}
+} catch {}
 
 # Verify clean interactive install output
 $marker=Get-Content -LiteralPath (Join-Path $interactiveTarget '.atlas-installed.json') -Raw | ConvertFrom-Json
@@ -321,7 +328,7 @@ try {
  if($null -eq $btnFin2){throw 'Upgrade completion screen did not appear'}
  if($btnFin2.Title -ne 'Finalizar'){throw "Upgrade finished in error state (button='$($btnFin2.Title)')"}
  $chkLaunch2=Find-VisibleChildContains $wizWin2.Handle 'Abrir JMC Studio ATLAS'
- if($null -ne $chkLaunch2){[AtlasGuiProbe]::UncheckIfChecked($chkLaunch2.Handle)}
+ if($null -ne $chkLaunch2){[void][AtlasGuiProbe]::SendMessage($chkLaunch2.Handle,[AtlasGuiProbe]::BM_CLICK,[IntPtr]::Zero,[IntPtr]::Zero);Start-Sleep -Milliseconds 150}
  [void][AtlasGuiProbe]::ClickButtonAsync($btnFin2.Handle)
 
  if(!$proc2.WaitForExit(30000)){throw 'Upgrade Setup.exe did not exit cleanly'}
@@ -329,6 +336,12 @@ try {
 } finally {
  if(!$proc2.HasExited){Stop-Process -Id $proc2.Id -Force -ErrorAction SilentlyContinue}
 }
+
+Start-Sleep -Milliseconds 500
+try {
+ $lingering2=Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($interactiveTarget+'\',[StringComparison]::OrdinalIgnoreCase) }
+ foreach($lp in $lingering2){Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue}
+} catch {}
 
 if((Get-AtlasSha256 $userFile) -ne $userHash){throw 'Interactive upgrade altered user profile file'}
 $lastBackup=(Get-Content -LiteralPath (Join-Path $base 'ultimo-respaldo.txt') -Raw).Trim()
