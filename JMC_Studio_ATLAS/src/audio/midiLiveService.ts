@@ -203,6 +203,7 @@ class MidiLiveService {
       if (this.audioCtx.state === 'suspended') {
         await this.audioCtx.resume();
       }
+      if(this.nativeLocked)return Boolean(this.nativeProfile);
       this.updateAudioContextLatencies();
       if (!this.workletNode && this.audioCtx.audioWorklet) {
         if (!this.workletLoading) {
@@ -540,7 +541,7 @@ class MidiLiveService {
 
   /** Serialize project route changes, including IDs reused by a different project. */
   public reconcileWorkspaceTracks(tracks: TrackState[], cameraArm: number, midiArm: number | null, generation: number): Promise<void> {
-    if(this.nativeSwitching)return this.workspaceSync;
+    if(this.nativeSwitching||(this.nativeLocked&&!this.nativeProfile))return this.workspaceSync;
     const revision = ++this.workspaceRevision;
     const next = new Map(tracks.map(t=>[t.id, (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument ? 'midi' : 'monitor') as 'midi' | 'monitor']));
     this.workspaceSync = this.workspaceSync.catch(()=>{}).then(async()=>{
@@ -695,7 +696,7 @@ class MidiLiveService {
     const effBlock = this.state.blockSize || 256;
     const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
     const route=track.inputRoute;
-    const input=native?(route?.deviceId===this.nativeDevice?{left:route.leftChannel,...(!route.mono?{right:route.rightChannel}:{})}:{left:this.nativeMonitorChannel}):null;
+    const input=native?(route&&route.deviceId===this.nativeDevice?{left:route.leftChannel,...(!route.mono?{right:route.rightChannel}:{})}:{left:this.nativeMonitorChannel}):null;
     const sig = `${fx?.instanceId||'dry'}:${fx?.pluginPath||''}#${classIdx}@${effSr}/${effBlock}:${JSON.stringify(input)}`;
     try {
       if (prevSig !== sig) {
