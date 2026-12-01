@@ -7,6 +7,7 @@
  * Shared Contextual Right Dock (Plugins / Inspector) — never duplicates the console.
  */
 import { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
 import { PluginBrowserDrawer } from './PluginBrowserDrawer';
 import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
@@ -152,20 +153,62 @@ function SignalConsoleStrips({
   onDeleteBus: (bus: MixBusConfig) => void;
 }) {
   const channelScroll = useRef<HTMLDivElement>(null);
+  const menuPortalRef = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ left: 0, max: 0 });
-  const [openMenuTrackId, setOpenMenuTrackId] = useState<number | null>(null);
+  const [openMenu, setOpenMenu] = useState<{ trackId: number; left: number; top: number } | null>(null);
   const [dragOverTrackId, setDragOverTrackId] = useState<number | null>(null);
   const [dragOverEmpty, setDragOverEmpty] = useState(false);
   const stepWidth = density === 'compact' ? 76 : 96;
   const buses = master.buses ?? [];
   const TRACK_SWATCHES = ['#52D9C7', '#AB91E8', '#F2C166', '#70A5F5', '#E99B80', '#A8C779', '#F472B6', '#94A3B8'];
 
+  const openTrackMenuAt = (trackId: number, anchorX: number, anchorY: number) => {
+    const MENU_W = 196;
+    const MENU_H = 260;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+    const left = Math.max(8, Math.min(vw - MENU_W - 8, Math.round(anchorX)));
+    const top = anchorY + MENU_H > vh - 8
+      ? Math.max(8, Math.round(anchorY - MENU_H))
+      : Math.max(8, Math.round(anchorY));
+    setOpenMenu({ trackId, left, top });
+  };
+
   useEffect(() => {
-    if (openMenuTrackId === null) return;
-    const close = () => setOpenMenuTrackId(null);
-    window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
-  }, [openMenuTrackId]);
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuPortalRef.current && menuPortalRef.current.contains(e.target as Node)) return;
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = menuPortalRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)');
+        if (!items || items.length === 0) return;
+        e.preventDefault();
+        const curIdx = Array.from(items).indexOf(document.activeElement as HTMLButtonElement);
+        const nextIdx = e.key === 'ArrowDown'
+          ? (curIdx + 1) % items.length
+          : (curIdx <= 0 ? items.length - 1 : curIdx - 1);
+        items[nextIdx]?.focus();
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [openMenu]);
 
   useEffect(() => {
     const el = channelScroll.current;
@@ -247,7 +290,7 @@ function SignalConsoleStrips({
               onUpdateTrackMix(track.id, { monitorMode: next, inputMonitorEnabled: next !== 'off' });
             };
             const typeBadge = track.isInstrumentTrack ? 'VSTi' : track.audioOnly ? 'REF' : String(idx + 1).padStart(2, '0');
-            const isMenuOpen = openMenuTrackId === track.id;
+            const isMenuOpen = openMenu?.trackId === track.id;
 
             return (
               <div
@@ -261,7 +304,7 @@ function SignalConsoleStrips({
                   e.preventDefault();
                   e.stopPropagation();
                   onSelectScope(scopeKey);
-                  setOpenMenuTrackId(track.id);
+                  openTrackMenuAt(track.id, e.clientX, e.clientY);
                 }}
                 onDragOver={(e) => {
                   if (!locked && e.dataTransfer.types.includes(JMC_PLUGIN_DRAG_MIME)) {
@@ -312,10 +355,16 @@ function SignalConsoleStrips({
                       data-testid={`track-menu-btn-${track.id}`}
                       aria-label={`Opciones de pista ${track.name}`}
                       aria-expanded={isMenuOpen}
+                      aria-haspopup="menu"
                       title="Opciones de pista (clic derecho o menú)"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setOpenMenuTrackId(isMenuOpen ? null : track.id);
+                        if (isMenuOpen) {
+                          setOpenMenu(null);
+                        } else {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openTrackMenuAt(track.id, rect.left, rect.bottom + 4);
+                        }
                       }}
                       className="px-1 rounded text-[#A7B2C2] hover:text-white hover:bg-white/10 text-[11px] leading-none font-bold"
                     >
@@ -324,13 +373,17 @@ function SignalConsoleStrips({
                   </div>
                 </div>
 
-                {/* U05: Accessible Track Context Menu */}
-                {isMenuOpen && (
+                {/* U05/BUG-006: Floating Portal Track Context Menu (escapes .signal-strip overflow:hidden cleanly) */}
+                {isMenuOpen && openMenu && typeof document !== 'undefined' && createPortal(
                   <div
+                    ref={menuPortalRef}
                     role="menu"
+                    aria-label={`Menú de pista ${track.name}`}
                     data-testid={`track-context-menu-${track.id}`}
+                    data-portal-menu="true"
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute top-7 left-1 z-50 w-44 rounded-lg bg-[#11151E] border border-[#2E3647] shadow-2xl p-1.5 text-[11px] text-zinc-200 space-y-1"
+                    style={{ position: 'fixed', left: `${openMenu.left}px`, top: `${openMenu.top}px`, zIndex: 9999 }}
+                    className="w-48 rounded-lg bg-[#11151E] border border-[#2E3647] shadow-2xl p-1.5 text-[11px] text-zinc-200 space-y-1"
                   >
                     <div className="px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 truncate border-b border-white/10">
                       {track.name}
@@ -341,11 +394,11 @@ function SignalConsoleStrips({
                         role="menuitem"
                         disabled={locked}
                         onClick={() => {
-                          setOpenMenuTrackId(null);
+                          setOpenMenu(null);
                           const next = window.prompt('Nuevo nombre de la pista:', track.name);
                           if (next && next.trim()) onRenameTrack(track.id, next.trim());
                         }}
-                        className="w-full text-left px-2 py-1 rounded hover:bg-white/10 disabled:opacity-40"
+                        className="w-full text-left px-2 py-1 rounded hover:bg-white/10 focus:bg-white/15 focus:outline-none disabled:opacity-40"
                       >
                         ✏️ Renombrar pista
                       </button>
@@ -361,7 +414,7 @@ function SignalConsoleStrips({
                               aria-label={`Color ${c}`}
                               onClick={() => {
                                 onRecolorTrack(track.id, c);
-                                setOpenMenuTrackId(null);
+                                setOpenMenu(null);
                               }}
                               className="w-3.5 h-3.5 rounded-full border border-white/30"
                               style={{ backgroundColor: c }}
@@ -377,10 +430,10 @@ function SignalConsoleStrips({
                         disabled={locked}
                         data-testid={`track-remove-vsti-${track.id}`}
                         onClick={() => {
-                          setOpenMenuTrackId(null);
+                          setOpenMenu(null);
                           onUpdateTrackMix(track.id, { vstiInstrument: null });
                         }}
-                        className="w-full text-left px-2 py-1 rounded hover:bg-amber-500/20 text-amber-300 disabled:opacity-40"
+                        className="w-full text-left px-2 py-1 rounded hover:bg-amber-500/20 focus:bg-amber-500/20 focus:outline-none text-amber-300 disabled:opacity-40"
                       >
                         🎹 Quitar instrumento VSTi
                       </button>
@@ -391,10 +444,10 @@ function SignalConsoleStrips({
                         role="menuitem"
                         disabled={locked}
                         onClick={() => {
-                          setOpenMenuTrackId(null);
+                          setOpenMenu(null);
                           onDuplicateTrack(track.id);
                         }}
-                        className="w-full text-left px-2 py-1 rounded hover:bg-white/10 disabled:opacity-40"
+                        className="w-full text-left px-2 py-1 rounded hover:bg-white/10 focus:bg-white/15 focus:outline-none disabled:opacity-40"
                       >
                         📄 Duplicar pista
                       </button>
@@ -406,15 +459,16 @@ function SignalConsoleStrips({
                         disabled={locked}
                         data-testid={`track-delete-${track.id}`}
                         onClick={() => {
-                          setOpenMenuTrackId(null);
+                          setOpenMenu(null);
                           onDeleteTrack(track.id);
                         }}
-                        className="w-full text-left px-2 py-1 rounded hover:bg-red-500/25 text-red-300 font-semibold border-t border-white/10 mt-1 pt-1.5 disabled:opacity-40"
+                        className="w-full text-left px-2 py-1 rounded hover:bg-red-500/25 focus:bg-red-500/25 focus:outline-none text-red-300 font-semibold border-t border-white/10 mt-1 pt-1.5 disabled:opacity-40"
                       >
                         🗑️ Eliminar pista
                       </button>
                     )}
-                  </div>
+                  </div>,
+                  document.body
                 )}
 
                 {/* 2. INPUT */}

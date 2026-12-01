@@ -96,7 +96,9 @@ export function SignalHostPanel({
     if (key.startsWith('track:')) {
       const tid = Number(key.slice(6));
       const vsti = slots.find((s) => s.isInstrument) ?? null;
-      onUpdateTrackMix(tid, { vstInserts: slots, vstiInstrument: vsti });
+      onUpdateTrackMix(tid, vsti
+        ? { vstInserts: slots, vstiInstrument: vsti, monitorMode: 'on', inputMonitorEnabled: true }
+        : { vstInserts: slots, vstiInstrument: null });
     }
   }
 

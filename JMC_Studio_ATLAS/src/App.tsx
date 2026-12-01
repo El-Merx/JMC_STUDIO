@@ -43,6 +43,7 @@ import {
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
+import { getAudioDeviceStatus, syncNativeMaster, syncNativeMonitorSlot } from './utils/audioDeviceClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import {
@@ -647,10 +648,50 @@ export default function App() {
         void midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId);
       }
     }
-    // S10: Configure live vocal/audio input monitor (mutually exclusive: off | direct | vst3; never double-routed)
+    // S10/BUG-002/003/004: Configure live vocal/audio input monitor (strict Mute silences monitoring; syncs to C++17 native duplex when active)
     const monitoredAudioTrack =
       activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && (t.mix.monitorMode === 'on' || (!t.mix.monitorMode && t.mix.inputMonitorEnabled))) ??
       activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && t.id === armedTrackId && t.mix.monitorMode === 'auto');
+
+    void midiLiveService.setSelectedTrack(armedTrackId);
+
+    // Sync slot 0 of native full-duplex C++17 monitor mixer (no-op if WebAudio-only)
+    if (monitoredAudioTrack) {
+      const chMode = hardware.settings.channelMode;
+      const stereo = Boolean(monitoredAudioTrack.mix.stereoInput) || chMode === 'stereo';
+      const monoSum = chMode === 'mono_sum';
+      const inL = chMode === 'mono_right' ? 1 : 0;
+      const inR = stereo || monoSum ? 1 : inL;
+      void syncNativeMonitorSlot({
+        slot: 0,
+        enabled: !monitoredAudioTrack.mix.muted,
+        stereo,
+        monoSum,
+        inputChL: inL,
+        inputChR: inR,
+        gain: faderToGain(monitoredAudioTrack.mix.volume),
+        pan: monitoredAudioTrack.mix.pan,
+        muted: Boolean(monitoredAudioTrack.mix.muted),
+        solo: Boolean(monitoredAudioTrack.mix.solo),
+        eqLow: monitoredAudioTrack.mix.eqLow ?? 0,
+        eqMid: monitoredAudioTrack.mix.eqMid ?? 0,
+        eqHigh: monitoredAudioTrack.mix.eqHigh ?? 0,
+        comp: Boolean(monitoredAudioTrack.mix.compEnabled),
+        reverb: Math.max(0, Math.min(1, (monitoredAudioTrack.mix.reverbSend ?? 0) / 100)),
+      });
+    } else {
+      void syncNativeMonitorSlot({
+        slot: 0,
+        enabled: false,
+        stereo: false,
+        inputChL: 0,
+        inputChR: 1,
+        gain: 0,
+        pan: 0,
+        muted: true,
+        solo: false,
+      });
+    }
 
     if (!monitoredAudioTrack) {
       studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
@@ -669,7 +710,8 @@ export default function App() {
           },
         });
       } else {
-        const effGain = monitoredAudioTrack.mix.muted && monitoredAudioTrack.mix.monitorMode !== 'on'
+        // Section 12 / BUG-004 strict contract: Mute ALWAYS silences monitoring too
+        const effGain = monitoredAudioTrack.mix.muted
           ? 0
           : faderToGain(monitoredAudioTrack.mix.volume);
         studioAudioEngine.configureLiveInputMonitor({
@@ -680,7 +722,13 @@ export default function App() {
         });
       }
     }
-  }, [activeTracks, armedTrackId]);
+  }, [activeTracks, armedTrackId, hardware.settings.channelMode]);
+
+  useEffect(() => {
+    void getAudioDeviceStatus().then((st) => {
+      if (st) midiLiveService.setNativeDuplexMuted(Boolean(st.nativeActive && st.pcmBridgeConnected));
+    });
+  }, []);
 
   useEffect(() => {
     if (hardware.settings.audioOutputDeviceId) {
@@ -690,6 +738,10 @@ export default function App() {
 
   useEffect(() => {
     midiLiveService.syncMasterToEngine(master);
+    void syncNativeMaster({
+      gain: faderToGain(master.volume),
+      muted: master.volume <= 0,
+    });
   }, [master]);
 
   useEffect(() => {
@@ -853,8 +905,8 @@ export default function App() {
                 mix: {
                   ...t.mix,
                   vstiInstrument: slot,
-                  monitorMode: t.mix.monitorMode || 'auto',
-                  inputMonitorEnabled: true,
+                  monitorMode: t.mix.monitorMode === 'off' ? 'off' : 'on',
+                  inputMonitorEnabled: t.mix.monitorMode !== 'off',
                 },
               };
             }
@@ -870,6 +922,10 @@ export default function App() {
             };
           })
         );
+        if (isInstrument) {
+          void midiLiveService.ensureAudioOutput();
+          void midiLiveService.setSelectedTrack(trackId);
+        }
         setBannerNotice(`${isInstrument ? 'Instrumento VSTi' : 'Efecto VST3'} "${slot.pluginName}" cargado en ${tr.name}.`);
         let autoOpen = true;
         try { autoOpen = localStorage.getItem('jmc.atlas.autoOpenPluginGui') !== 'false'; } catch {}
@@ -3366,7 +3422,7 @@ export default function App() {
                   audioOnly: true,
                   isInstrumentTrack: true,
                   midiClip: { name, ppq: 480, notes: [], controls: [] },
-                  mix: { ...createDefaultMixSettings(), monitorMode: 'auto', inputMonitorEnabled: true, midiInputDeviceId: 'all', midiInputChannel: 0 },
+                  mix: { ...createDefaultMixSettings(), monitorMode: 'on', inputMonitorEnabled: true, midiInputDeviceId: 'all', midiInputChannel: 0 },
                 },
               ];
             });

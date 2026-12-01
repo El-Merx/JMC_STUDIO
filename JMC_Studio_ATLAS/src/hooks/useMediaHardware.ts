@@ -7,7 +7,7 @@ const INITIAL_HARDWARE: HardwareSettings = {
   videoDeviceId: '',
   audioInputDeviceId: '',
   audioOutputDeviceId: '',
-  channelMode: 'stereo',
+  channelMode: 'mono_left',
   musicMode: true,
   echoCancellation: false,
   noiseSuppression: false,

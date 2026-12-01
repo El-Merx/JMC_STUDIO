@@ -1,40 +1,70 @@
 /**
- * JMC SIGNAL CORE — Native WASAPI / ASIO / Multichannel Capture Configuration Panel inside HardwareModal.
- * Configures the active backend, physical device, sample rate, buffer size, format, and armed input channels
- * directly consumed by the main REC / STOP transport in App.tsx.
+ * ATLAS UNIFIED CORE — Authoritative Native Audio Device Manager Panel (BUG-001, BUG-002, BUG-003).
+ *
+ * Connects directly to `/api/audio/device/*` so selecting ASIO / WASAPI Exclusive / WASAPI Shared
+ * actually opens the full-duplex native C++17 engine, verifies requested vs opened device/SR/buffer,
+ * exposes Main Output pair selection, runs real loopback latency calibration, and exports the
+ * Section 24 technical diagnostic report — NEVER falsely claiming ASIO while running WebAudio.
  */
 import { useEffect, useState } from 'react';
 import type { HardwareSettings } from '../types/studio';
 import { getSignalDevices, type SignalDevicesResponse } from '../utils/signalCoreClient';
+import {
+  configureAudioDevice,
+  downloadAudioDiagnosticReport,
+  getAudioDeviceStatus,
+  runAudioLoopbackCalibration,
+  type AtlasAudioDeviceStatus,
+} from '../utils/audioDeviceClient';
+import { midiLiveService } from '../audio/midiLiveService';
 
 interface NativeSignalDevicesPanelProps {
   settings: HardwareSettings;
   onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
+  onDeviceStatusChange?: (status: AtlasAudioDeviceStatus | null) => void;
 }
 
 const DEFAULT_CHANNELS = [1, 2];
 
-export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeSignalDevicesPanelProps) {
+export function NativeSignalDevicesPanel({
+  settings,
+  onUpdateSettings,
+  onDeviceStatusChange,
+}: NativeSignalDevicesPanelProps) {
   const [data, setData] = useState<SignalDevicesResponse | null>(null);
+  const [devStatus, setDevStatus] = useState<AtlasAudioDeviceStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [loopbackBusy, setLoopbackBusy] = useState(false);
+  const [loopbackMsg, setLoopbackMsg] = useState('');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
 
   const backend = settings.audioDriverBackend ?? 'webaudio';
   const sampleRate = settings.sampleRatePreferred ?? 48000;
   const bufferFrames = settings.bufferSizeSamples ?? 128;
   const format = settings.nativeFormat ?? 'float32';
   const armed = settings.nativeArmedChannels?.length ? settings.nativeArmedChannels : DEFAULT_CHANNELS;
+  const outPairL = settings.mainOutputPairLeft ?? 0;
+  const outPairR = settings.mainOutputPairRight ?? 1;
 
   const isQaMode =
     typeof window !== 'undefined' &&
     (window.location.search.includes('qa=1') || Boolean((window as unknown as Record<string, unknown>).__JMC_QA_MODE__));
 
+  const updateDevStatus = (st: AtlasAudioDeviceStatus | null) => {
+    setDevStatus(st);
+    midiLiveService.setNativeDuplexMuted(Boolean(st?.nativeActive && st?.pcmBridgeConnected));
+    onDeviceStatusChange?.(st);
+  };
+
   async function probe() {
     setBusy(true);
     setError('');
     try {
-      const res = await getSignalDevices();
+      const [res, st] = await Promise.all([getSignalDevices(), getAudioDeviceStatus()]);
       setData(res);
+      updateDevStatus(st);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'No se pudo consultar jmc-signal-engine.');
     } finally {
@@ -42,8 +72,76 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
     }
   }
 
+  async function applyDeviceConfig(override?: Partial<HardwareSettings>) {
+    const merged = { ...settings, ...override };
+    const nextBackend = merged.audioDriverBackend ?? 'webaudio';
+    const nextSr = merged.sampleRatePreferred ?? 48000;
+    const nextBuf = merged.bufferSizeSamples ?? 128;
+    const nextOutL = merged.mainOutputPairLeft ?? 0;
+    const nextOutR = merged.mainOutputPairRight ?? 1;
+
+    setApplying(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await configureAudioDevice({
+        backend: nextBackend,
+        deviceId: merged.nativeAudioDeviceId || '',
+        outputDeviceId: merged.nativeOutputDeviceId || '',
+        sampleRate: nextSr,
+        bufferSize: nextBuf,
+        mainOutputPairLeft: nextOutL,
+        mainOutputPairRight: nextOutR,
+        format: merged.nativeFormat ?? 'float32',
+      });
+      if (res.status) updateDevStatus(res.status);
+      if (!res.ok) {
+        setError(res.error || 'No se pudo abrir el dispositivo de audio solicitado.');
+      } else {
+        const opened = res.status?.active.openedDevice || nextBackend.toUpperCase();
+        setNotice(
+          res.status?.nativeActive
+            ? `Dispositivo nativo abierto: ${opened} (${res.status.active.effectiveSampleRate} Hz · ${res.status.active.effectiveBuffer} smp).`
+            : `Modo WebAudio activo (${nextSr} Hz · ${nextBuf} smp). Sin motor ASIO/WASAPI nativo abierto.`
+        );
+      }
+      // Keep live service output profile aligned with effective buffer/SR
+      void midiLiveService.configureOutputProfile({
+        sampleRate: res.status?.active.effectiveSampleRate || nextSr,
+        blockSize: res.status?.active.effectiveBuffer || nextBuf,
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Error aplicando configuración de dispositivo de audio.');
+    } finally {
+      setApplying(false);
+    }
+  }
+
+  async function handleLoopbackTest() {
+    setLoopbackBusy(true);
+    setLoopbackMsg('');
+    setError('');
+    try {
+      const res = await runAudioLoopbackCalibration(0);
+      setLoopbackMsg(res.message || res.error || '');
+      const st = await getAudioDeviceStatus();
+      if (st) updateDevStatus(st);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Error ejecutando calibración loopback.');
+    } finally {
+      setLoopbackBusy(false);
+    }
+  }
+
   useEffect(() => {
     void probe();
+    const t = setInterval(() => {
+      void getAudioDeviceStatus().then((st) => {
+        if (st) updateDevStatus(st);
+      });
+    }, 2000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function toggleChannel(ch: number) {
@@ -56,43 +154,103 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
     18,
     Math.max(
       8,
+      devStatus?.active.inputChannels || 0,
       ...(data?.devices ?? []).map((d) => d.inputChannels || d.mixChannels || 0)
     )
   );
+  const maxOutCh = Math.max(2, devStatus?.active.outputChannels || 2);
+  const outPairs: Array<{ l: number; r: number; label: string }> = [];
+  for (let i = 0; i + 1 < maxOutCh && i < 20; i += 2) {
+    outPairs.push({ l: i, r: i + 1, label: `Out ${i + 1}/${i + 2}` });
+  }
+
+  const stateBadge =
+    devStatus?.state === 'active'
+      ? { label: 'ACTIVO NATIVO', color: '#34d399', bg: 'rgba(16,185,129,0.16)' }
+      : devStatus?.state === 'webaudio_active'
+      ? { label: 'WEBAUDIO', color: '#93c5fd', bg: 'rgba(59,130,246,0.16)' }
+      : devStatus?.state === 'error' || devStatus?.state === 'disconnected'
+      ? { label: devStatus.state === 'disconnected' ? 'DESCONECTADO' : 'ERROR', color: '#f87171', bg: 'rgba(239,68,68,0.18)' }
+      : { label: 'INACTIVO', color: '#fbbf24', bg: 'rgba(245,158,11,0.16)' };
 
   return (
-    <div style={{ marginTop: '12px', padding: '10px', border: '1px solid rgba(255,255,255,0.14)', borderRadius: '8px', fontSize: '12px', display: 'grid', gap: '8px' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong>SIGNAL CORE Nativo (WASAPI / ASIO / Multicanal)</strong>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void probe()}
-          style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid rgba(255,255,255,0.2)', cursor: 'pointer' }}
-        >
-          {busy ? 'Consultando…' : 'Detectar interfaces nativas'}
-        </button>
+    <div
+      data-testid="atlas-device-manager-panel"
+      style={{ marginTop: '12px', padding: '12px', border: '1px solid rgba(255,255,255,0.14)', borderRadius: '8px', fontSize: '12px', display: 'grid', gap: '10px' }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <strong>ATLAS Audio Device Manager (Full-Duplex ASIO / WASAPI)</strong>
+          <span
+            data-testid="device-manager-state-badge"
+            style={{
+              padding: '2px 7px',
+              borderRadius: '4px',
+              fontSize: '10px',
+              fontWeight: 700,
+              color: stateBadge.color,
+              background: stateBadge.bg,
+              border: `1px solid ${stateBadge.color}55`,
+            }}
+          >
+            {stateBadge.label}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void probe()}
+            style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid rgba(255,255,255,0.2)', cursor: 'pointer' }}
+          >
+            {busy ? 'Consultando…' : 'Detectar interfaces'}
+          </button>
+          <button
+            type="button"
+            data-testid="device-manager-apply-btn"
+            disabled={applying}
+            onClick={() => void applyDeviceConfig()}
+            style={{
+              padding: '4px 12px',
+              borderRadius: '5px',
+              border: '1px solid #52D9C7',
+              background: 'rgba(82,217,199,0.18)',
+              color: '#EDF1F7',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            {applying ? 'Abriendo…' : 'Aplicar y abrir dispositivo'}
+          </button>
+          <button
+            type="button"
+            data-testid="device-manager-export-diag-btn"
+            onClick={() => void downloadAudioDiagnosticReport()}
+            style={{ padding: '4px 10px', borderRadius: '5px', border: '1px solid rgba(255,255,255,0.2)', cursor: 'pointer' }}
+          >
+            Exportar informe técnico
+          </button>
+        </div>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-          <span>Motor de captura (REC)</span>
+          <span>Controlador de audio</span>
           <select
             aria-label="Backend de captura nativa"
             value={backend}
-            onChange={(e) =>
-              onUpdateSettings({
-                audioDriverBackend: e.target.value as HardwareSettings['audioDriverBackend'],
-              })
-            }
+            onChange={(e) => {
+              const next = e.target.value as HardwareSettings['audioDriverBackend'];
+              onUpdateSettings({ audioDriverBackend: next });
+            }}
             className="h-8 px-2 rounded bg-[#0B0D11] border border-[#2B303B] text-xs text-[#F4F4F5]"
           >
-            <option value="webaudio">WebAudio / MediaRecorder (Estándar)</option>
-            <option value="wasapi_shared">WASAPI Shared (Windows)</option>
+            <option value="webaudio">WebAudio (Navegador / Sin ASIO)</option>
+            <option value="wasapi_shared">WASAPI Shared (Full-Duplex Windows)</option>
             <option value="wasapi_exclusive">WASAPI Exclusive (MMCSS Pro Audio)</option>
-            <option value="asio">ASIO x64 (Multicanal Baja Latencia)</option>
+            <option value="asio">ASIO x64 (Full-Duplex Baja Latencia)</option>
             {(isQaMode || backend === 'synthetic') && (
-              <option value="synthetic">QA Synthetic Fixture (Solo Pruebas)</option>
+              <option value="synthetic">QA Synthetic Full-Duplex (Solo Pruebas)</option>
             )}
           </select>
         </label>
@@ -100,14 +258,14 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
         {backend !== 'webaudio' && (
           <>
             <label style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-              <span>Interfaz nativa</span>
+              <span>Interfaz / Driver nativo</span>
               <select
                 aria-label="Interfaz nativa SIGNAL CORE"
                 value={settings.nativeAudioDeviceId ?? ''}
                 onChange={(e) => onUpdateSettings({ nativeAudioDeviceId: e.target.value })}
                 className="h-8 px-2 rounded bg-[#0B0D11] border border-[#2B303B] text-xs text-[#F4F4F5]"
               >
-                <option value="">Predeterminada del backend</option>
+                <option value="">Predeterminada del controlador</option>
                 {(data?.devices ?? [])
                   .filter((d) => d.physical || isQaMode || backend === 'synthetic')
                   .map((d, i) => (
@@ -128,6 +286,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
               >
                 <option value={44100}>44.1 kHz</option>
                 <option value={48000}>48 kHz</option>
+                <option value={88200}>88.2 kHz</option>
                 <option value={96000}>96 kHz</option>
               </select>
             </label>
@@ -145,6 +304,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
                   <option value={128}>128 smp</option>
                   <option value={256}>256 smp</option>
                   <option value={512}>512 smp</option>
+                  <option value={1024}>1024 smp</option>
                 </select>
                 <select
                   aria-label="Formato WAV nativo"
@@ -157,9 +317,101 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
                 </select>
               </div>
             </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+              <span>Salida Principal (Main Out)</span>
+              <select
+                aria-label="Par de salida principal"
+                value={`${outPairL},${outPairR}`}
+                onChange={(e) => {
+                  const [l, r] = e.target.value.split(',').map(Number);
+                  onUpdateSettings({ mainOutputPairLeft: l, mainOutputPairRight: r });
+                }}
+                className="h-8 px-2 rounded bg-[#0B0D11] border border-[#2B303B] text-xs text-[#F4F4F5]"
+              >
+                {outPairs.map((p) => (
+                  <option key={p.label} value={`${p.l},${p.r}`}>{p.label}</option>
+                ))}
+              </select>
+            </label>
           </>
         )}
       </div>
+
+      {/* Authoritative Requested vs Actually Opened Device Telemetry (BUG-001/002) */}
+      {devStatus && (
+        <div
+          data-testid="device-manager-authoritative-telemetry"
+          className="p-2.5 rounded border border-white/10 bg-black/35 font-mono text-[11px] grid grid-cols-1 md:grid-cols-3 gap-2"
+        >
+          <div>
+            <span className="opacity-60">Solicitado:</span>{' '}
+            <strong>{devStatus.requested.backend.toUpperCase()}</strong> ({devStatus.requested.sampleRate} Hz · {devStatus.requested.bufferSize} smp)
+          </div>
+          <div>
+            <span className="opacity-60">Abierto realmente:</span>{' '}
+            <strong className={devStatus.nativeActive ? 'text-emerald-300' : 'text-amber-300'}>
+              {devStatus.active.openedDevice || 'Ninguno'}
+            </strong>
+          </div>
+          <div>
+            <span className="opacity-60">Efectivo / I-O:</span>{' '}
+            <strong>
+              {devStatus.active.effectiveSampleRate} Hz · {devStatus.active.effectiveBuffer} smp · {devStatus.active.inputChannels}in/{devStatus.active.outputChannels}out
+            </strong>
+          </div>
+          <div>
+            <span className="opacity-60">Latencia calculada (2 buf):</span>{' '}
+            <strong>{devStatus.latency.calculatedRoundtripMs} ms</strong>
+          </div>
+          <div>
+            <span className="opacity-60">Reportada por driver:</span>{' '}
+            <strong>
+              {devStatus.latency.driverReportedRoundtripMs != null
+                ? `${devStatus.latency.driverReportedRoundtripMs} ms (${devStatus.active.inputLatencyFrames}+${devStatus.active.outputLatencyFrames} smp)`
+                : 'N/D'}
+            </strong>
+          </div>
+          <div>
+            <span className="opacity-60">Medida por loopback:</span>{' '}
+            <strong className={devStatus.latency.loopbackMeasuredMs != null ? 'text-cyan-300' : 'opacity-60'}>
+              {devStatus.latency.loopbackMeasuredMs != null
+                ? `${devStatus.latency.loopbackMeasuredMs} ms (${devStatus.latency.loopbackMeasuredSamples} smp)`
+                : 'Sin medir'}
+            </strong>
+          </div>
+          <div>
+            <span className="opacity-60">Carga DSP / Callback:</span>{' '}
+            <strong>{Number(devStatus.active.dspLoadPct || 0).toFixed(1)}% ({devStatus.active.lastCallbackUs} µs)</strong>
+          </div>
+          <div>
+            <span className="opacity-60">XRuns / Under / Over:</span>{' '}
+            <strong>{devStatus.active.xruns} / {devStatus.active.underruns} / {devStatus.active.overruns}</strong>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+            <span>
+              <span className="opacity-60">Puente VSTi→ASIO:</span>{' '}
+              <strong>{devStatus.pcmBridgeConnected ? 'CONECTADO' : 'INACTIVO'}</strong>
+            </span>
+            {devStatus.nativeActive && (
+              <button
+                type="button"
+                data-testid="device-manager-loopback-btn"
+                disabled={loopbackBusy}
+                onClick={() => void handleLoopbackTest()}
+                className="px-2 py-0.5 rounded border border-cyan-400/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 text-[10px]"
+              >
+                {loopbackBusy ? 'Midiendo…' : 'Medir loopback'}
+              </button>
+            )}
+          </div>
+          {devStatus.active.discrepancyReason && (
+            <div className="md:col-span-3 text-amber-300">
+              ⚠️ Discrepancia de hardware: {devStatus.active.discrepancyReason}
+            </div>
+          )}
+        </div>
+      )}
 
       {backend !== 'webaudio' && (
         <div>
@@ -193,13 +445,19 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
           </div>
           {(backend === 'wasapi_exclusive' || backend === 'asio') && (
             <p style={{ fontSize: '11px', color: '#fbbf24', marginTop: '4px' }}>
-              Modo exclusivo ({backend.toUpperCase()}): no puede abrirse simultáneamente con otro cliente exclusivo en el mismo dispositivo. Sin fallback silencioso.
+              Modo exclusivo ({backend.toUpperCase()}): apertura real full-duplex sin fallback silencioso a WebAudio. Si falla, ATLAS informa el motivo exacto.
             </p>
           )}
         </div>
       )}
 
-      {error && <p role="alert" style={{ color: '#f87171', margin: '2px 0' }}>{error}</p>}
+      {notice && <p role="status" style={{ color: '#34d399', margin: '2px 0' }}>{notice}</p>}
+      {loopbackMsg && <p role="status" style={{ color: '#67e8f9', margin: '2px 0' }}>{loopbackMsg}</p>}
+      {(error || devStatus?.lastError) && (
+        <p role="alert" style={{ color: '#f87171', margin: '2px 0' }}>
+          {error || devStatus?.lastError}
+        </p>
+      )}
       {data && (
         <div style={{ display: 'grid', gap: '3px', maxHeight: '110px', overflowY: 'auto', opacity: 0.88 }}>
           <div>Plataforma: <strong>{data.platform}</strong> · Dispositivos detectados: <strong>{data.devices.length}</strong></div>

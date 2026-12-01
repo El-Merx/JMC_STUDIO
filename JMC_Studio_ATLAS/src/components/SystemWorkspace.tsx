@@ -37,6 +37,7 @@ import { OriginPanel } from './OriginPanel';
 import { SystemCenter } from './SystemCenter';
 import { PluginBrowserDrawer } from './PluginBrowserDrawer';
 import { getVst3Catalog, type VstCatalogResponse } from '../utils/vstHostClient';
+import { getAudioDeviceStatus, type AtlasAudioDeviceStatus } from '../utils/audioDeviceClient';
 import { StudioGuideContent } from './StudioGuideModal';
 
 export type SystemSectionId =
@@ -116,7 +117,8 @@ export function SystemWorkspace({
   const [section, setSection] = useState<SystemSectionId>(initialSection);
   const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
   const [backendStatus, setBackendStatus] = useState<{ version?: string; commit?: string; pid?: number } | null>(null);
-  const [rtBlockSize, setRtBlockSize] = useState<number>(() => midiLiveService.getSnapshot().blockSize || 256);
+  const [deviceStatus, setDeviceStatus] = useState<AtlasAudioDeviceStatus | null>(null);
+  const [rtBlockSize, setRtBlockSize] = useState<number>(() => midiLiveService.getSnapshot().blockSize || 128);
   const [diagExportStatus, setDiagExportStatus] = useState<string>('');
   const [autoOpenPluginGui, setAutoOpenPluginGui] = useState<boolean>(() => {
     try {
@@ -132,6 +134,7 @@ export function SystemWorkspace({
 
   useEffect(() => {
     void getVst3Catalog().then(setCatalog).catch(() => {});
+    void getAudioDeviceStatus().then((st) => { if (st) setDeviceStatus(st); }).catch(() => {});
     fetch('/api/desktop/status', { headers: { 'x-jmc-studio': '1' } })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => { if (d) setBackendStatus(d); })
@@ -436,26 +439,41 @@ export function SystemWorkspace({
               {(() => {
                 const diag = engine.readDiagnostics();
                 const live = midiLiveService.getSnapshot();
-                const sr = diag.sampleRate || live.sampleRate || 48000;
-                const singleBufMs = ((rtBlockSize / sr) * 1000).toFixed(2);
+                const effSr = deviceStatus?.nativeActive
+                  ? deviceStatus.active.effectiveSampleRate
+                  : (diag.sampleRate || live.sampleRate || 48000);
+                const effBuf = deviceStatus?.nativeActive
+                  ? deviceStatus.active.effectiveBuffer
+                  : rtBlockSize;
+                const activeDriverLabel = deviceStatus?.nativeActive
+                  ? `${deviceStatus.active.backend.toUpperCase()} · ${deviceStatus.active.openedDevice}`
+                  : deviceStatus?.state === 'error'
+                  ? `ERROR (${deviceStatus.requested.backend.toUpperCase()} no abierto)`
+                  : 'WEBAUDIO (sin ASIO/WASAPI nativo abierto)';
+                const calcRtMs = ((effBuf * 2 * 1000) / Math.max(8000, effSr)).toFixed(2);
                 return (
                   <div
                     data-testid="system-audio-latency-summary"
                     className="mt-3 p-2.5 rounded border border-white/10 bg-black/30 text-[11px] font-mono grid grid-cols-2 md:grid-cols-4 gap-2"
                   >
-                    <div><span className="opacity-60">Driver activo:</span> <strong>{(settings.audioDriverBackend || 'webaudio').toUpperCase()}</strong></div>
-                    <div><span className="opacity-60">Negociado:</span> <strong>{sr} Hz · {rtBlockSize} smp</strong></div>
-                    <div><span className="opacity-60">Buffer est.:</span> <strong>{singleBufMs} ms</strong> <span className="opacity-50">(1 buf, no RT total)</span></div>
-                    <div><span className="opacity-60">Base/Out/Cola:</span> <strong>{diag.baseLatencyMs ?? 'N/D'} / {diag.outputLatencyMs ?? 'N/D'} / {live.queueLatencyMs} ms</strong></div>
-                    <div><span className="opacity-60">Underruns/Overruns:</span> <strong>{live.workletUnderruns} / {live.workletOverruns}</strong></div>
-                    <div className="col-span-2 md:col-span-3 opacity-60">Valores reportados por motor local; la latencia round-trip real requiere medición física con tu interfaz.</div>
+                    <div className="col-span-2"><span className="opacity-60">Driver real activo:</span> <strong>{activeDriverLabel}</strong></div>
+                    <div><span className="opacity-60">Efectivo:</span> <strong>{effSr} Hz · {effBuf} smp</strong></div>
+                    <div><span className="opacity-60">Calculada (2 buf):</span> <strong>{calcRtMs} ms</strong></div>
+                    <div><span className="opacity-60">Driver / Loopback:</span> <strong>{deviceStatus?.latency.driverReportedRoundtripMs ?? 'N/D'} / {deviceStatus?.latency.loopbackMeasuredMs ?? 'Sin medir'} ms</strong></div>
+                    <div><span className="opacity-60">WebAudio Base/Out/Cola:</span> <strong>{diag.baseLatencyMs ?? 'N/D'} / {diag.outputLatencyMs ?? 'N/D'} / {live.queueLatencyMs} ms</strong></div>
+                    <div><span className="opacity-60">XRuns / Under / Over:</span> <strong>{deviceStatus?.active.xruns ?? 0} / {live.workletUnderruns} / {live.workletOverruns}</strong></div>
+                    <div className="opacity-60">La latencia física real requiere prueba loopback con tu interfaz.</div>
                   </div>
                 );
               })()}
             </div>
 
             <div className="atlas-sys-card">
-              <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
+              <NativeSignalDevicesPanel
+                settings={settings}
+                onUpdateSettings={onUpdateSettings}
+                onDeviceStatusChange={setDeviceStatus}
+              />
             </div>
           </div>
         )}

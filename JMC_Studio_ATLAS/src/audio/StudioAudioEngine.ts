@@ -1551,7 +1551,9 @@ export class StudioAudioEngine {
     this.inputSplitter.disconnect();
     this.inputSplitter.connect(this.inputLeftGainA,left);this.inputSplitter.connect(this.inputLeftGainB,left);
     this.inputSplitter.connect(this.inputRightGainA,right);this.inputSplitter.connect(this.inputRightGainB,right);
-    this.setInputChannelMode(route?(left===right?'mono_left':'stereo'):mode);
+    // BUG-003: Never overwrite user's mono_left/mono_right/mono_sum with 'stereo' when routing a 2-ch pair.
+    // Force mono_left only when an explicit single physical channel (left === right) is selected.
+    this.setInputChannelMode(route && left === right ? 'mono_left' : mode);
   }
 
   public setInputChannelMode(mode: InputChannelMode): void {

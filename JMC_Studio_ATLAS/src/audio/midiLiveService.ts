@@ -61,6 +61,8 @@ class MidiLiveService {
   private preferredSinkId = '';
   private activeMonitorKeys = new Map<number, string>(); // trackId -> signature
 
+  private nativeDuplexMuted = false;
+
   private state: LiveServiceSnapshot = {
     wsConnected: false,
     audioOutputActive: false,
@@ -73,9 +75,9 @@ class MidiLiveService {
     workletOverruns: 0,
     workletSeqGaps: 0,
     bufferedFrames: 0,
-    targetFrames: 512,
+    targetFrames: 256,
     sampleRate: 48000,
-    blockSize: 256,
+    blockSize: 128,
     baseLatencyMs: null,
     outputLatencyMs: null,
     queueLatencyMs: 0,
@@ -94,6 +96,21 @@ class MidiLiveService {
   private emit() {
     const snap = this.getSnapshot();
     for (const fn of this.listeners) fn(snap);
+  }
+
+  public setNativeDuplexMuted(muted: boolean) {
+    this.nativeDuplexMuted = Boolean(muted);
+    this.workletNode?.port.postMessage({ type: 'mute', muted: this.nativeDuplexMuted });
+  }
+
+  public async setSelectedTrack(trackId: number | null): Promise<void> {
+    try {
+      await fetch('/api/live/select-track', {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trackId }),
+      });
+    } catch { /* non-fatal */ }
   }
 
   private updateAudioContextLatencies() {
@@ -136,10 +153,13 @@ class MidiLiveService {
     }
     if (Number.isFinite(Number(blockSize)) && [64, 128, 256, 512, 1024].includes(Number(blockSize))) {
       this.state.blockSize = Number(blockSize);
-      this.state.targetFrames = Math.max(512, Math.min(3072, this.state.blockSize * 3));
+      // BUG-002: Eliminate artificial 512-frame / 3x queue bloat; keep watermark tight at 1x..2x block size
+      this.state.targetFrames = this.state.blockSize <= 128
+        ? Math.max(128, this.state.blockSize)
+        : Math.min(1024, this.state.blockSize * 2);
       this.workletNode?.port.postMessage({ type: 'configure', targetFrames: this.state.targetFrames });
     }
-    if (Number.isFinite(Number(sampleRate)) && [44100, 48000, 96000].includes(Number(sampleRate))) {
+    if (Number.isFinite(Number(sampleRate)) && [44100, 48000, 88200, 96000].includes(Number(sampleRate))) {
       this.state.sampleRate = Number(sampleRate);
     }
     try {
@@ -204,6 +224,7 @@ class MidiLiveService {
               });
               node.connect(this.audioCtx.destination);
               node.port.postMessage({ type: 'configure', targetFrames: this.state.targetFrames });
+              node.port.postMessage({ type: 'mute', muted: this.nativeDuplexMuted });
               node.port.onmessage = (ev) => {
                 if (ev.data?.type === 'stats') {
                   this.state.workletUnderruns = Number(ev.data.underruns || 0);

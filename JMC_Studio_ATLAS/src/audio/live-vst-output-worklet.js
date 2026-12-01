@@ -23,7 +23,8 @@ class LiveVstOutputProcessor extends AudioWorkletProcessor {
     this.readIdx = 0;
     this.writeIdx = 0;
     this.available = 0;
-    this.targetFrames = 512; // Preroll / steady-state watermark target
+    this.targetFrames = 256; // Low-latency preroll watermark (clamped 64..4096)
+    this.muted = false;      // Muted automatically when native ASIO/WASAPI duplex renders master output
     this.primed = false;
     this.underruns = 0;
     this.overruns = 0;
@@ -44,8 +45,12 @@ class LiveVstOutputProcessor extends AudioWorkletProcessor {
       }
       if (data && data.type === 'configure') {
         if (Number.isFinite(data.targetFrames)) {
-          this.targetFrames = Math.max(128, Math.min(4096, Math.round(data.targetFrames)));
+          this.targetFrames = Math.max(64, Math.min(4096, Math.round(data.targetFrames)));
         }
+        return;
+      }
+      if (data && data.type === 'mute') {
+        this.muted = Boolean(data.muted);
         return;
       }
       if (data && data.type === 'reset') {
@@ -167,10 +172,10 @@ class LiveVstOutputProcessor extends AudioWorkletProcessor {
           sr = this.lastOutR * (1 - alpha) + sr * alpha;
           this.fadeInRemaining--;
         }
-        outL[i] = sl;
-        outR[i] = sr;
-        this.lastOutL = sl;
-        this.lastOutR = sr;
+        outL[i] = this.muted ? 0 : sl;
+        outR[i] = this.muted ? 0 : sr;
+        this.lastOutL = this.muted ? 0 : sl;
+        this.lastOutR = this.muted ? 0 : sr;
       }
       this.available -= n;
     } else {

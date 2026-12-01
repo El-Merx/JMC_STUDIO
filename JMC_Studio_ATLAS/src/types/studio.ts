@@ -340,6 +340,9 @@ export interface HardwareSettings {
   videoFpsIdeal?: number;
   audioDriverBackend?: 'webaudio' | 'wasapi_shared' | 'wasapi_exclusive' | 'asio' | 'synthetic';
   nativeAudioDeviceId?: string;
+  nativeOutputDeviceId?: string;
+  mainOutputPairLeft?: number;
+  mainOutputPairRight?: number;
   sampleRatePreferred?: number;
   bufferSizeSamples?: number;
   nativeArmedChannels?: number[];
