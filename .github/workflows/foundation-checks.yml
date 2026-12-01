@@ -91,7 +91,7 @@ jobs:
           cache: npm
           cache-dependency-path: JMC_Studio_ATLAS/package-lock.json
       - run: npm ci --no-audit --no-fund
-      - run: node --import tsx --test tests/foundation-routing.test.mjs tests/foundation-project.test.mjs
+      - run: node --import tsx --test tests/foundation-routing.test.mjs tests/foundation-project.test.mjs tests/foundation-native-monitor-ui.test.mjs
       - name: Existing studio, transport and playback regression
         run: node --import tsx --test src/utils/studioLogic.test.ts src/utils/atlas.test.ts src/utils/production.test.ts src/utils/audioPrecision.test.ts src/utils/sessionPlayback.test.ts src/utils/goldenTransport.test.ts
       - run: npm run lint
