@@ -152,7 +152,7 @@ export function SystemWorkspace({
       const liveSnap = midiLiveService.getSnapshot();
       const report = {
         app: 'JMC Studio ATLAS Native Engine',
-        version: backendStatus?.version || '3.5.3',
+        version: backendStatus?.version || '3.5.4',
         commit: backendStatus?.commit || import.meta.env.VITE_JMC_COMMIT || 'local',
         generatedAt: new Date().toISOString(),
         audio: {
@@ -330,6 +330,21 @@ export function SystemWorkspace({
                 </label>
 
                 <label className="atlas-field">
+                  <span>Modo de entrada (U03 Mono centrado / Estéreo)</span>
+                  <select
+                    aria-label="Sistema: modo de canal de entrada"
+                    data-testid="system-input-channel-mode"
+                    value={settings.channelMode}
+                    onChange={(e) => onUpdateSettings({ channelMode: e.target.value as HardwareSettings['channelMode'] })}
+                  >
+                    <option value="mono_left">Mono · Entrada 1 (Voz centrada L+R)</option>
+                    <option value="mono_right">Mono · Entrada 2 (Centrada L+R)</option>
+                    <option value="mono_sum">Mono · Suma 1+2 (Centrada L+R)</option>
+                    <option value="stereo">Estéreo · Par 1/2 (L/R independientes)</option>
+                  </select>
+                </label>
+
+                <label className="atlas-field">
                   <span>Perfil de buffer en tiempo real (SIGNAL RT)</span>
                   <select
                     aria-label="Sistema: tamaño de buffer en tiempo real"
@@ -341,10 +356,11 @@ export function SystemWorkspace({
                       void midiLiveService.configureOutputProfile({ blockSize: next });
                     }}
                   >
-                    <option value={128}>128 frames (~2.7 ms · baja latencia)</option>
-                    <option value={256}>256 frames (~5.3 ms · equilibrado recomendado)</option>
-                    <option value={512}>512 frames (~10.7 ms · alta estabilidad)</option>
-                    <option value={1024}>1024 frames (~21.3 ms · sesiones pesadas)</option>
+                    <option value={64}>64 frames (~1.33 ms/buffer · solo ASIO/alta CPU)</option>
+                    <option value={128}>128 frames (~2.67 ms/buffer · baja latencia)</option>
+                    <option value={256}>256 frames (~5.33 ms/buffer · equilibrado recomendado)</option>
+                    <option value={512}>512 frames (~10.67 ms/buffer · alta estabilidad)</option>
+                    <option value={1024}>1024 frames (~21.33 ms/buffer · sesiones pesadas)</option>
                   </select>
                 </label>
 
@@ -375,7 +391,67 @@ export function SystemWorkspace({
                     }
                   />
                 </label>
+
+                <label className="atlas-field flex items-center justify-between pt-2">
+                  <span>Modo Baja Latencia (bypass reversible de FX pesados en monitoreo)</span>
+                  <input
+                    type="checkbox"
+                    data-testid="system-low-latency-toggle"
+                    checked={Boolean(settings.lowLatencyMode)}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      onUpdateSettings({ lowLatencyMode: next });
+                      void fetch('/api/live/monitor/global', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'x-jmc-studio': '1' },
+                        body: JSON.stringify({ lowLatency: next }),
+                      }).catch(() => {});
+                    }}
+                  />
+                </label>
+
+                <label className="atlas-field flex items-center justify-between pt-2">
+                  <span>Monitoreo directo por hardware (ej. perilla Mix en UMC1820)</span>
+                  <input
+                    type="checkbox"
+                    data-testid="system-hw-direct-monitor-toggle"
+                    checked={Boolean(settings.hardwareDirectMonitor)}
+                    onChange={(e) => onUpdateSettings({ hardwareDirectMonitor: e.target.checked })}
+                  />
+                </label>
               </div>
+
+              {settings.hardwareDirectMonitor && (
+                <div role="status" className="mt-3 p-2.5 rounded border border-amber-500/40 bg-amber-500/10 text-xs text-amber-200">
+                  <strong>Aviso de doble monitoreo:</strong> Si el monitoreo directo de tu interfaz hardware está activo, coloca las pistas vocales en <code>MON OFF</code> dentro de ATLAS para evitar eco o efecto peine. ATLAS no controla la perilla física de mezcla de tu interfaz.
+                </div>
+              )}
+
+              {settings.lowLatencyMode && (
+                <div role="status" className="mt-2 p-2.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-200">
+                  <strong>Modo Baja Latencia activo:</strong> Los efectos con retardo/lookahead alto se omiten temporalmente solo en monitoreo; nunca se eliminan ni alteran la exportación final.
+                </div>
+              )}
+
+              {(() => {
+                const diag = engine.readDiagnostics();
+                const live = midiLiveService.getSnapshot();
+                const sr = diag.sampleRate || live.sampleRate || 48000;
+                const singleBufMs = ((rtBlockSize / sr) * 1000).toFixed(2);
+                return (
+                  <div
+                    data-testid="system-audio-latency-summary"
+                    className="mt-3 p-2.5 rounded border border-white/10 bg-black/30 text-[11px] font-mono grid grid-cols-2 md:grid-cols-4 gap-2"
+                  >
+                    <div><span className="opacity-60">Driver activo:</span> <strong>{(settings.audioDriverBackend || 'webaudio').toUpperCase()}</strong></div>
+                    <div><span className="opacity-60">Negociado:</span> <strong>{sr} Hz · {rtBlockSize} smp</strong></div>
+                    <div><span className="opacity-60">Buffer est.:</span> <strong>{singleBufMs} ms</strong> <span className="opacity-50">(1 buf, no RT total)</span></div>
+                    <div><span className="opacity-60">Base/Out/Cola:</span> <strong>{diag.baseLatencyMs ?? 'N/D'} / {diag.outputLatencyMs ?? 'N/D'} / {live.queueLatencyMs} ms</strong></div>
+                    <div><span className="opacity-60">Underruns/Overruns:</span> <strong>{live.workletUnderruns} / {live.workletOverruns}</strong></div>
+                    <div className="col-span-2 md:col-span-3 opacity-60">Valores reportados por motor local; la latencia round-trip real requiere medición física con tu interfaz.</div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="atlas-sys-card">
@@ -712,7 +788,7 @@ export function SystemWorkspace({
                 </div>
                 <div>
                   <dt>Versión</dt>
-                  <dd>{backendStatus?.version || '3.5.3'}</dd>
+                  <dd>{backendStatus?.version || '3.5.4'}</dd>
                 </div>
                 <div>
                   <dt>Edición UI</dt>

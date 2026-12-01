@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const installerVersion = "3.5.3"
+const installerVersion = "3.5.4"
 
 type setupOptions struct {
 	verifyOnly bool
@@ -238,7 +238,7 @@ func run() error {
 	}
 	ps := filepath.Join(os.Getenv("WINDIR"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	args := []string{
-		"-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+		"-NoProfile", "-STA", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
 		"-File", filepath.Join(dir, "Instalar_ATLAS.ps1"),
 		"-Mode", opts.mode,
 		"-Components", opts.components,
@@ -251,9 +251,23 @@ func run() error {
 	}
 	cmd := exec.Command(ps, args...)
 	cmd.Dir = dir
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	hideProcessWindow(cmd)
+	if opts.silent {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	} else {
+		var outBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &outBuf
+		err = cmd.Run()
+		success = err == nil
+		if err != nil {
+			logDir := filepath.Join(os.Getenv("LOCALAPPDATA"), "JMCStudioAtlas-SetupLogs")
+			_ = os.MkdirAll(logDir, 0700)
+			_ = os.WriteFile(filepath.Join(logDir, "setup-bootstrap-error.log"), outBuf.Bytes(), 0600)
+		}
+		return err
+	}
 	err = cmd.Run()
 	success = err == nil
 	return err
@@ -263,9 +277,11 @@ func main() {
 	opts, _ := parseSetupArgs(os.Args[1:])
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "ERROR:", err)
-		fmt.Println("Consulta %LOCALAPPDATA%\\JMCStudioAtlas-SetupLogs. Presiona Enter para cerrar.")
 		if runtime.GOOS == "windows" && !opts.silent && !opts.verifyOnly {
-			fmt.Scanln()
+			showFatalGuiError(
+				"JMC Studio ATLAS "+installerVersion+" — Error de instalación",
+				fmt.Sprintf("No se pudo completar la instalación:\n\n%v\n\nConsulta los registros en %%LOCALAPPDATA%%\\JMCStudioAtlas-SetupLogs.", err),
+			)
 		}
 		os.Exit(1)
 	}

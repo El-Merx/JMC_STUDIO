@@ -134,9 +134,9 @@ class MidiLiveService {
       this.preferredSinkId = sinkId;
       await this.applyOutputSink(sinkId);
     }
-    if (Number.isFinite(Number(blockSize)) && [128, 256, 512, 1024].includes(Number(blockSize))) {
+    if (Number.isFinite(Number(blockSize)) && [64, 128, 256, 512, 1024].includes(Number(blockSize))) {
       this.state.blockSize = Number(blockSize);
-      this.state.targetFrames = Math.max(1024, Math.min(3072, this.state.blockSize * 3));
+      this.state.targetFrames = Math.max(512, Math.min(3072, this.state.blockSize * 3));
       this.workletNode?.port.postMessage({ type: 'configure', targetFrames: this.state.targetFrames });
     }
     if (Number.isFinite(Number(sampleRate)) && [44100, 48000, 96000].includes(Number(sampleRate))) {
@@ -463,6 +463,10 @@ class MidiLiveService {
           trackId: track.id,
           deviceId: track.mix.midiInputDeviceId || 'all',
           channel: Number(track.mix.midiInputChannel ?? 0),
+          outputChannel: Number(track.mix.midiOutputChannel ?? 0),
+          drumMap: track.mix.midiDrumMap || 'none',
+          outputBusMask: Number(track.mix.vstiOutputBusMask ?? 1),
+          busId: track.mix.busId || 'master',
           vstiPluginPath: vsti?.pluginPath || null,
           vstiClassIndex: classIdx,
           sampleRate: effSr,
@@ -488,6 +492,10 @@ class MidiLiveService {
           solo: track.mix.solo,
           monitorMode: monMode,
           armed: isArmed,
+          busId: track.mix.busId || 'master',
+          outputChannel: Number(track.mix.midiOutputChannel ?? 0),
+          drumMap: track.mix.midiDrumMap || 'none',
+          outputBusMask: Number(track.mix.vstiOutputBusMask ?? 1),
         }),
       });
       if (!r2.ok) {
@@ -505,7 +513,59 @@ class MidiLiveService {
   }
 
   /**
-   * S10: Synchronize an audio/vocal track's persistent VST3 FX monitor session so microphone input
+   * U05: Cleanly delete a track's MIDI route and release its persistent VSTi worker.
+   */
+  public async deleteTrackRoute(trackId: number): Promise<void> {
+    this.activeMonitorKeys.delete(trackId);
+    await fetch('/api/live/midi/route/delete', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId }),
+    }).catch(() => {});
+    await fetch('/api/live/monitor/stop', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId }),
+    }).catch(() => {});
+  }
+
+  /**
+   * U08: Synchronize real Group Buses to the realtime VSTi engine (zero parallel Master double-summing).
+   */
+  public syncBusesToEngine(buses: MasterSettings['buses'] = []) {
+    const payload = (buses ?? []).map((b) => ({
+      id: b.id,
+      name: b.name,
+      gain: faderToGain(b.volume),
+      pan: Math.max(-1, Math.min(1, Number(b.pan) || 0)),
+      muted: Boolean(b.muted),
+      solo: Boolean(b.solo),
+    }));
+    void fetch('/api/live/buses', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ buses: payload }),
+    }).catch(() => {});
+  }
+
+  /**
+   * U04: Create a direct digital MediaStream capture branch from the live VSTi AudioWorklet output
+   * (zero Windows loopback, zero speaker recapture, excludes WebAudio metronome click!).
+   */
+  public async getInternalVstiCaptureStream(): Promise<MediaStream | null> {
+    const ready = await this.ensureAudioOutput();
+    if (!ready || !this.audioCtx || !this.workletNode) return null;
+    try {
+      const dest = this.audioCtx.createMediaStreamDestination();
+      this.workletNode.connect(dest);
+      return dest.stream;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * S10/U03: Synchronize an audio/vocal track's persistent VST3 FX monitor session so microphone input
    * routes through real VST3 inserts -> Master -> headphones (even when transport is stopped!).
    */
   public async syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
@@ -532,6 +592,7 @@ class MidiLiveService {
     const classIdx = fx!.pluginUid?.includes('#') ? Number(fx!.pluginUid.split('#').pop()) || 0 : 0;
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
     const effBlock = this.state.blockSize || 256;
+    const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
     const sig = `${fx!.pluginPath}#${classIdx}@${effSr}/${effBlock}`;
     try {
       if (prevSig !== sig) {
@@ -549,7 +610,7 @@ class MidiLiveService {
             monitorMode: monMode,
             armed: isArmed,
             gain: faderToGain(track.mix.volume),
-            pan: track.mix.pan / 100,
+            pan: effPan,
             muted: track.mix.muted,
             solo: track.mix.solo,
           }),
@@ -572,7 +633,7 @@ class MidiLiveService {
             monitorMode: monMode,
             armed: isArmed,
             gain: faderToGain(track.mix.volume),
-            pan: track.mix.pan / 100,
+            pan: effPan,
             muted: track.mix.muted,
             solo: track.mix.solo,
           }),
@@ -595,6 +656,7 @@ class MidiLiveService {
         muted: false,
       }),
     }).catch(() => {});
+    this.syncBusesToEngine(master.buses ?? []);
   }
 
   public syncTransportToEngine({ playing, tempo, sigNum, sigDen }: { playing: boolean; tempo: number; sigNum: number; sigDen: number }) {
@@ -607,7 +669,7 @@ class MidiLiveService {
 
   public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number): Promise<{ started: number; missingVstiTracks: string[] }> {
     await this.ensureAudioOutput();
-    let started = 0;
+    const playable: TrackState[] = [];
     const missingVstiTracks: string[] = [];
     for (const t of tracks) {
       if (!t.midiClip?.notes?.length) continue;
@@ -616,31 +678,38 @@ class MidiLiveService {
         missingVstiTracks.push(t.name);
         continue;
       }
-      try {
-        // F03: Ensure the track's VSTi route is open & synced before starting clip playback
-        await this.syncTrackToEngine(t, false);
-        const r = await fetch('/api/live/midi/playback/set', {
-          method: 'POST',
-          headers: { ...H, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+      playable.push(t);
+    }
+    if (playable.length === 0) return { started: 0, missingVstiTracks };
+
+    // U01: Sync all multitrack VSTi routes CONCURRENTLY so heavy instruments initialize in parallel
+    await Promise.allSettled(playable.map((t) => this.syncTrackToEngine(t, false)));
+
+    // U01: Atomically start all MIDI clips on the exact same sample cursor (zero HTTP stagger)
+    try {
+      const r = await fetch('/api/live/midi/playback/start-all', {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entries: playable.map((t) => ({
             trackId: t.id,
             clip: t.midiClip,
             startSec: Math.max(0, startSec - (t.startSec ?? 0)),
-            playing: true,
-          }),
-        });
-        if (r.ok) started++;
-        else {
-          const d = await r.json().catch(() => null);
-          this.state.lastError = d?.message || `Error reproduciendo MIDI en ${t.name}`;
-          this.emit();
-        }
-      } catch (e) {
-        this.state.lastError = e instanceof Error ? e.message : `Error reproduciendo MIDI en ${t.name}`;
-        this.emit();
+          })),
+        }),
+      });
+      if (r.ok) {
+        const d = await r.json().catch(() => ({ started: [] }));
+        return { started: Array.isArray(d.started) ? d.started.length : playable.length, missingVstiTracks };
       }
+      const d = await r.json().catch(() => null);
+      this.state.lastError = d?.message || 'Error iniciando reproducción MIDI multipista.';
+      this.emit();
+    } catch (e) {
+      this.state.lastError = e instanceof Error ? e.message : 'Error iniciando reproducción MIDI multipista.';
+      this.emit();
     }
-    return { started, missingVstiTracks };
+    return { started: 0, missingVstiTracks };
   }
 
   public stopRealtimeMidiPlayback() {

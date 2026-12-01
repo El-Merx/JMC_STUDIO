@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Initialize-AtlasDeploymentShell
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
-$version='3.5.3'
+$version='3.5.4'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -72,7 +72,7 @@ function New-AtlasLink([string]$folder) {
  $file=Join-Path $folder 'JMC Studio ATLAS.lnk'
  $shell=New-Object -ComObject WScript.Shell
  if(Test-Path -LiteralPath $file){$old=$shell.CreateShortcut($file);if($old.Description -notlike 'JMC Studio ATLAS*'){throw ('Existe un acceso directo ajeno: '+$file)};$script:linkBackup[$file]=[IO.File]::ReadAllBytes($file)}
- $link=$shell.CreateShortcut($file);$link.TargetPath=$script:electron;$link.Arguments='"'+(Join-Path $script:target 'desktop')+'"';$link.WorkingDirectory=$script:target;$link.IconLocation=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico')+',0';$link.Description='JMC Studio ATLAS 3.5.3 - Estacion audiovisual profesional';$link.WindowStyle=1;$link.Save();$script:links+=@($file)
+ $link=$shell.CreateShortcut($file);$link.TargetPath=$script:electron;$link.Arguments='"'+(Join-Path $script:target 'desktop')+'"';$link.WorkingDirectory=$script:target;$link.IconLocation=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico')+',0';$link.Description='JMC Studio ATLAS 3.5.4 - Estacion audiovisual profesional';$link.WindowStyle=1;$link.Save();$script:links+=@($file)
  $check=$shell.CreateShortcut($file);if($check.TargetPath -ne $script:electron -or $check.Arguments -ne $link.Arguments -or $check.IconLocation -ne $link.IconLocation){throw ('No se pudo verificar '+$file)}
 }
 function Get-EnvironmentSummary {
@@ -127,26 +127,31 @@ try {
  if($Mode -eq 'Essential'){$selectedSet=@{}}
  elseif($Mode -eq 'Complete'){$selectedSet=@{CompatNVENC=$true;ReferenceVST3=$true;SmartTools=$true}}
 
- $form=New-Object System.Windows.Forms.Form;$form.Text='Instalar JMC Studio ATLAS 3.5.3';$form.Icon=[System.Drawing.Icon]::new((Join-Path $source 'desktop\JMC-ATLAS-Beta-2.0.ico')); $form.Size=New-Object System.Drawing.Size(690,470);$form.StartPosition='CenterScreen';$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false
+ $bgDark=[System.Drawing.Color]::FromArgb(14,18,24)
+ $bgPanel=[System.Drawing.Color]::FromArgb(22,28,38)
+ $fgMain=[System.Drawing.Color]::FromArgb(237,241,247)
+ $fgMuted=[System.Drawing.Color]::FromArgb(158,172,189)
+ $fgMint=[System.Drawing.Color]::FromArgb(82,217,199)
+ $form=New-Object System.Windows.Forms.Form;$form.Text='Instalar JMC Studio ATLAS 3.5.4';$form.Icon=[System.Drawing.Icon]::new((Join-Path $source 'desktop\JMC-ATLAS-Beta-2.0.ico')); $form.Size=New-Object System.Drawing.Size(690,475);$form.StartPosition='CenterScreen';$form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false;$form.MinimizeBox=$false;$form.BackColor=$bgDark;$form.ForeColor=$fgMain
  $form.Font=New-Object System.Drawing.Font('Segoe UI',9.5)
- $title=New-Object System.Windows.Forms.Label;$title.Text='JMC STUDIO / ATLAS 3.5.3';$title.Font=New-Object System.Drawing.Font('Segoe UI',17,[System.Drawing.FontStyle]::Bold);$title.SetBounds(20,12,630,34);$form.Controls.Add($title)
- $label=New-Object System.Windows.Forms.Label;$label.Text=$(if($upgrade){'Actualizar instalacion existente ('+[string]$oldMarker.version+' -> 3.5.3, se conservara respaldo SHA-256):'}else{'Carpeta de instalacion nueva y vacia:'});$label.SetBounds(20,52,630,22);$form.Controls.Add($label)
+ $title=New-Object System.Windows.Forms.Label;$title.Text='JMC STUDIO / ATLAS 3.5.4';$title.ForeColor=$fgMint;$title.Font=New-Object System.Drawing.Font('Segoe UI',17,[System.Drawing.FontStyle]::Bold);$title.SetBounds(20,12,630,34);$form.Controls.Add($title)
+ $label=New-Object System.Windows.Forms.Label;$label.Text=$(if($upgrade){'Actualizar instalacion existente ('+[string]$oldMarker.version+' -> 3.5.4, se conservara respaldo SHA-256):'}else{'Carpeta de instalacion nueva y vacia:'});$label.ForeColor=$fgMain;$label.SetBounds(20,52,630,22);$form.Controls.Add($label)
  $defaultTarget=if(![string]::IsNullOrWhiteSpace($TargetDir)){$TargetDir}else{Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'}
- $pathBox=New-Object System.Windows.Forms.TextBox;$pathBox.Text=$defaultTarget;$pathBox.SetBounds(20,76,505,28);$form.Controls.Add($pathBox)
- $browse=New-Object System.Windows.Forms.Button;$browse.Text='Examinar...';$browse.SetBounds(535,74,118,30);$browse.Add_Click({$dialog=New-Object System.Windows.Forms.FolderBrowserDialog;$dialog.Description='Selecciona la carpeta o unidad (ej. D:\). Se creara JMC Studio ATLAS dentro.';$dialog.ShowNewFolderButton=$true;if($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){$sel=$dialog.SelectedPath;if($sel -match '^[A-Za-z]:\\?$'){$pathBox.Text=($sel.Substring(0,1).ToUpperInvariant()+':\JMC Studio ATLAS')}elseif((Split-Path -Leaf $sel) -ieq 'JMC Studio ATLAS'){$pathBox.Text=$sel}else{$pathBox.Text=Join-Path $sel 'JMC Studio ATLAS'}};$dialog.Dispose()});$form.Controls.Add($browse)
+ $pathBox=New-Object System.Windows.Forms.TextBox;$pathBox.Text=$defaultTarget;$pathBox.BackColor=$bgPanel;$pathBox.ForeColor=$fgMain;$pathBox.BorderStyle='FixedSingle';$pathBox.SetBounds(20,76,505,28);$form.Controls.Add($pathBox)
+ $browse=New-Object System.Windows.Forms.Button;$browse.Text='Examinar...';$browse.FlatStyle='Flat';$browse.BackColor=$bgPanel;$browse.ForeColor=$fgMain;$browse.SetBounds(535,74,118,30);$browse.Add_Click({$dialog=New-Object System.Windows.Forms.FolderBrowserDialog;$dialog.Description='Selecciona la carpeta o unidad (ej. D:\). Se creara JMC Studio ATLAS dentro.';$dialog.ShowNewFolderButton=$true;if($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){$sel=$dialog.SelectedPath;if($sel -match '^[A-Za-z]:\\?$'){$pathBox.Text=($sel.Substring(0,1).ToUpperInvariant()+':\JMC Studio ATLAS')}elseif((Split-Path -Leaf $sel) -ieq 'JMC Studio ATLAS'){$pathBox.Text=$sel}else{$pathBox.Text=Join-Path $sel 'JMC Studio ATLAS'}};$dialog.Dispose()});$form.Controls.Add($browse)
  if($upgrade){$pathBox.Text=$existing;$pathBox.ReadOnly=$true;$browse.Enabled=$false}
 
- $modeLabel=New-Object System.Windows.Forms.Label;$modeLabel.Text='Modalidad de instalacion:';$modeLabel.SetBounds(20,114,220,22);$form.Controls.Add($modeLabel)
- $modeCombo=New-Object System.Windows.Forms.ComboBox;$modeCombo.DropDownStyle=[System.Windows.Forms.ComboBoxStyle]::DropDownList;$modeCombo.SetBounds(245,111,408,28)
+ $modeLabel=New-Object System.Windows.Forms.Label;$modeLabel.Text='Modalidad de instalacion:';$modeLabel.ForeColor=$fgMain;$modeLabel.SetBounds(20,114,220,22);$form.Controls.Add($modeLabel)
+ $modeCombo=New-Object System.Windows.Forms.ComboBox;$modeCombo.DropDownStyle=[System.Windows.Forms.ComboBoxStyle]::DropDownList;$modeCombo.BackColor=$bgPanel;$modeCombo.ForeColor=$fgMain;$modeCombo.SetBounds(245,111,408,28)
  [void]$modeCombo.Items.Add("Completa (~$completeMb MiB) - Todos los motores nativos, VST3 y compatibilidad NVENC")
  [void]$modeCombo.Items.Add("Esencial (~$essentialMb MiB) - Nucleo indispensable offline sin extras opcionales")
  [void]$modeCombo.Items.Add("Personalizada - Seleccionar modulos opcionales")
  $modeCombo.SelectedIndex=$(if($Mode -eq 'Essential'){1}elseif($Mode -eq 'Custom'){2}else{0})
  $form.Controls.Add($modeCombo)
 
- $chkCompat=New-Object System.Windows.Forms.CheckBox;$chkCompat.Text="Motor alternativo FFmpeg 8.0.1 para NVIDIA GTX Pascal NVENC API 13.0 (~$compatMb MiB)";$chkCompat.Checked=[bool]$selectedSet['CompatNVENC'];$chkCompat.SetBounds(32,148,620,24);$form.Controls.Add($chkCompat)
- $chkVst=New-Object System.Windows.Forms.CheckBox;$chkVst.Text="Plugins VST3/VSTi de referencia JMC MIT (ChannelFX + PolySynth) (~$refVstMb MiB)";$chkVst.Checked=[bool]$selectedSet['ReferenceVST3'];$chkVst.SetBounds(32,174,620,24);$form.Controls.Add($chkVst)
- $chkSmart=New-Object System.Windows.Forms.CheckBox;$chkSmart.Text='Herramientas locales Smart Engine / Configuracion IA y Diagnostico';$chkSmart.Checked=[bool]$selectedSet['SmartTools'];$chkSmart.SetBounds(32,200,620,24);$form.Controls.Add($chkSmart)
+ $chkCompat=New-Object System.Windows.Forms.CheckBox;$chkCompat.Text="Motor alternativo FFmpeg 8.0.1 para NVIDIA GTX Pascal NVENC API 13.0 (~$compatMb MiB)";$chkCompat.ForeColor=$fgMain;$chkCompat.Checked=[bool]$selectedSet['CompatNVENC'];$chkCompat.SetBounds(32,148,620,24);$form.Controls.Add($chkCompat)
+ $chkVst=New-Object System.Windows.Forms.CheckBox;$chkVst.Text="Plugins VST3/VSTi de referencia JMC MIT (ChannelFX + PolySynth) (~$refVstMb MiB)";$chkVst.ForeColor=$fgMain;$chkVst.Checked=[bool]$selectedSet['ReferenceVST3'];$chkVst.SetBounds(32,174,620,24);$form.Controls.Add($chkVst)
+ $chkSmart=New-Object System.Windows.Forms.CheckBox;$chkSmart.Text='Herramientas locales Smart Engine / Configuracion IA y Diagnostico';$chkSmart.ForeColor=$fgMain;$chkSmart.Checked=[bool]$selectedSet['SmartTools'];$chkSmart.SetBounds(32,200,620,24);$form.Controls.Add($chkSmart)
 
  $syncModeUi={
   if($modeCombo.SelectedIndex -eq 0){$chkCompat.Checked=$true;$chkVst.Checked=$true;$chkSmart.Checked=$true;$chkCompat.Enabled=$false;$chkVst.Enabled=$false;$chkSmart.Enabled=$false}
@@ -156,12 +161,12 @@ try {
  &$syncModeUi
  $modeCombo.Add_SelectedIndexChanged($syncModeUi)
 
- $desk=New-Object System.Windows.Forms.CheckBox;$desk.Text='Crear acceso directo en el escritorio';$desk.Checked=$true;$desk.SetBounds(20,236,620,24);$form.Controls.Add($desk)
- $menu=New-Object System.Windows.Forms.CheckBox;$menu.Text='Crear acceso directo en el menu Inicio';$menu.Checked=$true;$menu.SetBounds(20,262,620,24);$form.Controls.Add($menu)
- $sysInfo=New-Object System.Windows.Forms.Label;$sysInfo.Text=('Sistema detectado: Windows '+$envSummary.windowsVersion+' x64 | Libre unidad local: '+[Math]::Floor((Get-AtlasFreeDiskBytes $env:LOCALAPPDATA)/1MB)+' MiB | ASIO registrados: '+$envSummary.asioDrivers);$sysInfo.SetBounds(20,294,635,22);$form.Controls.Add($sysInfo)
- $note=New-Object System.Windows.Forms.Label;$note.Text='Distribucion 100% precompilada y autonoma. No requiere compiladores, Node, Go ni internet. Respalda el perfil y conserva todos tus proyectos.';$note.SetBounds(20,320,635,40);$form.Controls.Add($note)
- $ok=New-Object System.Windows.Forms.Button;$ok.Text=$(if($upgrade){'Actualizar'}else{'Instalar'});$ok.DialogResult=[System.Windows.Forms.DialogResult]::OK;$ok.SetBounds(435,378,105,34);$form.Controls.Add($ok);$form.AcceptButton=$ok
- $cancel=New-Object System.Windows.Forms.Button;$cancel.Text='Cancelar';$cancel.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$cancel.SetBounds(550,378,105,34);$form.Controls.Add($cancel);$form.CancelButton=$cancel
+ $desk=New-Object System.Windows.Forms.CheckBox;$desk.Text='Crear acceso directo en el escritorio';$desk.ForeColor=$fgMain;$desk.Checked=$true;$desk.SetBounds(20,236,620,24);$form.Controls.Add($desk)
+ $menu=New-Object System.Windows.Forms.CheckBox;$menu.Text='Crear acceso directo en el menu Inicio';$menu.ForeColor=$fgMain;$menu.Checked=$true;$menu.SetBounds(20,262,620,24);$form.Controls.Add($menu)
+ $sysInfo=New-Object System.Windows.Forms.Label;$sysInfo.Text=('Sistema detectado: Windows '+$envSummary.windowsVersion+' x64 | Libre unidad local: '+[Math]::Floor((Get-AtlasFreeDiskBytes $env:LOCALAPPDATA)/1MB)+' MiB | ASIO registrados: '+$envSummary.asioDrivers);$sysInfo.ForeColor=$fgMint;$sysInfo.SetBounds(20,294,635,22);$form.Controls.Add($sysInfo)
+ $note=New-Object System.Windows.Forms.Label;$note.Text='Distribucion 100% precompilada y autonoma. No requiere compiladores, Node, Go ni internet. Respalda el perfil y conserva todos tus proyectos.';$note.ForeColor=$fgMuted;$note.SetBounds(20,320,635,40);$form.Controls.Add($note)
+ $ok=New-Object System.Windows.Forms.Button;$ok.Text=$(if($upgrade){'Actualizar'}else{'Instalar'});$ok.FlatStyle='Flat';$ok.BackColor=$fgMint;$ok.ForeColor=$bgDark;$ok.Font=New-Object System.Drawing.Font('Segoe UI',9.5,[System.Drawing.FontStyle]::Bold);$ok.DialogResult=[System.Windows.Forms.DialogResult]::OK;$ok.SetBounds(435,380,105,34);$form.Controls.Add($ok);$form.AcceptButton=$ok
+ $cancel=New-Object System.Windows.Forms.Button;$cancel.Text='Cancelar';$cancel.FlatStyle='Flat';$cancel.BackColor=$bgPanel;$cancel.ForeColor=$fgMain;$cancel.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$cancel.SetBounds(550,380,105,34);$form.Controls.Add($cancel);$form.CancelButton=$cancel
 
  if(!$Silent){
   if($form.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK){Write-Host 'Instalacion cancelada por el usuario. No se instalo ATLAS.';exit 0}
@@ -271,7 +276,7 @@ try {
  New-Item -Path $reg -Force|Out-Null;$registered=$true
  $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe';$uninstall=Join-Path $target 'scripts\Uninstall.ps1'
  $uninstallCommand='"'+$ps+'" -NoProfile -ExecutionPolicy Bypass -File "'+$uninstall+'"'
- $values=@{DisplayName='JMC Studio ATLAS 3.5.3';DisplayVersion='3.5.3';Publisher='JMC Studio';InstallLocation=$target;DisplayIcon=(Join-Path $target 'desktop\JMC-ATLAS-Beta-2.0.ico');UninstallString=$uninstallCommand;NoModify=1;NoRepair=1}
+ $values=@{DisplayName='JMC Studio ATLAS 3.5.4';DisplayVersion='3.5.4';Publisher='JMC Studio';InstallLocation=$target;DisplayIcon=(Join-Path $target 'desktop\JMC-ATLAS-Beta-2.0.ico');UninstallString=$uninstallCommand;NoModify=1;NoRepair=1}
  foreach($key in $values.Keys){if($values[$key] -is [int]){New-ItemProperty $reg -Name $key -Value $values[$key] -PropertyType DWord -Force|Out-Null}else{New-ItemProperty $reg -Name $key -Value $values[$key] -PropertyType String -Force|Out-Null}}
  $shell=New-Object -ComObject WScript.Shell
  if($makeDesk){New-AtlasLink ($shell.SpecialFolders.Item('Desktop'))}

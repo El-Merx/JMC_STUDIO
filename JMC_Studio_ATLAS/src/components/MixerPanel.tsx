@@ -38,6 +38,7 @@ import {
   formatPanLabel,
 } from '../utils/audioMath';
 import { VuMeter } from './VuMeter';
+import { JMC_PLUGIN_DRAG_MIME, type DragPluginPayload } from './AtlasBrowserDock';
 
 interface MixerPanelProps {
   locked?: boolean;
@@ -52,6 +53,14 @@ interface MixerPanelProps {
   onUpdateMetronome: (patch: Partial<MetronomeSettings>) => void;
   onCreateInstrumentTrack?: () => void;
   onOpenPianoRoll?: (trackId: number) => void;
+  onDeleteTrack?: (trackId: number) => void;
+  onRenameTrack?: (trackId: number, name: string) => void;
+  onRecolorTrack?: (trackId: number, color: string) => void;
+  onDuplicateTrack?: (trackId: number) => void;
+  onDropPluginOnTrack?: (trackId: number, payload: DragPluginPayload) => void;
+  onDropVstiOnEmptyArea?: (payload: DragPluginPayload) => void;
+  onToggleBrowser?: () => void;
+  browserOpen?: boolean;
 }
 
 const ROOM_OPTIONS: { value: ReverbRoomType; label: string }[] = [
@@ -123,6 +132,14 @@ function SignalConsoleStrips({
   onUpdateMaster,
   onUpdateMetronome,
   onOpenPianoRoll,
+  onDeleteTrack,
+  onRenameTrack,
+  onRecolorTrack,
+  onDuplicateTrack,
+  onDropPluginOnTrack,
+  onDropVstiOnEmptyArea,
+  onEditBus,
+  onDeleteBus,
 }: MixerPanelProps & {
   density: ConsoleDensity;
   catalog: VstCatalogResponse | null;
@@ -131,11 +148,24 @@ function SignalConsoleStrips({
   onSelectScope: (scopeKey: string) => void;
   onSelectInsert: (scopeKey: string, item: ChannelInsertItem) => void;
   onFocusBrowser: (scopeKey: string, slotLabel?: string) => void;
+  onEditBus: (bus: MixBusConfig) => void;
+  onDeleteBus: (bus: MixBusConfig) => void;
 }) {
   const channelScroll = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ left: 0, max: 0 });
+  const [openMenuTrackId, setOpenMenuTrackId] = useState<number | null>(null);
+  const [dragOverTrackId, setDragOverTrackId] = useState<number | null>(null);
+  const [dragOverEmpty, setDragOverEmpty] = useState(false);
   const stepWidth = density === 'compact' ? 76 : 96;
   const buses = master.buses ?? [];
+  const TRACK_SWATCHES = ['#52D9C7', '#AB91E8', '#F2C166', '#70A5F5', '#E99B80', '#A8C779', '#F472B6', '#94A3B8'];
+
+  useEffect(() => {
+    if (openMenuTrackId === null) return;
+    const close = () => setOpenMenuTrackId(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [openMenuTrackId]);
 
   useEffect(() => {
     const el = channelScroll.current;
@@ -163,6 +193,12 @@ function SignalConsoleStrips({
     });
   }
 
+  function parseDragPayload(e: React.DragEvent): DragPluginPayload | null {
+    const raw = e.dataTransfer.getData(JMC_PLUGIN_DRAG_MIME);
+    if (!raw) return null;
+    try { return JSON.parse(raw) as DragPluginPayload; } catch { return null; }
+  }
+
   return (
     <section
       aria-label="Consola mezcladora multipista"
@@ -172,7 +208,26 @@ function SignalConsoleStrips({
         {/* Scrollable Vertical Channel Strips (Audio, Instrument VSTi, Backing REF, Buses) */}
         <div
           ref={channelScroll}
-          className="p2-channel-scroll signal-channel-scroll flex items-stretch"
+          className={`p2-channel-scroll signal-channel-scroll flex items-stretch ${dragOverEmpty ? 'ring-2 ring-inset ring-purple-400/70' : ''}`}
+          onDragOver={(e) => {
+            if (!locked && e.dataTransfer.types.includes(JMC_PLUGIN_DRAG_MIME)) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (e.target === e.currentTarget) setDragOverEmpty(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (e.target === e.currentTarget) setDragOverEmpty(false);
+          }}
+          onDrop={(e) => {
+            setDragOverEmpty(false);
+            if (locked || e.target !== e.currentTarget) return;
+            const payload = parseDragPayload(e);
+            if (payload?.kind === 'vsti') {
+              e.preventDefault();
+              onDropVstiOnEmptyArea?.(payload);
+            }
+          }}
           onWheel={(e) => {
             if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
               e.preventDefault();
@@ -192,15 +247,42 @@ function SignalConsoleStrips({
               onUpdateTrackMix(track.id, { monitorMode: next, inputMonitorEnabled: next !== 'off' });
             };
             const typeBadge = track.isInstrumentTrack ? 'VSTi' : track.audioOnly ? 'REF' : String(idx + 1).padStart(2, '0');
+            const isMenuOpen = openMenuTrackId === track.id;
 
             return (
               <div
                 key={track.id}
                 data-testid={`mixer-strip-${idx}`}
+                data-track-id={track.id}
                 data-signal-kind={track.isInstrumentTrack ? 'midi' : track.audioOnly ? 'audio' : 'visual'}
                 data-selected={isSelected}
                 onClick={() => onSelectScope(scopeKey)}
-                className="jmc-channel signal-strip"
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onSelectScope(scopeKey);
+                  setOpenMenuTrackId(track.id);
+                }}
+                onDragOver={(e) => {
+                  if (!locked && e.dataTransfer.types.includes(JMC_PLUGIN_DRAG_MIME)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = 'copy';
+                    setDragOverTrackId(track.id);
+                  }
+                }}
+                onDragLeave={() => {
+                  if (dragOverTrackId === track.id) setDragOverTrackId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragOverTrackId(null);
+                  if (locked) return;
+                  const payload = parseDragPayload(e);
+                  if (payload) onDropPluginOnTrack?.(track.id, payload);
+                }}
+                className={`jmc-channel signal-strip relative ${dragOverTrackId === track.id ? 'ring-2 ring-[#52D9C7]' : ''}`}
               >
                 {/* 1. IDENTIFICADOR */}
                 <div
@@ -215,16 +297,125 @@ function SignalConsoleStrips({
                   >
                     {typeBadge}
                   </span>
-                  <button
-                    type="button"
-                    onClick={(e) => { e.stopPropagation(); onResetTrackMix(track.id); }}
-                    aria-label={`Restablecer mezcla de ${track.name}`}
-                    title="Restablecer canal"
-                    className="text-[#788596] hover:text-[#52D9C7]"
-                  >
-                    <RotateCcw className="w-2.5 h-2.5" />
-                  </button>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); onResetTrackMix(track.id); }}
+                      aria-label={`Restablecer mezcla de ${track.name}`}
+                      title="Restablecer canal"
+                      className="text-[#788596] hover:text-[#52D9C7]"
+                    >
+                      <RotateCcw className="w-2.5 h-2.5" />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`track-menu-btn-${track.id}`}
+                      aria-label={`Opciones de pista ${track.name}`}
+                      aria-expanded={isMenuOpen}
+                      title="Opciones de pista (clic derecho o menú)"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOpenMenuTrackId(isMenuOpen ? null : track.id);
+                      }}
+                      className="px-1 rounded text-[#A7B2C2] hover:text-white hover:bg-white/10 text-[11px] leading-none font-bold"
+                    >
+                      ⋮
+                    </button>
+                  </div>
                 </div>
+
+                {/* U05: Accessible Track Context Menu */}
+                {isMenuOpen && (
+                  <div
+                    role="menu"
+                    data-testid={`track-context-menu-${track.id}`}
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute top-7 left-1 z-50 w-44 rounded-lg bg-[#11151E] border border-[#2E3647] shadow-2xl p-1.5 text-[11px] text-zinc-200 space-y-1"
+                  >
+                    <div className="px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 truncate border-b border-white/10">
+                      {track.name}
+                    </div>
+                    {onRenameTrack && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={locked}
+                        onClick={() => {
+                          setOpenMenuTrackId(null);
+                          const next = window.prompt('Nuevo nombre de la pista:', track.name);
+                          if (next && next.trim()) onRenameTrack(track.id, next.trim());
+                        }}
+                        className="w-full text-left px-2 py-1 rounded hover:bg-white/10 disabled:opacity-40"
+                      >
+                        ✏️ Renombrar pista
+                      </button>
+                    )}
+                    {onRecolorTrack && (
+                      <div className="px-2 py-1">
+                        <div className="text-[9px] text-zinc-400 mb-1">Color de pista</div>
+                        <div className="flex flex-wrap gap-1">
+                          {TRACK_SWATCHES.map((c) => (
+                            <button
+                              key={c}
+                              type="button"
+                              aria-label={`Color ${c}`}
+                              onClick={() => {
+                                onRecolorTrack(track.id, c);
+                                setOpenMenuTrackId(null);
+                              }}
+                              className="w-3.5 h-3.5 rounded-full border border-white/30"
+                              style={{ backgroundColor: c }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {track.mix.vstiInstrument && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={locked}
+                        data-testid={`track-remove-vsti-${track.id}`}
+                        onClick={() => {
+                          setOpenMenuTrackId(null);
+                          onUpdateTrackMix(track.id, { vstiInstrument: null });
+                        }}
+                        className="w-full text-left px-2 py-1 rounded hover:bg-amber-500/20 text-amber-300 disabled:opacity-40"
+                      >
+                        🎹 Quitar instrumento VSTi
+                      </button>
+                    )}
+                    {onDuplicateTrack && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={locked}
+                        onClick={() => {
+                          setOpenMenuTrackId(null);
+                          onDuplicateTrack(track.id);
+                        }}
+                        className="w-full text-left px-2 py-1 rounded hover:bg-white/10 disabled:opacity-40"
+                      >
+                        📄 Duplicar pista
+                      </button>
+                    )}
+                    {onDeleteTrack && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={locked}
+                        data-testid={`track-delete-${track.id}`}
+                        onClick={() => {
+                          setOpenMenuTrackId(null);
+                          onDeleteTrack(track.id);
+                        }}
+                        className="w-full text-left px-2 py-1 rounded hover:bg-red-500/25 text-red-300 font-semibold border-t border-white/10 mt-1 pt-1.5 disabled:opacity-40"
+                      >
+                        🗑️ Eliminar pista
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* 2. INPUT */}
                 <div className="signal-strip-input">
@@ -410,7 +601,9 @@ function SignalConsoleStrips({
           })}
 
           {/* Group / FX Buses */}
-          {buses.map((bus) => (
+          {buses.map((bus) => {
+            const memberCount = tracks.filter((t) => t.mix.busId === bus.id).length;
+            return (
             <div
               key={bus.id}
               data-testid={`mixer-bus-${bus.id}`}
@@ -420,12 +613,38 @@ function SignalConsoleStrips({
               <div aria-hidden="true" className="signal-strip-stripe" style={{ backgroundColor: bus.color || '#70A5F5' }} />
               <div className="signal-strip-id">
                 <span className="font-mono text-[10px] font-bold text-[#70A5F5]">BUS</span>
-                <span className="font-mono text-[8px] text-[#788596] uppercase">{bus.kind}</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={locked}
+                    data-testid={`bus-edit-members-${bus.id}`}
+                    title="Asignar / editar pistas en este bus"
+                    onClick={(e) => { e.stopPropagation(); onEditBus(bus); }}
+                    className="px-1 rounded bg-[#182235] hover:bg-[#243452] text-[9px] font-mono text-[#70A5F5]"
+                  >
+                    {memberCount}p
+                  </button>
+                  <button
+                    type="button"
+                    disabled={locked}
+                    data-testid={`bus-delete-${bus.id}`}
+                    title="Eliminar bus (conserva pistas y plugins, reasigna a Master)"
+                    onClick={(e) => { e.stopPropagation(); onDeleteBus(bus); }}
+                    className="px-1 rounded text-red-400/80 hover:text-red-300 hover:bg-red-500/20 text-[10px] font-bold"
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
               <div className="signal-strip-input">
-                <span className="block w-full px-1 py-0.5 rounded bg-[#101319] border border-[#303742] text-[8px] font-mono text-[#788596] text-center">
-                  SUM BUS
-                </span>
+                <button
+                  type="button"
+                  disabled={locked}
+                  onClick={(e) => { e.stopPropagation(); onEditBus(bus); }}
+                  className="block w-full px-1 py-0.5 rounded bg-[#101319] hover:bg-[#1B2230] border border-[#303742] text-[8px] font-mono text-[#70A5F5] text-center truncate"
+                >
+                  Miembros ({memberCount})
+                </button>
               </div>
               <div className="signal-strip-pan">
                 <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
@@ -482,7 +701,8 @@ function SignalConsoleStrips({
               </div>
               <div className="signal-strip-name" title={bus.name}>{bus.name}</div>
             </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* MASTER STRIP — 116px Anchored Right */}
@@ -841,24 +1061,91 @@ export function MixerPanel(props: MixerPanelProps) {
     }
   }
 
-  function handleCreateBus() {
-    const buses = props.master.buses ?? [];
-    const idx = buses.length + 1;
-    const newBus: MixBusConfig = {
-      id: `bus-${Date.now()}-${idx}`,
+  const [busModal, setBusModal] = useState<{
+    mode: 'create' | 'edit';
+    busId: string;
+    name: string;
+    color: string;
+    memberIds: number[];
+  } | null>(null);
+
+  function openCreateBusModal() {
+    const existing = props.master.buses ?? [];
+    const idx = existing.length + 1;
+    setBusModal({
+      mode: 'create',
+      busId: `bus-${Date.now()}-${idx}`,
       name: `Bus ${idx}`,
-      kind: 'group',
       color: '#70A5F5',
-      volume: 80,
-      pan: 0,
-      muted: false,
-      solo: false,
-      targetBusId: 'master',
-      dspChain: [],
-      vstInserts: [],
-    };
-    props.onUpdateMaster({ buses: [...buses, newBus] });
-    setStatusMsg(`Bus "${newBus.name}" creado.`);
+      memberIds: [],
+    });
+  }
+
+  function openEditBusModal(bus: MixBusConfig) {
+    const members = props.tracks.filter((t) => t.mix.busId === bus.id).map((t) => t.id);
+    setBusModal({
+      mode: 'edit',
+      busId: bus.id,
+      name: bus.name,
+      color: bus.color || '#70A5F5',
+      memberIds: members,
+    });
+  }
+
+  function saveBusModal() {
+    if (!busModal) return;
+    const cleanName = busModal.name.trim() || 'Bus de Grupo';
+    const existing = props.master.buses ?? [];
+    if (busModal.mode === 'create') {
+      const newBus: MixBusConfig = {
+        id: busModal.busId,
+        name: cleanName,
+        kind: 'group',
+        color: busModal.color,
+        volume: 80,
+        pan: 0,
+        muted: false,
+        solo: false,
+        targetBusId: 'master',
+        dspChain: [],
+        vstInserts: [],
+      };
+      props.onUpdateMaster({ buses: [...existing, newBus] });
+    } else {
+      props.onUpdateMaster({
+        buses: existing.map((b) =>
+          b.id === busModal.busId ? { ...b, name: cleanName, color: busModal.color } : b
+        ),
+      });
+    }
+    const memberSet = new Set(busModal.memberIds);
+    for (const t of props.tracks) {
+      if (memberSet.has(t.id) && t.mix.busId !== busModal.busId) {
+        props.onUpdateTrackMix(t.id, { busId: busModal.busId });
+      } else if (!memberSet.has(t.id) && t.mix.busId === busModal.busId) {
+        props.onUpdateTrackMix(t.id, { busId: 'master' });
+      }
+    }
+    setStatusMsg(`Bus "${cleanName}" actualizado (${busModal.memberIds.length} pista(s) asignada(s), sin envío duplicado a Master).`);
+    setBusModal(null);
+  }
+
+  function handleDeleteBus(bus: MixBusConfig) {
+    const members = props.tracks.filter((t) => t.mix.busId === bus.id);
+    const fxCount = (bus.vstInserts?.length ?? 0) + (bus.dspChain?.length ?? 0);
+    const detail = [
+      `¿Eliminar el bus "${bus.name}"?`,
+      members.length > 0 ? `${members.length} pista(s) volverán a enrutarse a Master conservando todos sus clips y plugins.` : 'Ninguna pista está asignada a este bus.',
+      fxCount > 0 ? `Los ${fxCount} efecto(s) propios de este bus se quitarán.` : '',
+    ].filter(Boolean).join('\n');
+    if (!window.confirm(detail)) return;
+    for (const t of members) {
+      props.onUpdateTrackMix(t.id, { busId: 'master' });
+    }
+    props.onUpdateMaster({
+      buses: (props.master.buses ?? []).filter((b) => b.id !== bus.id),
+    });
+    setStatusMsg(`Bus "${bus.name}" eliminado; ${members.length} pista(s) reasignadas a Master.`);
   }
 
   const buses = props.master.buses ?? [];
@@ -869,6 +1156,18 @@ export function MixerPanel(props: MixerPanelProps) {
         <span className="font-mono text-[11px] text-[#A7B2C2]">
           <strong className="text-[#52D9C7]">SIGNAL CONSOLE</strong> · Destino: {targetLabel}
         </span>
+
+        {props.onToggleBrowser && (
+          <button
+            type="button"
+            data-testid="mixer-toggle-browser"
+            aria-pressed={Boolean(props.browserOpen)}
+            onClick={props.onToggleBrowser}
+            title="Abrir o plegar JMC Browser Universal (arrastra VSTi / FX a los canales)"
+          >
+            {props.browserOpen ? '◀ Ocultar Browser' : '📂 JMC Browser'}
+          </button>
+        )}
 
         {props.onCreateInstrumentTrack && (
           <button
@@ -882,12 +1181,47 @@ export function MixerPanel(props: MixerPanelProps) {
         )}
         <button
           type="button"
+          data-testid="mixer-create-bus-btn"
           disabled={props.locked}
-          onClick={handleCreateBus}
-          title="Crear bus de grupo o retorno en la mezcla"
+          onClick={openCreateBusModal}
+          title="Crear bus de grupo y elegir qué canales le pertenecen"
         >
           + Bus ({buses.length})
         </button>
+
+        {!isMasterTarget && channel && (channel.isInstrumentTrack || channel.midiClip) && (
+          <div className="flex items-center gap-1.5 text-[10px] font-mono bg-[#141824] border border-[#2C3448] rounded px-2 py-0.5">
+            <label className="flex items-center gap-1">
+              <span className="text-[#A7B2C2]">Ch VSTi:</span>
+              <select
+                aria-label="Canal MIDI de salida hacia el VSTi"
+                data-testid="mixer-midi-out-channel"
+                value={channel.mix.midiOutputChannel ?? 0}
+                onChange={(e) => props.onUpdateTrackMix(channel.id, { midiOutputChannel: Number(e.target.value) || 0 })}
+                className="bg-[#0B0E14] border border-[#2E3648] rounded px-1 py-0.5 text-[10px] text-[#EDF1F7]"
+              >
+                <option value={0}>Orig (SMF)</option>
+                {Array.from({ length: 16 }, (_, i) => i + 1).map((ch) => (
+                  <option key={ch} value={ch}>Ch {ch}</option>
+                ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="text-[#A7B2C2]">Mapa:</span>
+              <select
+                aria-label="Mapa de batería no destructivo"
+                data-testid="mixer-midi-drum-map"
+                value={channel.mix.midiDrumMap ?? 'none'}
+                onChange={(e) => props.onUpdateTrackMix(channel.id, { midiDrumMap: e.target.value as ChannelMixSettings['midiDrumMap'] })}
+                className="bg-[#0B0E14] border border-[#2E3648] rounded px-1 py-0.5 text-[10px] text-[#EDF1F7]"
+              >
+                <option value="none">Original</option>
+                <option value="gm">GM Drums</option>
+                <option value="ezdrummer">EZdrummer</option>
+              </select>
+            </label>
+          </div>
+        )}
 
         <button
           type="button"
@@ -925,6 +1259,105 @@ export function MixerPanel(props: MixerPanelProps) {
         </button>
       </nav>
 
+      {/* U08: Interactive Bus Creator & Member Multi-Selector Modal */}
+      {busModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={busModal.mode === 'create' ? 'Crear Bus de Grupo' : `Editar Bus ${busModal.name}`}
+          data-testid="bus-editor-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-md rounded-xl bg-[#111622] border border-[#2C354A] shadow-2xl p-4 text-xs text-zinc-200 space-y-3">
+            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+              <strong className="text-sm text-[#52D9C7]">
+                {busModal.mode === 'create' ? 'Nuevo Bus de Grupo' : `Editar Bus: ${busModal.name}`}
+              </strong>
+              <button type="button" onClick={() => setBusModal(null)} className="text-zinc-400 hover:text-white px-1.5">✕</button>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="col-span-2 flex flex-col gap-1">
+                <span className="text-[10px] text-zinc-400">Nombre del bus</span>
+                <input
+                  type="text"
+                  data-testid="bus-name-input"
+                  value={busModal.name}
+                  onChange={(e) => setBusModal({ ...busModal, name: e.target.value })}
+                  placeholder="Ej: VIENTOS, BATERÍA, VOCES"
+                  className="px-2 py-1.5 rounded bg-[#0A0D14] border border-[#2C354A] text-white"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[10px] text-zinc-400">Color</span>
+                <input
+                  type="color"
+                  value={busModal.color}
+                  onChange={(e) => setBusModal({ ...busModal, color: e.target.value })}
+                  className="h-8 w-full rounded bg-[#0A0D14] border border-[#2C354A] cursor-pointer"
+                />
+              </label>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-zinc-400 mb-1.5">
+                Selecciona los canales asignados a este bus ({busModal.memberIds.length} seleccionados):
+              </div>
+              <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
+                {props.tracks.map((t) => {
+                  const checked = busModal.memberIds.includes(t.id);
+                  return (
+                    <label
+                      key={t.id}
+                      className={`flex items-center justify-between px-2 py-1.5 rounded border cursor-pointer ${
+                        checked ? 'bg-[#192438] border-[#52D9C7]/60 text-white' : 'bg-[#0C1018] border-white/10 text-zinc-300'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <input
+                          type="checkbox"
+                          data-testid={`bus-member-checkbox-${t.id}`}
+                          checked={checked}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...busModal.memberIds, t.id]
+                              : busModal.memberIds.filter((id) => id !== t.id);
+                            setBusModal({ ...busModal, memberIds: next });
+                          }}
+                        />
+                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: t.accentColor }} />
+                        <span className="truncate">{t.name}</span>
+                      </span>
+                      <span className="text-[9px] font-mono text-zinc-400">
+                        {t.mix.busId && t.mix.busId !== 'master' && t.mix.busId !== busModal.busId ? 'en otro bus' : 'Master'}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+              <p className="text-[10px] text-zinc-400 mt-1.5">
+                Los canales seleccionados enviarán su señal principal únicamente a este bus (sin envío paralelo duplicado a Master).
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setBusModal(null)}
+                className="px-3 py-1.5 rounded bg-white/10 hover:bg-white/15 text-zinc-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                data-testid="bus-modal-save"
+                onClick={saveBusModal}
+                className="px-3 py-1.5 rounded bg-[#52D9C7] hover:bg-[#3cc5b3] text-[#090B0E] font-bold"
+              >
+                {busModal.mode === 'create' ? 'Crear Bus' : 'Guardar cambios'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {errorMsg && (
         <div role="alert" className="px-3 py-1 text-[11px] bg-[#2D1418] text-[#EF535F] border border-[#EF535F]/40 rounded">
           {errorMsg}
@@ -947,6 +1380,8 @@ export function MixerPanel(props: MixerPanelProps) {
             onSelectScope={(s) => setTargetScope(s)}
             onSelectInsert={handleSelectInsert}
             onFocusBrowser={handleFocusBrowser}
+            onEditBus={openEditBusModal}
+            onDeleteBus={handleDeleteBus}
           />
         </div>
 

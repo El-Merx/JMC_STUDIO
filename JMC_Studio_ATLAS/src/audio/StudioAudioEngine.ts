@@ -134,15 +134,17 @@ export class StudioAudioEngine {
   private recordDestination: MediaStreamAudioDestinationNode | null = null;
   private currentChannelMode: InputChannelMode = 'stereo';
   // S10: Live vocal/audio monitoring (mutually exclusive direct WebAudio vs VST3 host tap; dry recording always pre-FX)
+  private inputMonitorPanner: StereoPannerNode | null = null;
   private inputMonitorGain: GainNode | null = null;
   private inputMonitorTapNode: ScriptProcessorNode | null = null;
   private inputMonitorTapSink: GainNode | null = null;
   private inputMonitorConfig: {
     mode: 'off' | 'direct' | 'vst3';
     gain: number;
+    pan: number;
     trackId: number | null;
     onBlock?: (trackId: number, left: Float32Array, right: Float32Array) => void;
-  } = { mode: 'off', gain: 0, trackId: null };
+  } = { mode: 'off', gain: 0, pan: 0, trackId: null };
 
   // Live raw PCM capture nodes (attached ONLY during recording for sample-accurate overdub)
   private pcmCaptureNode: ScriptProcessorNode | null = null;
@@ -1450,10 +1452,13 @@ export class StudioAudioEngine {
     postSplitter.connect(this.inputAnalyserL, 0);
     postSplitter.connect(this.inputAnalyserR, 1);
 
-    // S10: Direct WebAudio live monitor branch (starts muted at 0.0; only enabled when mode==='direct')
+    // S10/U03: Direct WebAudio live monitor branch with centered StereoPannerNode (starts muted at 0.0; only enabled when mode==='direct')
+    this.inputMonitorPanner = ctx.createStereoPanner();
+    this.inputMonitorPanner.pan.value = 0;
     this.inputMonitorGain = ctx.createGain();
     this.inputMonitorGain.gain.value = 0;
-    this.inputMerger.connect(this.inputMonitorGain);
+    this.inputMerger.connect(this.inputMonitorPanner);
+    this.inputMonitorPanner.connect(this.inputMonitorGain);
     if (this.masterSumGain) {
       this.inputMonitorGain.connect(this.masterSumGain);
     }
@@ -1465,12 +1470,14 @@ export class StudioAudioEngine {
   public configureLiveInputMonitor(cfg: {
     mode: 'off' | 'direct' | 'vst3';
     gain?: number;
+    pan?: number;
     trackId?: number | null;
     onBlock?: (trackId: number, left: Float32Array, right: Float32Array) => void;
   }): void {
     this.inputMonitorConfig = {
       mode: cfg.mode,
       gain: Number.isFinite(cfg.gain) ? Math.max(0, Math.min(2, Number(cfg.gain))) : 1.0,
+      pan: Number.isFinite(cfg.pan) ? Math.max(-1, Math.min(1, Number(cfg.pan))) : 0,
       trackId: cfg.trackId ?? null,
       onBlock: cfg.onBlock,
     };
@@ -1491,8 +1498,12 @@ export class StudioAudioEngine {
   }
 
   private applyLiveInputMonitor(): void {
-    const { mode, gain, trackId, onBlock } = this.inputMonitorConfig;
+    const { mode, gain, pan, trackId, onBlock } = this.inputMonitorConfig;
     const now = this.ctx?.currentTime ?? 0;
+
+    if (this.inputMonitorPanner) {
+      setAudioTarget(this.inputMonitorPanner.pan, Number.isFinite(pan) ? Math.max(-1, Math.min(1, pan!)) : 0, now, 0.01);
+    }
 
     if (mode === 'direct' && this.inputMonitorGain) {
       this.detachMonitorTap();
@@ -1605,6 +1616,7 @@ export class StudioAudioEngine {
       this.inputLeftGainB,
       this.inputRightGainA,
       this.inputRightGainB,
+      this.inputMonitorPanner,
       this.inputMonitorGain,
       this.inputPostSplitter,this.inputAnalyserL,this.inputAnalyserR,this.recordDestination,
     ];
@@ -1617,6 +1629,7 @@ export class StudioAudioEngine {
     }
     this.inputSource = null;this.inputPostSplitter=null;
     this.inputMerger = null;
+    this.inputMonitorPanner = null;
     this.inputMonitorGain = null;
     this.inputAnalyserL = null;
     this.inputAnalyserR = null;

@@ -20,6 +20,17 @@ import type { AspectRatio, GridTemplate, TrackState } from '../types/studio';
 import { SIGNAL_DSP_CATALOG } from '../audio/signalDspRack';
 import { getVst3Catalog, type VstCatalogResponse } from '../utils/vstHostClient';
 
+export const JMC_PLUGIN_DRAG_MIME = 'application/x-jmc-plugin';
+
+export interface DragPluginPayload {
+  kind: 'vsti' | 'vst3' | 'dsp';
+  path?: string;
+  index?: number;
+  name: string;
+  vendor?: string;
+  dspType?: string;
+}
+
 type BrowserCategory = 'tracks' | 'instruments' | 'fx' | 'templates';
 
 interface AtlasBrowserDockProps {
@@ -37,6 +48,7 @@ interface AtlasBrowserDockProps {
   onOpenProjects: () => void;
   onOpenPianoRoll: (trackId: number) => void;
   onAssignVstToSelected?: (pluginPath: string, classIndex: number, name: string, isInstrument: boolean) => void;
+  onAssignDspToSelected?: (dspType: string) => void;
 }
 
 const DSP_ITEMS = Object.values(SIGNAL_DSP_CATALOG);
@@ -56,6 +68,7 @@ export function AtlasBrowserDock({
   onOpenProjects,
   onOpenPianoRoll,
   onAssignVstToSelected,
+  onAssignDspToSelected,
 }: AtlasBrowserDockProps) {
   const [category, setCategory] = useState<BrowserCategory>('tracks');
   const [query, setQuery] = useState('');
@@ -274,86 +287,156 @@ export function AtlasBrowserDock({
 
         {category === 'instruments' && (
           <div className="space-y-1">
-            <div className="text-[10px] uppercase tracking-wider text-purple-300 font-semibold">
-              Instrumentos VSTi ({instruments.length})
+            <div className="text-[10px] uppercase tracking-wider text-purple-300 font-semibold flex items-center justify-between">
+              <span>Instrumentos VSTi ({instruments.length})</span>
+              <span className="text-[9px] text-zinc-500 normal-case">Arrastra o +</span>
             </div>
             {instruments.length === 0 ? (
               <p className="text-[11px] text-zinc-500">
-                Escanea tus plugins VST3 en Mezcla → Navegador para listar tus instrumentos virtuales.
+                Escanea tus plugins VST3 en Sistema → Plugins VST3 para listar tus instrumentos virtuales.
               </p>
             ) : (
-              instruments.map((p) => {
-                const key = `vsti:${p.path}#${p.index}`;
-                const fav = favorites.includes(key);
-                return (
-                  <div
-                    key={key}
-                    className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-[#141221] border border-purple-500/30"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleFav(key)}
-                      aria-label={`Favorito ${p.name}`}
-                      className={fav ? 'text-amber-400' : 'text-zinc-600 hover:text-zinc-300'}
+              [...instruments]
+                .sort((a, b) => Number(favorites.includes(`vsti:${b.path}#${b.index}`)) - Number(favorites.includes(`vsti:${a.path}#${a.index}`)))
+                .map((p) => {
+                  const key = `vsti:${p.path}#${p.index}`;
+                  const fav = favorites.includes(key);
+                  const payload: DragPluginPayload = {
+                    kind: 'vsti',
+                    path: p.path,
+                    index: p.index,
+                    name: p.name,
+                    vendor: p.vendor,
+                  };
+                  return (
+                    <div
+                      key={key}
+                      draggable
+                      data-testid={`browser-vsti-${p.name}`}
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData(JMC_PLUGIN_DRAG_MIME, JSON.stringify(payload));
+                        e.dataTransfer.effectAllowed = 'copy';
+                      }}
+                      title={`Arrastra "${p.name}" a una pista MIDI o al área vacía para crear pista`}
+                      className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-[#141221] border border-purple-500/30 hover:border-purple-400/70 cursor-grab active:cursor-grabbing"
                     >
-                      <Star className="w-3 h-3" />
-                    </button>
-                    <span className="truncate flex-1 text-[11px] text-purple-100" title={p.name}>
-                      🎹 {p.name}
-                    </span>
-                    {onAssignVstToSelected && (
                       <button
                         type="button"
-                        onClick={() => onAssignVstToSelected(p.path, p.index, p.name, true)}
-                        title="Asignar VSTi a la pista seleccionada"
-                        className="px-1.5 py-0.5 rounded bg-purple-600 hover:bg-purple-500 text-white text-[10px] font-bold"
+                        onClick={() => toggleFav(key)}
+                        aria-label={`Favorito ${p.name}`}
+                        className={fav ? 'text-amber-400' : 'text-zinc-600 hover:text-zinc-300'}
                       >
-                        +
+                        <Star className="w-3 h-3" />
                       </button>
-                    )}
-                  </div>
-                );
-              })
+                      <span className="truncate flex-1 text-[11px] text-purple-100" title={p.name}>
+                        🎹 {p.name}
+                      </span>
+                      {onAssignVstToSelected && (
+                        <button
+                          type="button"
+                          onClick={() => onAssignVstToSelected(p.path, p.index, p.name, true)}
+                          title="Asignar VSTi a la pista seleccionada"
+                          className="px-1.5 py-0.5 rounded bg-purple-600 hover:bg-purple-500 text-white text-[10px] font-bold"
+                        >
+                          +
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
             )}
           </div>
         )}
 
         {category === 'fx' && (
           <div className="space-y-1.5">
-            <div className="text-[10px] uppercase tracking-wider text-cyan-300 font-semibold">
-              JMC SIGNAL DSP ({dspFx.length})
+            <div className="text-[10px] uppercase tracking-wider text-cyan-300 font-semibold flex items-center justify-between">
+              <span>JMC SIGNAL DSP ({dspFx.length})</span>
+              <span className="text-[9px] text-zinc-500 normal-case">Arrastra a canal</span>
             </div>
-            {dspFx.map((d) => (
-              <div
-                key={d.type}
-                className="flex items-center justify-between px-2 py-1 rounded bg-[#0F1820] border border-cyan-500/25 text-[11px]"
-              >
-                <span className="truncate">{d.label}</span>
-                <span className="text-[9px] text-cyan-400 font-mono">DSP</span>
-              </div>
-            ))}
+            {dspFx.map((d) => {
+              const payload: DragPluginPayload = {
+                kind: 'dsp',
+                dspType: d.type,
+                name: d.label,
+              };
+              return (
+                <div
+                  key={d.type}
+                  draggable
+                  data-testid={`browser-dsp-${d.type}`}
+                  onDragStart={(e) => {
+                    e.dataTransfer.setData(JMC_PLUGIN_DRAG_MIME, JSON.stringify(payload));
+                    e.dataTransfer.effectAllowed = 'copy';
+                  }}
+                  title={`Arrastra "${d.label}" a un canal de mezcla`}
+                  className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-[#0F1820] border border-cyan-500/25 hover:border-cyan-400/60 text-[11px] cursor-grab active:cursor-grabbing"
+                >
+                  <span className="truncate flex-1">{d.label}</span>
+                  <span className="text-[9px] text-cyan-400 font-mono">DSP</span>
+                  {onAssignDspToSelected && (
+                    <button
+                      type="button"
+                      onClick={() => onAssignDspToSelected(d.type)}
+                      title={`Insertar ${d.label} en pista seleccionada`}
+                      className="px-1.5 py-0.5 rounded bg-cyan-700 hover:bg-cyan-600 text-white text-[10px] font-bold"
+                    >
+                      +
+                    </button>
+                  )}
+                </div>
+              );
+            })}
             {vstFx.length > 0 && (
               <>
                 <div className="text-[10px] uppercase tracking-wider text-purple-300 font-semibold pt-1">
                   Efectos VST3 ({vstFx.length})
                 </div>
-                {vstFx.map((p) => (
-                  <div
-                    key={`${p.path}#${p.index}`}
-                    className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-[#161321] border border-purple-500/25 text-[11px]"
-                  >
-                    <span className="truncate flex-1">🔌 {p.name}</span>
-                    {onAssignVstToSelected && (
-                      <button
-                        type="button"
-                        onClick={() => onAssignVstToSelected(p.path, p.index, p.name, false)}
-                        className="px-1.5 py-0.5 rounded bg-purple-600 hover:bg-purple-500 text-white text-[10px] font-bold"
+                {[...vstFx]
+                  .sort((a, b) => Number(favorites.includes(`vst3:${b.path}#${b.index}`)) - Number(favorites.includes(`vst3:${a.path}#${a.index}`)))
+                  .map((p) => {
+                    const key = `vst3:${p.path}#${p.index}`;
+                    const fav = favorites.includes(key);
+                    const payload: DragPluginPayload = {
+                      kind: 'vst3',
+                      path: p.path,
+                      index: p.index,
+                      name: p.name,
+                      vendor: p.vendor,
+                    };
+                    return (
+                      <div
+                        key={key}
+                        draggable
+                        data-testid={`browser-vst3-${p.name}`}
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData(JMC_PLUGIN_DRAG_MIME, JSON.stringify(payload));
+                          e.dataTransfer.effectAllowed = 'copy';
+                        }}
+                        title={`Arrastra "${p.name}" a un canal de mezcla o bus`}
+                        className="flex items-center justify-between gap-1 px-2 py-1 rounded bg-[#161321] border border-purple-500/25 hover:border-purple-400/60 text-[11px] cursor-grab active:cursor-grabbing"
                       >
-                        +
-                      </button>
-                    )}
-                  </div>
-                ))}
+                        <button
+                          type="button"
+                          onClick={() => toggleFav(key)}
+                          aria-label={`Favorito ${p.name}`}
+                          className={fav ? 'text-amber-400' : 'text-zinc-600 hover:text-zinc-300'}
+                        >
+                          <Star className="w-3 h-3" />
+                        </button>
+                        <span className="truncate flex-1">🔌 {p.name}</span>
+                        {onAssignVstToSelected && (
+                          <button
+                            type="button"
+                            onClick={() => onAssignVstToSelected(p.path, p.index, p.name, false)}
+                            className="px-1.5 py-0.5 rounded bg-purple-600 hover:bg-purple-500 text-white text-[10px] font-bold"
+                          >
+                            +
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
               </>
             )}
           </div>

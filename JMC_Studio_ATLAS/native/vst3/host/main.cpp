@@ -218,6 +218,7 @@ struct NoteSpec {
     double startSec, durSec;
     int pitch;
     float velocity;
+    int channel;
 };
 
 static std::vector<NoteSpec> readNotes(const std::string& path, std::string& err) {
@@ -231,9 +232,12 @@ static std::vector<NoteSpec> readNotes(const std::string& path, std::string& err
         JsonValue j = jmc::parseJson(std::string(raw.begin(), raw.end()));
         const JsonValue* arr = j.get("notes");
         if (arr && arr->isArray()) {
-            for (const JsonValue& n : arr->arrVal)
-                notes.push_back({n.getNumber("startSec"), n.getNumber("durationSec", 0.25), static_cast<int>(n.getInt("pitch", 60)),
-                                 static_cast<float>(n.getNumber("velocity", 0.8))});
+            for (const JsonValue& n : arr->arrVal) {
+                int ch = static_cast<int>(n.getInt("channel", 0)) & 0x0F;
+                int p = static_cast<int>(n.getInt("pitch", 60)) & 0x7F;
+                notes.push_back({n.getNumber("startSec"), n.getNumber("durationSec", 0.25), (ch << 8) | p,
+                                 static_cast<float>(n.getNumber("velocity", 0.8)), ch});
+            }
         }
     } catch (const std::exception& e) {
         err = std::string("MIDI JSON invalido: ") + e.what();
@@ -387,6 +391,7 @@ static int cmdStream() {
     ready.set("latencySamples", JsonValue::makeInt(static_cast<int64_t>(h.latencySamples())));
     ready.set("maxBlock", JsonValue::makeInt(static_cast<int64_t>(h.maxBlock())));
     ready.set("instrument", JsonValue::makeBool(h.isInstrument()));
+    ready.set("outputBusCount", JsonValue::makeInt(static_cast<int64_t>(h.outputBusCount())));
     emit(std::move(ready));
 
     // Preallocate stream buffers once outside the realtime loop
@@ -411,6 +416,10 @@ static int cmdStream() {
             tctx.timeSigDen = static_cast<int32>(packed & 0xFFFFu);
             tctx.tempo = tempo;
             h.setTransportContext(tctx);
+            continue;
+        }
+        if (hdr[0] == 0xFFFFFFFDu) {       // U01: explicit output bus bitmask control frame
+            h.setOutputBusMask(hdr[1]);
             continue;
         }
         touchDeadline(blockTimeout);

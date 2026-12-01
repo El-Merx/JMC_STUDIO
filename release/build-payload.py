@@ -1,10 +1,10 @@
-"""CI-only deployable payload for JMC Studio ATLAS 3.5.3. No JS source/dev toolchain ships in the installed app."""
+"""CI-only deployable payload for JMC Studio ATLAS 3.5.4. No JS source/dev toolchain ships in the installed app."""
 import argparse, hashlib, json, pathlib, re, shutil, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP = ROOT / 'JMC_Studio_ATLAS'
 OUT = ROOT / '.ci-output'
-VERSION = '3.5.3'
+VERSION = '3.5.4'
 
 
 def sha(p: pathlib.Path) -> str:
@@ -93,6 +93,8 @@ def main() -> None:
     (dest / 'package.json').write_text(json.dumps(metadata) + '\n', encoding='utf8')
     build = {'version': VERSION, 'commit': a.commit, 'precompiled': True, 'platform': 'windows-x64'}
     (dest / 'build-info.json').write_text(json.dumps(build) + '\n', encoding='utf8')
+    if (APP / 'version.json').is_file():
+        shutil.copy2(APP / 'version.json', dest / 'version.json')
 
     root_scripts = (
         'Instalar_ATLAS.ps1',

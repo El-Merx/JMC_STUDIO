@@ -196,6 +196,12 @@ export interface ChannelMixSettings {
   /** Per-track physical MIDI input routing (LIVE-04). 'all' = All active inputs, null/'' = None. */
   midiInputDeviceId?: string | null;
   midiInputChannel?: number; // 0 = Omni, 1..16
+  /** U01: Outbound MIDI channel to VSTi: 0 = preserve original SMF/controller channel, 1..16 = explicit remap. */
+  midiOutputChannel?: number;
+  /** U01: Non-destructive drum pitch map preset ('none' | 'gm' | 'ezdrummer' | 'custom'). */
+  midiDrumMap?: 'none' | 'gm' | 'ezdrummer' | 'custom';
+  /** U01: Explicit VST3 output bus bitmask (default 1 = main stereo bus 0). */
+  vstiOutputBusMask?: number;
   volume: number;       // 0 to 100 (80 = 0 dB unity, 100 = +6 dB)
   pan: number;          // -1 (L) to +1 (R)
   stereoInput?: boolean; // false/undefined: fold to mono before panning; true: preserve stereo
@@ -346,6 +352,10 @@ export interface HardwareSettings {
   noiseSuppression: boolean;
   autoGainControl: boolean;
   feedbackProtection?: boolean;
+  /** U02: Contextual low-latency monitoring mode (reversibly bypasses high-latency/lookahead FX during REC/mon). */
+  lowLatencyMode?: boolean;
+  /** U02: User-declared hardware direct monitoring (e.g., UMC1820 Mix knob) to warn against double-monitoring echo. */
+  hardwareDirectMonitor?: boolean;
   /** Extra capture latency compensation in ms applied automatically to recorded takes (0..300 ms) */
   recordingLatencyCompMs: number;
 }

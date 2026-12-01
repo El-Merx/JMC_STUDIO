@@ -274,8 +274,22 @@ export function openPluginStream({
       get latencySamples() { return ready?.latencySamples ?? 0; },
       get maxBlock() { return ready?.maxBlock ?? block; },
       get instrument() { return !!ready?.instrument; },
+      get outputBusCount() { return Number(ready?.outputBusCount ?? 1); },
       get faulted() { return faulted; },
       get stderrTail() { return stderrTail.trim(); },
+      setOutputBusMask(mask = 1) {
+        if (faulted || closed) return false;
+        const ctrlBuf = Buffer.allocUnsafe(12);
+        ctrlBuf.writeUInt32LE(0xfffffffd, 0);
+        ctrlBuf.writeUInt32LE((Number(mask) >>> 0) || 1, 4);
+        ctrlBuf.writeUInt32LE(0, 8);
+        try {
+          child.stdin.write(ctrlBuf);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       setTransport({ playing: isPlaying = true, tempo: bpm = 120, sigNum: num = 4, sigDen: den = 4 } = {}) {
         if (faulted || closed) return false;
         const ctrlBuf = Buffer.allocUnsafe(20);

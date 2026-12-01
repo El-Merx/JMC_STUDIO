@@ -900,10 +900,16 @@ public:
 private:
     int32 procMode_ = kOffline;
     int32 busIn_ = 0, busOut_ = 0;
+    uint32_t outputBusMask_ = 1u; // U01: Main bus 0 by default; aux buses enabled explicitly to avoid double-summing
     std::vector<int32> chIn_, chOut_;
     std::vector<bool> activeIn_, activeOut_;
     TransportContextState transportCtx_;
 
+public:
+    int32 outputBusCount() const { return busOut_; }
+    void setOutputBusMask(uint32_t mask) { outputBusMask_ = mask ? mask : 1u; }
+
+private:
     // Preallocated non-aliased per-bus/per-channel scratch storage (S05/S06)
     std::vector<std::vector<std::vector<float>>> inScratch_;
     std::vector<std::vector<std::vector<float>>> outScratch_;
@@ -1022,7 +1028,7 @@ private:
                 ev.polyPressure.pitch = notePitch;
                 ev.polyPressure.pressure = e.velocity;
                 ev.polyPressure.noteId = noteId;
-            } else if (e.kind == 1 || e.on) {
+            } else if ((e.kind == 1 || e.on) && e.velocity > 0.0f) {
                 ev.type = Event::kNoteOnEvent;
                 ev.noteOn.channel = ch;
                 ev.noteOn.pitch = notePitch;
@@ -1039,16 +1045,22 @@ private:
             reusedEventList_.events.push_back(ev);
         }
 
-        // S06: Real ProcessContext reflecting transport playing state, tempo, and time signature
+        // S06/U01: Real ProcessContext with musical quarter-note time & bar position for Toontrack/commercial VSTi
         ProcessContext ctx;
         std::memset(&ctx, 0, sizeof(ctx));
-        ctx.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid;
+        ctx.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid |
+                    ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid;
         if (transportCtx_.playing) ctx.state |= ProcessContext::kPlaying;
         ctx.sampleRate = sr_;
         ctx.projectTimeSamples = static_cast<TSamples>(absPos);
         ctx.tempo = transportCtx_.tempo;
         ctx.timeSigNumerator = transportCtx_.timeSigNum;
         ctx.timeSigDenominator = transportCtx_.timeSigDen;
+        const double quartersPerSec = transportCtx_.tempo / 60.0;
+        const double projectQ = (sr_ > 0.0) ? (static_cast<double>(absPos) / sr_) * quartersPerSec : 0.0;
+        const double quartersPerBar = static_cast<double>(transportCtx_.timeSigNum) * (4.0 / static_cast<double>(std::max<int32>(1, transportCtx_.timeSigDen)));
+        ctx.projectTimeMusic = projectQ;
+        ctx.barPositionMusic = (quartersPerBar > 0.0) ? std::floor(projectQ / quartersPerBar) * quartersPerBar : 0.0;
 
         ProcessData data;
         std::memset(&data, 0, sizeof(data));
@@ -1069,16 +1081,20 @@ private:
             return false;
         }
 
-        // F03: Sum all active output buses into stereo outL/outR so multi-output VSTi (e.g. drums/bass) never drop buses 1+
+        // U01: Copy/sum only explicitly enabled active output buses (default bus 0 main stereo; prevents double-summing aux)
         std::memset(outL, 0, nf * sizeof(float));
         std::memset(outR, 0, nf * sizeof(float));
-        for (size_t b = 0; b < outScratch_.size(); ++b) {
+        bool copiedFirst = false;
+        const uint32_t mask = outputBusMask_ ? outputBusMask_ : 1u;
+        for (size_t b = 0; b < outScratch_.size() && b < 32; ++b) {
+            if ((mask & (1u << b)) == 0) continue;
             if (b >= activeOut_.size() || !activeOut_[b] || outScratch_[b].empty()) continue;
             const float* srcL = outScratch_[b][0].data();
             const float* srcR = outScratch_[b].size() >= 2 ? outScratch_[b][1].data() : srcL;
-            if (b == 0) {
+            if (!copiedFirst) {
                 std::memcpy(outL, srcL, nf * sizeof(float));
                 std::memcpy(outR, srcR, nf * sizeof(float));
+                copiedFirst = true;
             } else {
                 for (size_t i = 0; i < nf; ++i) {
                     outL[i] += srcL[i];

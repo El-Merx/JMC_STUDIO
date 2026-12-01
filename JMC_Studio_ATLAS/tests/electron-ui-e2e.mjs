@@ -668,6 +668,59 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-351-mix.png'), Buffer.from(shot.data, 'base64'));
   recordStep('screenshot_captured', { file: 'e2e-351-mix.png', mixGeo });
 
+  // 4.5 ATLAS 3.5.4 Unified Workflow UI verification (U02, U03, U04, U05, U06, U07, U08)
+  await cdp.eval(`document.querySelector('[data-testid="mixer-toggle-browser"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="atlas-browser-dock"]'))`, 'U07 Browser opened from Mezcla');
+  await cdp.eval(`document.querySelector('[data-testid="mixer-create-bus-btn"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="bus-editor-modal"]'))`, 'U08 Bus Editor modal opened');
+  await cdp.eval(`(() => {
+    const inp = document.querySelector('[data-testid="bus-name-input"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(inp, 'VIENTOS');
+    inp.dispatchEvent(new Event('input', { bubbles: true }));
+    const cb = document.querySelector('[data-testid^="bus-member-checkbox-"]');
+    if (cb && !cb.checked) cb.click();
+    return true;
+  })()`);
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-bus-modal.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`document.querySelector('[data-testid="bus-modal-save"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid^="mixer-bus-"]'))`, 'U08 VIENTOS bus strip created');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-mixer-browser-bus.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`document.querySelector('[data-testid="mixer-toggle-browser"]')?.click(); true;`);
+
+  // U05: Track context menu
+  await cdp.eval(`document.querySelector('[data-testid^="track-menu-btn-"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid^="track-context-menu-"]'))`, 'U05 Track context menu');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-track-menu.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`document.body.click(); true;`);
+
+  // U06: Estudio inline VSTi/FX Inspector
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-toggle-inspector"]'))`, 'U06 Studio inspector button');
+  await cdp.eval(`document.querySelector('[data-testid="studio-toggle-inspector"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-track-inspector"]'))`, 'U06 Studio inline VSTi inspector');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-studio-inspector.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // U04: Record internal VSTi / Master audio source selector
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
+  const recordSourceGroups = await waitUntil(
+    cdp,
+    `(() => { const s = document.querySelector('[data-testid="record-audio-source-select"]'); return s ? s.querySelectorAll('optgroup').length : null; })()`,
+    'U04 Record grouped audio source selector'
+  );
+  if (recordSourceGroups < 3) throw new Error('U04 expected 3 optgroups in Record audio source selector, got ' + recordSourceGroups);
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-record-source.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // U02 & U03: Sistema > Audio mono centered + low latency + latency summary
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-system"]')?.click(); true;`);
+  const sysAudio354 = await waitUntil(
+    cdp,
+    `Boolean(document.querySelector('[data-testid="system-input-channel-mode"]') && document.querySelector('[data-testid="system-low-latency-toggle"]') && document.querySelector('[data-testid="system-audio-latency-summary"]'))`,
+    'U02/U03 Sistema Audio controls'
+  );
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-system-audio.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  recordStep('unified_workflow_354_ui', { recordSourceGroups, sysAudio354, busCreated: 'VIENTOS' });
+
   // 5. Save project via ProjectsModal (IndexedDB + SQLite WAL)
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-home"]')?.click(); true;`);
   await waitUntil(cdp, `[...document.querySelectorAll('button')].some(b => b.textContent?.includes('Biblioteca de proyectos'))`, 'Biblioteca button');
@@ -680,7 +733,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.5.3');
+    setter.call(inp, 'E2E Electron 3.5.4');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -688,16 +741,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.3')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.4')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.3');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.4');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.3', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.4', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

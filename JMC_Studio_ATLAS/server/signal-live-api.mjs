@@ -101,6 +101,16 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
         return sendJson(res, 200, result);
       }
 
+      if (p === '/api/live/midi/route/delete' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, await engine.deleteMidiRoute(body.trackId));
+      }
+
+      if (p === '/api/live/buses' && req.method === 'POST') {
+        const body = await readJson(req, 64 * 1024);
+        return sendJson(res, 200, engine.setBuses(body.buses ?? []));
+      }
+
       if (p === '/api/live/midi/event' && req.method === 'POST') {
         const body = await readJson(req, 256 * 1024);
         const events = Array.isArray(body.events) ? body.events : [body];
@@ -126,6 +136,11 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
       if (p === '/api/live/midi/playback/set' && req.method === 'POST') {
         const body = await readJson(req, 4 * 1024 * 1024);
         return sendJson(res, 200, engine.setMidiClipPlayback(body.trackId, body));
+      }
+
+      if (p === '/api/live/midi/playback/start-all' && req.method === 'POST') {
+        const body = await readJson(req, 8 * 1024 * 1024);
+        return sendJson(res, 200, engine.startAllMidiClipPlayback(body.entries ?? []));
       }
 
       if (p === '/api/live/midi/playback/seek' && req.method === 'POST') {

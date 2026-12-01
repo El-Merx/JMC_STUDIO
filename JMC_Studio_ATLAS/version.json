@@ -1,0 +1,12 @@
+{
+  "version": "3.5.4",
+  "codename": "UNIFIED WORKFLOW & AUDIO INTEGRITY",
+  "releaseDate": "2026-12-01",
+  "highlights": [
+    "MIDI/VSTi multipista atómico con canal de salida y mapa de batería",
+    "Monitoreo vocal mono centrado y modo baja latencia ASIO/WASAPI",
+    "Grabación A/V con fuente digital interna VSTi sin loopback ni clic",
+    "Buses de grupo reales, JMC Browser Drag & Drop e Inspector en Estudio",
+    "Instalador gráfico comercial sin consola PowerShell y splash por tema"
+  ]
+}

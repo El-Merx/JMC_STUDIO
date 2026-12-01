@@ -85,8 +85,50 @@ export function createSignalLiveEngine() {
   const monitorSessions = new Map();
   // Active MIDI routes & persistent VSTi workers keyed by trackId
   const midiRoutes = new Map();
+  // U01: Per-track serialization locks so rapid syncs never spawn duplicate concurrent VSTi streams
+  const routeLocks = new Map();
+  // U08: Real group/submix buses keyed by busId (no accidental parallel Master double-summing)
+  const groupBuses = new Map();
+  // U04: Optional isolated per-track/master PCM taps for internal VSTi AV recording
+  const trackAudioTaps = new Map();
   // Registered MIDI ports (real + optional QA)
   const midiPorts = new Map();
+
+  // U01: Non-destructive outbound drum pitch presets (never mutates original MIDI clip)
+  const DRUM_MAP_PRESETS = {
+    none: null,
+    gm: null,
+    ezdrummer: {
+      35: 36, // Acoustic Bass Drum -> Kick
+      37: 37, // Sidestick
+      38: 38, // Snare
+      40: 38, // Electric Snare -> Snare Center
+      42: 42, // Closed Hi-Hat
+      44: 44, // Pedal Hi-Hat
+      46: 46, // Open Hi-Hat
+      41: 41, // Low Floor Tom
+      43: 43, // High Floor Tom
+      45: 45, // Low Tom
+      47: 47, // Low-Mid Tom
+      48: 48, // Hi-Mid Tom
+      49: 49, // Crash 1
+      51: 51, // Ride 1
+      52: 52, // China
+      53: 53, // Ride Bell
+      55: 55, // Splash
+      57: 57, // Crash 2
+    },
+  };
+
+  function mapOutboundPitch(route, rawPitch) {
+    const p = Math.max(0, Math.min(127, Math.round(Number(rawPitch) || 0)));
+    if (route.drumMapOverrides && route.drumMapOverrides[p] != null) {
+      return Math.max(0, Math.min(127, Math.round(Number(route.drumMapOverrides[p]))));
+    }
+    const preset = DRUM_MAP_PRESETS[route.drumMap || 'none'];
+    if (preset && preset[p] != null) return preset[p];
+    return p;
+  }
 
   let monitorMuted = false;
   let monitorGain = 1.0;
@@ -485,11 +527,30 @@ export function createSignalLiveEngine() {
     return { ok: true, deviceId, connected: true };
   }
 
-  async function configureMidiRoute({
+  async function configureMidiRoute(opts) {
+    const key = String(opts.trackId);
+    const prevLock = routeLocks.get(key) || Promise.resolve();
+    const run = prevLock
+      .catch(() => {})
+      .then(() => configureMidiRouteLocked(opts));
+    routeLocks.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (routeLocks.get(key) === run) routeLocks.delete(key);
+    }
+  }
+
+  async function configureMidiRouteLocked({
     trackId,
     deviceId = 'all',
     channel = 0, // 0 = Omni, 1..16
-    vstiPluginPath = null,
+    outputChannel, // undefined = keep prev; 0 = preserve original SMF channel, 1..16 = explicit remap
+    outputBusMask, // undefined = keep prev; bitmask of enabled VST3 output buses (default 1 = main stereo bus 0)
+    drumMap, // undefined = keep prev; 'none' | 'gm' | 'ezdrummer' | 'custom'
+    drumMapOverrides, // optional { [srcPitch]: dstPitch }
+    busId, // undefined = keep prev; 'master' or MixBusConfig.id
+    vstiPluginPath = undefined,
     vstiClassIndex = 0,
     sampleRate = realtimeSampleRate || 48000,
     blockSize = realtimeBlockSize || 256,
@@ -501,12 +562,13 @@ export function createSignalLiveEngine() {
     let stream = prev?.stream ?? null;
     const effSr = Number(sampleRate) || realtimeSampleRate || 48000;
     const effBlock = Number(blockSize) || realtimeBlockSize || 256;
+    const effPath = vstiPluginPath !== undefined ? vstiPluginPath : (prev?.vstiPluginPath ?? null);
 
     const needsNewStream =
-      Boolean(vstiPluginPath) &&
+      Boolean(effPath) &&
       (!stream ||
         stream.faulted ||
-        prev?.vstiPluginPath !== vstiPluginPath ||
+        prev?.vstiPluginPath !== effPath ||
         prev?.vstiClassIndex !== vstiClassIndex ||
         prev?.sampleRate !== effSr ||
         prev?.blockSize !== effBlock);
@@ -514,7 +576,7 @@ export function createSignalLiveEngine() {
     if (needsNewStream) {
       // S04: Open and validate replacement stream BEFORE closing previous stream (preserves state on failure)
       const nextStream = await openPluginStream({
-        pluginPath: vstiPluginPath,
+        pluginPath: effPath,
         classIndex: vstiClassIndex,
         sampleRate: effSr,
         block: effBlock,
@@ -531,12 +593,25 @@ export function createSignalLiveEngine() {
       stream = null;
     }
 
+    const effOutputBusMask =
+      outputBusMask !== undefined
+        ? ((Number(outputBusMask) >>> 0) || 1)
+        : (prev?.outputBusMask ?? 1);
+    if (stream && typeof stream.setOutputBusMask === 'function') {
+      stream.setOutputBusMask(effOutputBusMask);
+    }
+
+    const effOutputChannel =
+      outputChannel !== undefined
+        ? Math.max(0, Math.min(16, Math.round(Number(outputChannel) || 0)))
+        : (prev?.outputChannel ?? 0);
+
     const route = {
       trackId,
       deviceId: String(deviceId || 'all'),
       channel: Number(channel) || 0,
-      vstiPluginPath: vstiPluginPath !== undefined ? vstiPluginPath : (prev?.vstiPluginPath ?? null),
-      vstiPluginName: vstiPluginPath ? path.basename(vstiPluginPath) : (vstiPluginPath === null ? null : (prev?.vstiPluginName ?? null)),
+      vstiPluginPath: effPath,
+      vstiPluginName: effPath ? path.basename(effPath) : null,
       vstiClassIndex,
       sampleRate: effSr,
       blockSize: effBlock,
@@ -546,12 +621,18 @@ export function createSignalLiveEngine() {
       pan: prev?.pan ?? 0.0,
       muted: prev?.muted ?? false,
       solo: prev?.solo ?? false,
+      busId: busId !== undefined ? String(busId || 'master') : (prev?.busId ?? 'master'),
+      midiInCount: prev?.midiInCount ?? 0,
       eventsDelivered: prev?.eventsDelivered ?? 0,
+      eventsSentToVsti: prev?.eventsSentToVsti ?? 0,
       lastPeak: prev?.lastPeak ?? 0,
       lastRms: prev?.lastRms ?? 0,
       tailActive: prev?.tailActive ?? false,
       tailSilentBlocks: prev?.tailSilentBlocks ?? 0,
-      outputChannel: prev?.outputChannel ?? 0, // 0 = preserve source channel (0..15), 1..16 = explicit remap
+      outputChannel: effOutputChannel, // 0 = preserve source channel (0..15), 1..16 = explicit remap
+      outputBusMask: effOutputBusMask,
+      drumMap: drumMap !== undefined ? String(drumMap || 'none') : (prev?.drumMap ?? 'none'),
+      drumMapOverrides: drumMapOverrides !== undefined ? (drumMapOverrides || null) : (prev?.drumMapOverrides ?? null),
       stream,
       pendingEvents: prev?.pendingEvents ?? [],
       activeNotes: prev?.activeNotes ?? new Map(), // `${deviceId}:${ch}:${pitch}` -> { pitch, startSec, velocity, channel, deviceId }
@@ -573,6 +654,11 @@ export function createSignalLiveEngine() {
       trackId,
       deviceId: route.deviceId,
       channel: route.channel,
+      outputChannel: route.outputChannel,
+      outputBusMask: route.outputBusMask,
+      outputBusCount: route.stream?.outputBusCount ?? 1,
+      drumMap: route.drumMap,
+      busId: route.busId,
       sampleRate: route.sampleRate,
       blockSize: route.blockSize,
       hasVstiStream: Boolean(route.stream),
@@ -580,6 +666,61 @@ export function createSignalLiveEngine() {
       armed: route.armed,
       monitorMode: route.monitorMode,
     };
+  }
+
+  async function deleteMidiRoute(trackId) {
+    const key = String(trackId);
+    const prevLock = routeLocks.get(key) || Promise.resolve();
+    const run = prevLock
+      .catch(() => {})
+      .then(async () => {
+        const route = midiRoutes.get(key);
+        if (!route) return { ok: true, deleted: false, trackId };
+        route.playbackPlaying = false;
+        releasePlaybackNotes(route);
+        midiRoutes.delete(key);
+        if (route.stream) {
+          try { await route.stream.close(); } catch { /* ignore */ }
+        }
+        return { ok: true, deleted: true, trackId };
+      });
+    routeLocks.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (routeLocks.get(key) === run) routeLocks.delete(key);
+    }
+  }
+
+  function setBuses(busList = []) {
+    const nextIds = new Set();
+    const validList = Array.isArray(busList) ? busList : [];
+    for (const b of validList) {
+      if (!b || !b.id || b.id === 'master') continue;
+      const id = String(b.id);
+      nextIds.add(id);
+      const prev = groupBuses.get(id);
+      groupBuses.set(id, {
+        id,
+        name: String(b.name || id),
+        gain: Number.isFinite(Number(b.gain)) ? Math.max(0, Math.min(4, Number(b.gain))) : (prev?.gain ?? 1.0),
+        pan: Number.isFinite(Number(b.pan)) ? Math.max(-1, Math.min(1, Number(b.pan))) : (prev?.pan ?? 0.0),
+        muted: typeof b.muted === 'boolean' ? b.muted : (prev?.muted ?? false),
+        solo: typeof b.solo === 'boolean' ? b.solo : (prev?.solo ?? false),
+        lastPeak: prev?.lastPeak ?? 0,
+        lastRms: prev?.lastRms ?? 0,
+      });
+    }
+    for (const existingId of [...groupBuses.keys()]) {
+      if (!nextIds.has(existingId)) {
+        groupBuses.delete(existingId);
+        // Reassign any tracks pointing to deleted bus safely back to 'master'
+        for (const r of midiRoutes.values()) {
+          if (r.busId === existingId) r.busId = 'master';
+        }
+      }
+    }
+    return { ok: true, busCount: groupBuses.size };
   }
 
   function finalizeRecordedNote(route, active, endSec) {
@@ -688,6 +829,31 @@ export function createSignalLiveEngine() {
     };
   }
 
+  /**
+   * U01: Atomically arm and start multiple MIDI tracks on the exact same sample cursor (zero HTTP stagger).
+   */
+  function startAllMidiClipPlayback(entries = []) {
+    const started = [];
+    const skipped = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      const key = String(entry.trackId);
+      const route = midiRoutes.get(key);
+      if (!route || !route.stream || route.stream.faulted) {
+        skipped.push({ trackId: entry.trackId, reason: !route ? 'no_route' : 'no_vsti_stream' });
+        continue;
+      }
+      setMidiClipPlayback(entry.trackId, {
+        clip: entry.clip,
+        startSec: entry.startSec ?? 0,
+        playing: true,
+        loopStartSec: entry.loopStartSec ?? null,
+        loopEndSec: entry.loopEndSec ?? null,
+      });
+      started.push(entry.trackId);
+    }
+    return { ok: true, started, skipped };
+  }
+
   function seekMidiClipPlayback(trackId, targetSec = 0) {
     const route = midiRoutes.get(String(trackId));
     if (!route) throw new Error(`No existe ruta MIDI configurada para pista ${trackId}.`);
@@ -740,6 +906,7 @@ export function createSignalLiveEngine() {
       }
       matchedTracks.push(route.trackId);
       midiEventsDelivered++;
+      route.midiInCount++;
       route.eventsDelivered++;
 
       const ch = Number(ev.channel ?? 0);
@@ -794,7 +961,8 @@ export function createSignalLiveEngine() {
 
   /**
    * Render the next realtime audio block from a track's persistent VSTi worker,
-   * draining queued MIDI events with exact sampleOffset, preserved MIDI channel (0..15), and optional live parameter changes.
+   * draining queued MIDI events with exact sampleOffset, preserved/remapped MIDI channel (0..15),
+   * non-destructive drumMap pitch mapping, and optional live parameter changes.
    */
   async function renderMidiRouteBlock(trackId, frames = 256, { params } = {}) {
     const route = midiRoutes.get(String(trackId));
@@ -806,16 +974,18 @@ export function createSignalLiveEngine() {
       if (kind !== 2) {
         const srcCh = Number.isFinite(Number(e.channel)) ? (Number(e.channel) & 0x0f) : 0;
         const effCh = route.outputChannel > 0 ? ((route.outputChannel - 1) & 0x0f) : srcCh;
-        packedPitch = (effCh << 8) | (Number(e.pitch) & 0x7f);
+        const mappedPitch = mapOutboundPitch(route, e.pitch);
+        packedPitch = (effCh << 8) | (mappedPitch & 0x7f);
       }
       return {
         offset: e.sampleOffset ?? 0,
         kind,
-        on: e.type === 'noteOn',
+        on: e.type === 'noteOn' && (e.velocity ?? 0.8) > 0,
         pitch: packedPitch,
         velocity: e.velocity ?? 0.8,
       };
     });
+    route.eventsSentToVsti = (route.eventsSentToVsti || 0) + events.length;
     const silent = new Float32Array(frames);
     const t0 = performance.now();
     const res = await route.stream.process(silent, silent, { events, params: params || undefined });
@@ -849,7 +1019,7 @@ export function createSignalLiveEngine() {
   }
 
   /**
-   * Advance a track's editable MIDI clip sequencer by one audio block and render directly through its persistent VSTi (MIDI-05/MIDI-06/F03).
+   * Advance a track's editable MIDI clip sequencer by one audio block and render directly through its persistent VSTi (MIDI-05/MIDI-06/F03/U01).
    */
   async function advanceMidiPlaybackBlock(trackId, frames = 256, { params } = {}) {
     const route = midiRoutes.get(String(trackId));
@@ -896,6 +1066,12 @@ export function createSignalLiveEngine() {
           const ch = Number(n.channel ?? 0) & 0x0f;
           const pitch = Math.max(0, Math.min(127, Math.round(n.pitch)));
           const endSec = n.startSec + Math.max(0.015, n.durationSec);
+          const pk = `${ch}:${pitch}`;
+          // U01: Cleanly release overlapping same-pitch note before re-triggering
+          if (route.playbackActivePitches.has(pk)) {
+            route.pendingEvents.push({ type: 'noteOff', channel: ch, pitch, velocity: 0, sampleOffset: off });
+            route.playbackActivePitches.delete(pk);
+          }
           route.pendingEvents.push({ type: 'noteOn', channel: ch, pitch, velocity: velNorm, sampleOffset: off });
           route.eventsDelivered++;
           route.tailActive = true;
@@ -904,7 +1080,7 @@ export function createSignalLiveEngine() {
             const offEnd = Math.min(frames - 1, Math.max(off + 1, Math.round((endSec - t0) * sr)));
             route.pendingEvents.push({ type: 'noteOff', channel: ch, pitch, velocity: 0, sampleOffset: offEnd });
           } else {
-            route.playbackActivePitches.set(`${ch}:${pitch}`, { pitch, channel: ch, endSec });
+            route.playbackActivePitches.set(pk, { pitch, channel: ch, endSec });
           }
         }
       }
@@ -959,7 +1135,7 @@ export function createSignalLiveEngine() {
     return { ok: true, clips };
   }
 
-  function updateTrackMix(trackId, { gain, pan, muted, solo, monitorMode, armed } = {}) {
+  function updateTrackMix(trackId, { gain, pan, muted, solo, monitorMode, armed, busId, outputChannel, drumMap, outputBusMask } = {}) {
     const route = midiRoutes.get(String(trackId));
     if (!route) return { ok: false, message: `Ruta MIDI ${trackId} no encontrada.` };
     if (Number.isFinite(Number(gain))) route.gain = Math.max(0, Math.min(4, Number(gain)));
@@ -968,7 +1144,38 @@ export function createSignalLiveEngine() {
     if (typeof solo === 'boolean') route.solo = solo;
     if (typeof monitorMode === 'string') route.monitorMode = monitorMode;
     if (typeof armed === 'boolean') route.armed = armed;
-    return { ok: true, trackId, gain: route.gain, pan: route.pan, muted: route.muted, solo: route.solo, monitorMode: route.monitorMode };
+    if (typeof busId === 'string') route.busId = busId || 'master';
+    if (outputChannel !== undefined) route.outputChannel = Math.max(0, Math.min(16, Math.round(Number(outputChannel) || 0)));
+    if (typeof drumMap === 'string') route.drumMap = drumMap || 'none';
+    if (outputBusMask !== undefined) {
+      route.outputBusMask = (Number(outputBusMask) >>> 0) || 1;
+      route.stream?.setOutputBusMask?.(route.outputBusMask);
+    }
+    return {
+      ok: true,
+      trackId,
+      gain: route.gain,
+      pan: route.pan,
+      muted: route.muted,
+      solo: route.solo,
+      monitorMode: route.monitorMode,
+      busId: route.busId,
+      outputChannel: route.outputChannel,
+      drumMap: route.drumMap,
+      outputBusMask: route.outputBusMask,
+    };
+  }
+
+  function registerTrackAudioTap(sourceKey, fn) {
+    const key = String(sourceKey);
+    if (!trackAudioTaps.has(key)) trackAudioTaps.set(key, new Set());
+    trackAudioTaps.get(key).add(fn);
+    return () => {
+      const set = trackAudioTaps.get(key);
+      if (!set) return;
+      set.delete(fn);
+      if (set.size === 0) trackAudioTaps.delete(key);
+    };
   }
 
   function setMasterMix({ gain, muted } = {}) {
@@ -998,7 +1205,8 @@ export function createSignalLiveEngine() {
 
   /**
    * Render ONE stereo Float32 master block across ALL active realtime VSTi routes (concurrently via Promise.allSettled),
-   * active live vocal/audio monitor sessions (S10), optional built-in diagnostic synth, and optional safe -18 dBFS test tone.
+   * real group/submix buses (U08, zero accidental parallel Master summing), active live vocal/audio monitor sessions (S10),
+   * optional built-in diagnostic synth, and optional safe -18 dBFS test tone.
    * Measures pre-clip peaks & clipped sample count BEFORE soft limiting, applies Master gain ONCE,
    * and dispatches interleaved Float32 PCM + sequence metadata to all registered output sinks.
    */
@@ -1009,9 +1217,17 @@ export function createSignalLiveEngine() {
     mixL.fill(0);
     mixR.fill(0);
     const sr = realtimeSampleRate || 48000;
+    const anyBusSolo = [...groupBuses.values()].some((b) => b.solo);
     const anySolo =
+      anyBusSolo ||
       [...midiRoutes.values()].some((r) => r.solo) ||
       [...monitorSessions.values()].some((s) => s.solo);
+
+    // U08: Per-block bus accumulators (only allocated for existing group buses)
+    const busAccum = new Map();
+    for (const b of groupBuses.values()) {
+      busAccum.set(b.id, { L: new Float32Array(frames), R: new Float32Array(frames), bus: b });
+    }
 
     // S02: Execute independent VSTi routes CONCURRENTLY with per-route fault isolation
     const activeMidiRoutes = [];
@@ -1055,19 +1271,35 @@ export function createSignalLiveEngine() {
           continue;
         }
         const block = settled.value;
-        const audible = anySolo ? route.solo : (!route.muted || route.monitorMode === 'on');
+        const targetBus = route.busId && route.busId !== 'master' ? busAccum.get(route.busId) : null;
+        // If a track belongs to a soloed group bus, allow it through the bus even if the track itself isn't soloed
+        const busIsSoloed = Boolean(targetBus?.bus.solo);
+        const audible = anySolo
+          ? (route.solo || (busIsSoloed && !route.muted))
+          : (!route.muted || route.monitorMode === 'on');
         const chGain = audible ? route.gain : 0;
         const panAngle = ((route.pan + 1) * Math.PI) / 4;
         const gL = chGain * Math.cos(panAngle);
         const gR = chGain * Math.sin(panAngle);
+
+        // U04: Feed isolated pre-fader / post-fader per-track audio taps if registered
+        const taps = trackAudioTaps.get(String(route.trackId));
+        if (taps && taps.size > 0) {
+          for (const fn of taps) {
+            try { fn({ trackId: route.trackId, preL: block.left, preR: block.right, gainL: gL, gainR: gR, frames, sampleRate: sr }); } catch { /* ignore */ }
+          }
+        }
+
+        const dstL = targetBus ? targetBus.L : mixL;
+        const dstR = targetBus ? targetBus.R : mixR;
 
         let pk = 0;
         let sumSq = 0;
         for (let i = 0; i < frames; i++) {
           const sl = Number.isFinite(block.left[i]) ? block.left[i] * gL : 0;
           const srVal = Number.isFinite(block.right[i]) ? block.right[i] * gR : 0;
-          mixL[i] += sl;
-          mixR[i] += srVal;
+          dstL[i] += sl;
+          dstR[i] += srVal;
           const a = Math.max(Math.abs(sl), Math.abs(srVal));
           if (a > pk) pk = a;
           sumSq += 0.5 * (sl * sl + srVal * srVal);
@@ -1075,6 +1307,28 @@ export function createSignalLiveEngine() {
         route.lastPeak = pk;
         route.lastRms = Math.sqrt(sumSq / frames);
       }
+    }
+
+    // U08: Sum real Group Buses into Master ONCE (zero accidental parallel Master path!)
+    for (const { L: bL, R: bR, bus } of busAccum.values()) {
+      const busAudible = anyBusSolo ? bus.solo : !bus.muted;
+      const bGain = busAudible ? bus.gain : 0;
+      const bPanAngle = ((bus.pan + 1) * Math.PI) / 4;
+      const bgL = bGain * Math.cos(bPanAngle);
+      const bgR = bGain * Math.sin(bPanAngle);
+      let bPk = 0;
+      let bSumSq = 0;
+      for (let i = 0; i < frames; i++) {
+        const sl = bL[i] * bgL;
+        const srVal = bR[i] * bgR;
+        mixL[i] += sl;
+        mixR[i] += srVal;
+        const a = Math.max(Math.abs(sl), Math.abs(srVal));
+        if (a > bPk) bPk = a;
+        bSumSq += 0.5 * (sl * sl + srVal * srVal);
+      }
+      bus.lastPeak = bPk;
+      bus.lastRms = Math.sqrt(bSumSq / frames);
     }
 
     // S10: Mix queued live vocal/audio monitor blocks through the same Master bus
@@ -1346,7 +1600,13 @@ export function createSignalLiveEngine() {
         tailActive: Boolean(r.tailActive),
         sustainDown: Boolean(r.sustainDown),
         outputChannel: r.outputChannel ?? 0,
+        outputBusMask: r.outputBusMask ?? 1,
+        outputBusCount: r.stream?.outputBusCount ?? 1,
+        drumMap: r.drumMap ?? 'none',
+        busId: r.busId ?? 'master',
+        midiInCount: r.midiInCount ?? 0,
         eventsDelivered: r.eventsDelivered,
+        eventsSentToVsti: r.eventsSentToVsti ?? 0,
         lastPeak: Number(r.lastPeak.toFixed(4)),
         lastRms: Number(r.lastRms.toFixed(4)),
         muted: r.muted,
@@ -1355,6 +1615,17 @@ export function createSignalLiveEngine() {
         diagnosis,
       };
     });
+
+    const buses = [...groupBuses.values()].map((b) => ({
+      id: b.id,
+      name: b.name,
+      gain: b.gain,
+      pan: b.pan,
+      muted: b.muted,
+      solo: b.solo,
+      lastPeak: Number(b.lastPeak.toFixed(4)),
+      lastRms: Number(b.lastRms.toFixed(4)),
+    }));
 
     const audioMonitorRoutes = [...monitorSessions.values()].map((s) => ({
       trackId: s.trackId,
@@ -1393,6 +1664,7 @@ export function createSignalLiveEngine() {
       lastEngineError,
       metrics: getMetrics(),
       routes,
+      buses,
       audioMonitorRoutes,
     };
   }
@@ -1418,6 +1690,7 @@ export function createSignalLiveEngine() {
   async function shutdown() {
     stopRealtimeOutput();
     outputSinks.clear();
+    trackAudioTaps.clear();
     diagVoices.clear();
     for (const key of [...monitorSessions.keys()]) await stopMonitorSession(key);
     for (const route of midiRoutes.values()) {
@@ -1426,6 +1699,7 @@ export function createSignalLiveEngine() {
       }
     }
     midiRoutes.clear();
+    groupBuses.clear();
   }
 
   return {
@@ -1443,6 +1717,9 @@ export function createSignalLiveEngine() {
     disconnectMidiPort,
     reconnectMidiPort,
     configureMidiRoute,
+    deleteMidiRoute,
+    setBuses,
+    registerTrackAudioTap,
     updateTrackMix,
     setMasterMix,
     setTransportContext,
@@ -1455,6 +1732,7 @@ export function createSignalLiveEngine() {
     addOutputSink,
     getSignalTrace,
     setMidiClipPlayback,
+    startAllMidiClipPlayback,
     seekMidiClipPlayback,
     stopMidiClipPlayback,
     advanceMidiPlaybackBlock,
@@ -1496,14 +1774,34 @@ export function createSignalLiveEngine() {
           trackId: r.trackId,
           deviceId: r.deviceId,
           channel: r.channel,
+          outputChannel: r.outputChannel ?? 0,
+          outputBusMask: r.outputBusMask ?? 1,
+          outputBusCount: r.stream?.outputBusCount ?? 1,
+          drumMap: r.drumMap ?? 'none',
+          busId: r.busId ?? 'master',
+          vstiPluginName: r.vstiPluginName,
           sampleRate: r.sampleRate,
           blockSize: r.blockSize,
           armed: r.armed,
           monitorMode: r.monitorMode,
           hasVstiStream: Boolean(r.stream && !r.stream.faulted),
           latencySamples: r.stream?.latencySamples ?? 0,
-          activeNoteCount: r.activeNotes.size,
+          activeNoteCount: r.activeNotes.size + r.playbackActivePitches.size,
+          midiInCount: r.midiInCount ?? 0,
+          eventsSentToVsti: r.eventsSentToVsti ?? 0,
+          lastPeak: Number(r.lastPeak.toFixed(4)),
+          lastRms: Number(r.lastRms.toFixed(4)),
           recording: r.recording,
+        })),
+        buses: [...groupBuses.values()].map((b) => ({
+          id: b.id,
+          name: b.name,
+          gain: b.gain,
+          pan: b.pan,
+          muted: b.muted,
+          solo: b.solo,
+          lastPeak: Number(b.lastPeak.toFixed(4)),
+          lastRms: Number(b.lastRms.toFixed(4)),
         })),
       };
     },

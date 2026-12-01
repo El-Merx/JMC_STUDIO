@@ -138,7 +138,26 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.5.3',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.5.4',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/system/preferences'){
+  const prefDir=process.env.JMC_USER_BASE||path.join(process.env.LOCALAPPDATA||process.env.HOME||os.tmpdir(),'JMCStudioAtlas');
+  const prefFile=path.join(prefDir,'ui-prefs.json');
+  if(req.method==='GET'){
+   try{return json(res,200,{ok:true,...JSON.parse(fs.readFileSync(prefFile,'utf8'))});}catch{return json(res,200,{ok:true,theme:'atlas'});}
+  }
+  if(req.method==='POST'){
+   let raw='';for await(const c of req){raw+=c;if(raw.length>8192)break;}
+   try{
+    const body=raw?JSON.parse(raw):{};
+    let prev={};try{prev=JSON.parse(fs.readFileSync(prefFile,'utf8'));}catch{}
+    const next={...prev};
+    if(typeof body.theme==='string'&&/^[a-z0-9-]{2,24}$/.test(body.theme))next.theme=body.theme;
+    fs.mkdirSync(prefDir,{recursive:true});
+    fs.writeFileSync(prefFile,JSON.stringify(next,null,2),'utf8');
+    return json(res,200,{ok:true,...next});
+   }catch{return json(res,400,{ok:false,message:'Preferencias inválidas.'});}
+  }
+ }
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
