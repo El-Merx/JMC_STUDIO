@@ -2924,7 +2924,7 @@ export default function App() {
             const vsti = sel.vstiPlugin
               ? {
                   instanceId: `vsti-${trId}-${nowTs}`,
-                  pluginUid: sel.vstiPlugin.uid,
+                  pluginUid: `${sel.vstiPlugin.path}#${sel.vstiPlugin.index ?? 0}`,
                   pluginName: sel.vstiPlugin.name,
                   pluginPath: sel.vstiPlugin.path,
                   vendor: sel.vstiPlugin.vendor,
@@ -2988,31 +2988,8 @@ export default function App() {
               followReferenceTempo: hasMetricMap,
             });
           }
-          for (let i = 0; i < additions.length; i++) {
-            const tr = additions[i];
-            const classIndex = selections[i]?.vstiPlugin?.index ?? 0;
-            fetch('/api/live/midi/route', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
-              body: JSON.stringify({
-                trackId: tr.id,
-                deviceId: 'all',
-                channel: 0,
-                vstiPluginPath: tr.mix.vstiInstrument?.pluginPath ?? null,
-                vstiClassIndex: classIndex,
-                armed: true,
-                monitorMode: 'auto',
-              }),
-            })
-              .then(() =>
-                fetch('/api/live/midi/playback/set', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
-                  body: JSON.stringify({ trackId: tr.id, clip: tr.midiClip, startSec: 0, playing: false }),
-                })
-              )
-              .catch(() => {});
-          }
+          // The shared track effect owns live routes. Do not arm every imported instrument or race playback initialization.
+          setArmedMidiTrackId(current => current ?? additions[0]?.id ?? null);
           const msg = `MIDI nativo "${parsed.fileName}" importado: ${additions.length} pista(s) musical(es) (${parsed.activeLaneCount} carriles internos · ${parsed.grid.bpm.toFixed(1)} BPM · PPQ ${parsed.ppq}).`;
           setBannerNotice(msg);
           return msg;
