@@ -234,45 +234,51 @@ body:has(.jmc-app[data-theme="flagship-gold"]) {
   border: 1px solid var(--accent-border, rgba(46, 230, 197, 0.35));
 }
 
-/* Segmented Pill Navigation (7 Workspaces) */
-.flagship-pill-group {
-  display: inline-flex;
+/* Segmented Pill Navigation (7 Workspaces — Single Row at 1366x768) */
+.jmc-app.flagship-shell .flagship-pill-group,
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group {
+  display: inline-flex !important;
+  flex-wrap: nowrap !important;
   align-items: center;
   gap: 2px;
   padding: 3px;
   background: rgba(5, 7, 11, 0.78);
   border: 1px solid var(--border, var(--jmc-border));
-  border-radius: 999px;
+  border-radius: 999px !important;
   flex: 0 1 auto;
   overflow-x: auto;
   scrollbar-width: none;
 }
 .flagship-pill-group::-webkit-scrollbar { display: none; }
 
-.flagship-pill-group button {
-  border: none;
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button {
+  border: none !important;
   background: transparent;
   color: var(--muted, var(--jmc-muted));
   font-weight: 600;
-  font-size: 12px;
-  padding: 5px 10px;
-  border-radius: 999px;
+  font-size: 11.5px;
+  padding: 4px 8px !important;
+  border-radius: 999px !important;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 0.14s, color 0.14s;
 }
-.flagship-pill-group button:hover:not(:disabled) {
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button::after {
+  display: none !important;
+  content: none !important;
+}
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button:hover:not(:disabled) {
   color: var(--text, var(--jmc-text));
   background: rgba(255, 255, 255, 0.06);
 }
-.flagship-pill-group button:disabled {
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button:disabled {
   opacity: 0.38;
   cursor: not-allowed;
 }
-.flagship-pill-group button.on,
-.flagship-pill-group button[aria-pressed="true"] {
-  background: var(--accent-dim, rgba(46, 230, 197, 0.14));
-  color: var(--accent, var(--jmc-accent));
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button.on,
+.jmc-app.flagship-shell .jmc-workspace-tabs.flagship-pill-group button[aria-pressed="true"] {
+  background: var(--accent-dim, rgba(46, 230, 197, 0.14)) !important;
+  color: var(--accent, var(--jmc-accent)) !important;
   box-shadow: inset 0 0 0 1px var(--accent-border, rgba(46, 230, 197, 0.42));
 }
 

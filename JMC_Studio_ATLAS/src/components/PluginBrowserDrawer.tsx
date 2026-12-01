@@ -338,6 +338,7 @@ export function PluginBrowserDrawer({
                   {!embedded && (
                     <button
                       type="button"
+                      data-testid={`plugin-insert-vst-${v.name}`}
                       disabled={locked}
                       onClick={() => {
                         pushRecent(v.uid);
@@ -360,6 +361,7 @@ export function PluginBrowserDrawer({
                 {!embedded && (
                   <button
                     type="button"
+                    data-testid={`plugin-insert-dsp-${d.type}`}
                     disabled={locked}
                     onClick={() => {
                       pushRecent(`dsp:${d.type}`);
