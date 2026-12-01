@@ -25,7 +25,7 @@ export function createNativeWorkspace(engine,owner,{openSession=openNativeSignal
           if(current!==entry||entry.closing)return;
           lastError=result.error||'Native device closed unexpectedly';
           entry.recorder?.interrupt(lastError);
-          void stop().catch(e=>{lastError=e.message;});
+          void stop({force:true}).catch(e=>{lastError=e.message;});
         });
         return status();
       }catch(e){lastError=e.message;lease.release();if(current===entry)current=null;throw e;}
