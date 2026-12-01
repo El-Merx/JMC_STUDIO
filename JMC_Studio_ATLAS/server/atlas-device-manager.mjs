@@ -17,7 +17,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { signalBinaryPath, signalDevices } from './signal-core.mjs';
+import { signalEnginePath, signalDevices } from './signal-core.mjs';
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -265,7 +265,9 @@ export function createAtlasDeviceManager(opts = {}) {
     closing = true;
     try {
       if (current.exitCode === null) {
-        try { current.stdin.write('{"cmd":"stop"}\n'); } catch { /* ignore */ }
+        if (current.stdin && current.stdin.writable && !current.stdin.destroyed) {
+          try { current.stdin.write('{"cmd":"stop"}\n', () => {}); } catch { /* ignore */ }
+        }
         await new Promise((resolve) => {
           let settled = false;
           const finish = () => { if (!settled) { settled = true; resolve(); } };
@@ -369,7 +371,7 @@ export function createAtlasDeviceManager(opts = {}) {
         return { ok: true, status: getStatus() };
       }
 
-      const bin = signalBinaryPath();
+      const bin = signalEnginePath();
       if (!bin) {
         state = 'error';
         lastError = 'jmc-signal-engine no está compilado en esta instalación.';
@@ -400,6 +402,7 @@ export function createAtlasDeviceManager(opts = {}) {
         windowsHide: true,
         env: { ...process.env, JMC_DESKTOP_TOKEN: '' },
       });
+      child.stdin?.on('error', () => {});
       proc = child;
 
       const startResult = await new Promise((resolve) => {
@@ -603,9 +606,9 @@ export function createAtlasDeviceManager(opts = {}) {
     };
   }
 
-  function buildDiagnosticReport(extraSources = {}) {
+  async function buildDiagnosticReport(extraSources = {}) {
     let devicesSnapshot = null;
-    try { devicesSnapshot = signalDevices(); } catch { devicesSnapshot = { ok: false }; }
+    try { devicesSnapshot = await signalDevices(); } catch { devicesSnapshot = { ok: false }; }
     const status = getStatus();
     return {
       generatedAt: new Date().toISOString(),
@@ -660,7 +663,7 @@ export function createAtlasDeviceManager(opts = {}) {
         return sendJson(res, result.ok ? 200 : 422, result);
       }
       if (p === '/api/audio/diagnostics/export' && req.method === 'GET') {
-        const report = buildDiagnosticReport(extraSources);
+        const report = await buildDiagnosticReport(extraSources);
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',

@@ -1,7 +1,7 @@
 'use strict';
 const {app,BrowserWindow,session,dialog,Menu}=require('electron');
 // BUG-004: WebMIDI input is not a Chromium user gesture; allow immediate audio output for live VSTi monitoring on launch.
-app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
+app.commandLine?.appendSwitch('autoplay-policy','no-user-gesture-required');
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),{spawn}=require('node:child_process');
 const {randomBytes}=require('node:crypto');
 const token=randomBytes(32).toString('hex');

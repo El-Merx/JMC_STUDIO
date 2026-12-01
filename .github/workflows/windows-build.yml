@@ -2,7 +2,7 @@ name: ATLAS 3.5.4.1 Windows x64 consolidated engineering
 on:
   workflow_dispatch:
   push:
-    branches: [main, 'engineering/**']
+    branches: [main, 'engineering/**', 'refactor/**']
   pull_request:
 permissions:
   contents: read

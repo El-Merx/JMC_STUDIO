@@ -23,7 +23,7 @@ class LiveVstOutputProcessor extends AudioWorkletProcessor {
     this.readIdx = 0;
     this.writeIdx = 0;
     this.available = 0;
-    this.targetFrames = 256; // Low-latency preroll watermark (clamped 64..4096)
+    this.targetFrames = 512; // Default preroll watermark (immediately configured down to 64..256 by midiLiveService)
     this.muted = false;      // Muted automatically when native ASIO/WASAPI duplex renders master output
     this.primed = false;
     this.underruns = 0;

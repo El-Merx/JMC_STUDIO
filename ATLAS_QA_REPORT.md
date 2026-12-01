@@ -1,0 +1,50 @@
+# ATLAS QA REPORT — UNIFIED CORE RECONSTRUCTION
+
+> Rama: `refactor/atlas-unified-core`  
+> Fecha: 2026-12-01  
+> Decisión actual de liberación: **NO-GO PARA PRODUCCIÓN** (hasta completar validación física en Windows con Behringer UMC1820, M-Vave SMK25, Toontrack EZdrummer/EZbass y firma Authenticode comercial).
+
+## 1. Resumen Ejecutivo de Validación
+
+| Capa de Validación | Entorno | Estado | Alcance Real Verificado |
+|---|---|---|---|
+| Compilación C++17 (`jmc-signal-engine` + `jmc-vst3-host` + bundles VST3) | Linux x64 (`g++` / CMake) | `PASS` | Binarios compilados y ejecutados en tests reales |
+| Compilación cruzada C++17 Win64 (`win_audio.cpp` ASIO/WASAPI + `host_gui_win32.cpp`) | MinGW-w64 `x86_64-w64-mingw32-g++` | `PASS` | Enlace completo Win64 verificado (`jmc-signal-engine.exe` 2.9 MB, `win_audio.cpp` cero errores/warnings) |
+| TypeScript (`tsc --noEmit`) + Bundle Vite producción | Linux x64 Node 22 | `PASS` | 0 errores TS, bundle limpio |
+| Suite de regresión integral (`npm run test` + `unified-core-reconstruction.test.mjs` + `unified-workflow-354.test.mjs`) | Linux x64 Node 22 | `PASS` | 100 % verde, 0 fallos, 0 omitidas + build determinístico bit-a-bit (`verify:build`) |
+| Go core + Instalador `constructor_setup` (`go test -tags test`) | Linux x64 Go 1.23 | `PASS` | `ok jmc/constructorsetup`, `ok jmc/nativecore` |
+| CI Consolidado Windows x64 (`windows-build.yml`) | GitHub Actions `windows-latest` | `IN_PROGRESS` (ejecutándose tras push) | Compilación MSVC/C++/Go/Electron E2E/Instalador interactivo 3.5.4.1 |
+| Hardware físico Windows (UMC1820 ASIO/WASAPI + SMK25 + EZdrummer + EZbass + Loopback) | PC físico del propietario | `BLOCKED` | No existe hardware físico ni licencias Toontrack en VM/CI; protocolo en `ATLAS_HARDWARE_VALIDATION.md` |
+
+## 2. Evidencia de Pruebas Automatizadas Reales (`tests/unified-core-reconstruction.test.mjs`)
+
+1. **BUG-001 (Persistencia + Device Manager):**
+   - `loadHardware()` persiste y restaura íntegros `audioDriverBackend`, `nativeAudioDeviceId`, `nativeOutputDeviceId`, `sampleRatePreferred`, `bufferSizeSamples`, `nativeFormat`, `nativeArmedChannels`, `lowLatencyMode`, `hardwareDirectMonitor`, `mainOutputPairLeft`, `mainOutputPairRight`.
+   - `AtlasDeviceManager` abre `jmc-signal-engine duplex` real a `64 smp`, conecta puente TCP `JMCP` (`pcmBridgeConnected: true`), reconfigura limpiamente a `128 smp`, exporta el informe diagnóstico completo y rechaza explícitamente backends no disponibles (`asio` en Linux) con `state: 'error'`, `nativeActive: false`, `openedDevice: ''` y cero fallback silencioso.
+2. **BUG-002 (Full-Duplex + 64 smp + Loopback):**
+   - `jmc-signal-engine duplex --synthetic-loopback-delay 256` medido por `LoopbackCalibrator` en C++17 arrojó exactamente `256` muestras (`5.33 ms @ 48 kHz`).
+   - Eliminada la cola artificial `Math.max(512, blockSize * 3)` en `midiLiveService.ts`.
+3. **BUG-003 (Mono-to-Stereo Equal-Power Pan Law — Casos A–H):**
+   - Caso A (Mono In 1, Pan 0.0): WAV real de `jmc-signal-engine duplex` confirmó `|rmsL - rmsR| / rmsL < 1%` y ambos canales audibles (> 0.2 RMS).
+   - Caso B/C (Pan -1.0 / +1.0): aislamiento completo L/R (< 0.001 en canal opuesto).
+   - Caso D (Estéreo verdadero): cero sangrado entre L y R.
+   - Caso E (Grabación simultánea): WAV grabado en disco = **1 canal mono real** mientras el monitoreo sale estéreo centrado.
+   - Caso F/G (Mute y Solo): silencio exacto `0.0000`.
+   - Caso H (`StudioAudioEngine.setInputRoute`): preserva `mono_left` / `mono_right` / `mono_sum`.
+4. **BUG-004 (Instrumentos Virtuales en Vivo + Mute Estricto):**
+   - `JMC_Reference_PolySynth.vst3` con transporte detenido (`playing: false`) genera audio inmediato tanto en `monitorMode='on'` como en `monitorMode='auto'` con pista seleccionada (`setSelectedTrack`).
+   - `muted: true` silencia estrictamente el monitoreo (`masterPeak === 0`) incluso con `monitorMode='on'`.
+   - Monitoreo vocal + VSTi simultáneos suman limpiamente en Master.
+   - `desktop/main.cjs` incluye `--autoplay-policy=no-user-gesture-required`.
+5. **BUG-005 (Host VST3 Comercial):**
+   - Recarga viva de estado `0xFFFFFFFC` verificada en stream persistente real de `JMC_Reference_ChannelFX.vst3` (`0 dB` → `-12 dB`, ratio medido `~0.251` sin reiniciar proceso).
+   - `HostApp` implementa `Steinberg::Vst::IPlugInterfaceSupport`; `ProcessContext` entrega `kSystemTimeValid` + `kContTimeValid` + `systemTime` + `continousTimeSamples`; `activateBus` tolera `kResultFalse` en buses auxiliares multi-out.
+   - Validación física con binarios comerciales Toontrack EZdrummer / EZbass clasificada honestamente como **`BLOCKED`**.
+6. **BUG-006 (Menú de Pista del Mezclador):**
+   - `MixerPanel.tsx` renderiza `track-context-menu-${track.id}` mediante `ReactDOM.createPortal(..., document.body)` con `position: fixed`, `zIndex: 9999`, clamping al viewport y navegación `Escape`/`ArrowDown`/`ArrowUp`.
+
+## 3. Riesgos Residuales y Condiciones para Cambiar a GO
+
+1. Ejecutar las 6 pruebas físicas en `ATLAS_HARDWARE_VALIDATION.md` sobre Windows 10/11 con Behringer UMC1820 + M-Vave SMK25 + Toontrack EZdrummer/EZbass.
+2. Confirmar en CI Windows x64 (`windows-build.yml`) compilación nativa MSVC de `win_audio.cpp` y `host_core.h` + instalador interactivo 3.5.4.1.
+3. Firma digital Authenticode pendiente antes de distribución comercial pública.

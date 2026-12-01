@@ -1,5 +1,19 @@
 # Changelog — JMC Studio ATLAS
 
+## [3.5.4 + UNIFIED CORE] — Reconstrucción Estructural de Audio, Monitoreo, VST3/VSTi y Consola (rama `refactor/atlas-unified-core`)
+### Reconstruido / Añadido
+- **Motor Nativo Full-Duplex C++17 (`jmc-signal-engine duplex`)**: `AsioDuplex` y `WasapiDuplex` bidireccionales con un único callback real-time, cero asignaciones en heap, procesamiento in-callback (`RealtimeMonitorMixer`: EQ 3 bandas RBJ, compresor soft-knee, reverb Schroeder, pan law de potencia constante Mono→Estéreo, Mute/Solo estrictos), grabación simultánea en WAV mono real y sonda `LoopbackCalibrator` (`BUG-002`, `BUG-003`).
+- **Autoridad Única de Dispositivos (`server/atlas-device-manager.mjs`)**: persistencia `device-config.json`, apertura/reconfiguración/cierre seguro de hardware, reporte veraz de solicitado vs abierto, puente TCP local `JMCP` VSTi→ASIO, calibración loopback, exportación de informe técnico (`/api/audio/diagnostics/export`) y cero fallback silencioso (`BUG-001`).
+- **Host VST3 / VSTi Comercial (`jmc-vst3-host`)**: implementación de `Steinberg::Vst::IPlugInterfaceSupport`, `ProcessContext` completo (`kSystemTimeValid`, `kContTimeValid`, `systemTime`, `continousTimeSamples`), tolerancia a buses auxiliares multi-out (EZdrummer / EZbass), recarga viva de estado binario `0xFFFFFFFC` desde GUI→stream y timeouts ampliados 45 s / 25 s (`BUG-005`).
+- **Suite de Regresión Integral (`tests/unified-core-reconstruction.test.mjs`)** y documentación técnica completa (`ATLAS_MASTER_CONTEXT.md`, `ATLAS_BUG_REGISTER.md`, `ATLAS_SIGNAL_FLOW.md`, `ATLAS_SYSTEM_ARCHITECTURE.md`, `ATLAS_CORE_REFACTOR_PLAN.md`, `ATLAS_FEATURE_INVENTORY.md`, `ATLAS_REGRESSION_MATRIX.md`, `ATLAS_QA_REPORT.md`, `ATLAS_HARDWARE_VALIDATION.md`, `ATLAS_HANDOVER.md`) (`BUG-007`).
+
+### Corregido
+- **BUG-001**: `loadHardware()` en `src/utils/desktopU1.mjs` ahora persiste todos los campos nativos; `SystemWorkspace.tsx` y `NativeSignalDevicesPanel.tsx` reflejan el estado real del controlador abierto.
+- **BUG-002**: eliminada la cola artificial `Math.max(512, blockSize * 3)` en `midiLiveService.ts`; soporte real de `64 smp` en `signal-live-engine.mjs` y `live-vst-output-worklet.js`.
+- **BUG-003**: `StudioAudioEngine.setInputRoute()` ya no sobreescribe `mono_left`/`mono_right`/`mono_sum` a `stereo`; `useMediaHardware.ts` inicia en `mono_left` para centrar micrófonos mono en ambos oídos.
+- **BUG-004**: `--autoplay-policy=no-user-gesture-required` en Electron; asignación de VSTi activa `monitorMode: 'on'` + auto-monitoreo de pista seleccionada en transporte detenido; contrato estricto donde Mute siempre silencia también el monitoreo.
+- **BUG-006**: menú de tres puntos (`⋮`) del mezclador en `MixerPanel.tsx` reconstruido con `ReactDOM.createPortal(..., document.body)`, `position: fixed`, `zIndex: 9999`, clamping al viewport y navegación `Escape`/`↑`/`↓`.
+
 ## [3.2.0] — Ingeniería Consolidada Nativa (rama `engineering/atlas-native-complete`)
 ### Añadido
 - **SIGNAL HOST (`jmc-vst3-host`)**: host C++17 VST3/VSTi fuera de proceso (Steinberg `vst3_pluginterfaces` MIT `v3.8.1_build_84`), ventana Win32 `IPlugView`, 3 plugins de referencia MIT (`ChannelFX` con PDC 64 samples, `PolySynth` polifónico 8 voces, `Fault_Test_Plugin`), aislamiento de crashes/hangs/NaN y puente Node (`server/vst-host.mjs`).
