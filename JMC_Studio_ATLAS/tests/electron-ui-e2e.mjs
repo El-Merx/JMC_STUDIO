@@ -399,7 +399,7 @@ try {
     btn.click();
     return true;
   })()`);
-  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'PluginBrowserDrawer open in Console');
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-console"]'))`, 'SIGNAL CONSOLE mounted in Mezcla');
 
   // Verify exact SIGNAL CONSOLE strip widths (96px standard -> 76px compact -> 96px standard, and 116px Master)
   const stripMetrics = await waitUntil(

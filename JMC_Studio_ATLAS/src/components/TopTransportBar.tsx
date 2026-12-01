@@ -85,7 +85,7 @@ export function TopTransportBar({
   savedProjectsCount,
   toolbarOpen,
   projectName = 'Nueva sesión',
-  versionLabel = '3.5.0',
+  versionLabel = '3.5.1',
   onRewindToStart,
   onPlayPause,
   onStop,
