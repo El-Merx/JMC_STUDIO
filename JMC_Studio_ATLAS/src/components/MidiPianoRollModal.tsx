@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Download, Music2, Plus, Redo2, Sliders, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import type { MidiControlEvent, MidiNoteEvent, MidiTrackClip, TrackState } from '../types/studio';
 import { exportClipsToSmf } from '../utils/midiNative';
@@ -33,6 +33,8 @@ export function MidiPianoRollModal({
     controls: [],
     isPercussion: false,
   };
+  const clipRef = useRef<MidiTrackClip>(clip);
+  clipRef.current = clip;
 
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(clip.notes[0]?.id ?? null);
   const [quantizeDiv, setQuantizeDiv] = useState<number>(4); // 1=1/4, 2=1/8, 4=1/16
@@ -42,7 +44,9 @@ export function MidiPianoRollModal({
   const [statusMsg, setStatusMsg] = useState<string>('');
 
   const commitClip = (next: MidiTrackClip, notice?: string) => {
-    setUndoStack((prev) => [...prev.slice(-29), clip]);
+    const prevClip = clipRef.current;
+    clipRef.current = next;
+    setUndoStack((prev) => [...prev.slice(-29), prevClip]);
     setRedoStack([]);
     onUpdateClip(track.id, next);
     if (notice) setStatusMsg(notice);
@@ -52,7 +56,8 @@ export function MidiPianoRollModal({
     if (undoStack.length === 0) return;
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
-    setRedoStack((r) => [...r, clip]);
+    setRedoStack((r) => [...r, clipRef.current]);
+    clipRef.current = prev;
     onUpdateClip(track.id, prev);
     setStatusMsg('Cambio deshecho.');
   };
@@ -61,7 +66,8 @@ export function MidiPianoRollModal({
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     setRedoStack((r) => r.slice(0, -1));
-    setUndoStack((u) => [...u, clip]);
+    setUndoStack((u) => [...u, clipRef.current]);
+    clipRef.current = next;
     onUpdateClip(track.id, next);
     setStatusMsg('Cambio rehecho.');
   };
@@ -97,12 +103,13 @@ export function MidiPianoRollModal({
   }, [pitchBounds]);
 
   const handleAddNote = (pitch = 60, startSec?: number) => {
+    const cur = clipRef.current;
     const beatSec = 60 / Math.max(40, bpm || 120);
     const stepSec = beatSec / quantizeDiv;
     const nextStart =
       startSec ??
-      (clip.notes.length > 0
-        ? Math.max(...clip.notes.map((n) => n.startSec + n.durationSec))
+      (cur.notes.length > 0
+        ? Math.max(...cur.notes.map((n) => n.startSec + n.durationSec))
         : 0);
     const id = `mn-edit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newNote: MidiNoteEvent = {
@@ -111,16 +118,17 @@ export function MidiPianoRollModal({
       startSec: Number(nextStart.toFixed(4)),
       durationSec: Number(Math.max(0.1, stepSec).toFixed(4)),
       velocity: 100,
-      channel: clip.isPercussion ? 9 : 0,
+      channel: cur.isPercussion ? 9 : 0,
     };
-    const nextNotes = [...clip.notes, newNote].sort((a, b) => a.startSec - b.startSec);
-    commitClip({ ...clip, notes: nextNotes }, `Nota ${midiNoteName(newNote.pitch)} añadida.`);
+    const nextNotes = [...cur.notes, newNote].sort((a, b) => a.startSec - b.startSec);
+    commitClip({ ...cur, notes: nextNotes }, `Nota ${midiNoteName(newNote.pitch)} añadida.`);
     setSelectedNoteId(id);
   };
 
   const handleUpdateSelected = (patch: Partial<MidiNoteEvent>) => {
     if (!selectedNote) return;
-    const nextNotes = clip.notes
+    const cur = clipRef.current;
+    const nextNotes = cur.notes
       .map((n) =>
         n.id === selectedNote.id
           ? {
@@ -134,27 +142,29 @@ export function MidiPianoRollModal({
           : n
       )
       .sort((a, b) => a.startSec - b.startSec);
-    commitClip({ ...clip, notes: nextNotes });
+    commitClip({ ...cur, notes: nextNotes });
   };
 
   const handleDeleteSelected = () => {
     if (!selectedNote) return;
-    const nextNotes = clip.notes.filter((n) => n.id !== selectedNote.id);
-    commitClip({ ...clip, notes: nextNotes }, `Nota ${midiNoteName(selectedNote.pitch)} eliminada.`);
+    const cur = clipRef.current;
+    const nextNotes = cur.notes.filter((n) => n.id !== selectedNote.id);
+    commitClip({ ...cur, notes: nextNotes }, `Nota ${midiNoteName(selectedNote.pitch)} eliminada.`);
     setSelectedNoteId(nextNotes[0]?.id ?? null);
   };
 
   const handleQuantize = () => {
+    const cur = clipRef.current;
     const beatSec = 60 / Math.max(40, bpm || 120);
     const stepSec = beatSec / quantizeDiv;
-    const nextNotes = clip.notes
+    const nextNotes = cur.notes
       .map((n) => ({
         ...n,
         startSec: Math.max(0, Number((Math.round(n.startSec / stepSec) * stepSec).toFixed(4))),
         durationSec: Math.max(stepSec * 0.5, Number((Math.max(1, Math.round(n.durationSec / stepSec)) * stepSec).toFixed(4))),
       }))
       .sort((a, b) => a.startSec - b.startSec);
-    commitClip({ ...clip, notes: nextNotes }, `Cuantizado a 1/${quantizeDiv * 4} (${bpm.toFixed(0)} BPM).`);
+    commitClip({ ...cur, notes: nextNotes }, `Cuantizado a 1/${quantizeDiv * 4} (${bpm.toFixed(0)} BPM).`);
   };
 
   const handleAddControlPoint = () => {
