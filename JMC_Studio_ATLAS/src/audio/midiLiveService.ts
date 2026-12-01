@@ -450,7 +450,8 @@ class MidiLiveService {
   }
 
   public async syncTrackToEngine(track: TrackState, isArmed: boolean): Promise<boolean> {
-    const vsti = track.mix.vstiInstrument ?? track.mix.vstInserts?.find((v) => v.isInstrument && v.enabled && !v.bypassed);
+    const candidate = track.mix.vstiInstrument ?? track.mix.vstInserts?.find(v => v.isInstrument && v.enabled && !v.bypassed);
+    const vsti = candidate?.enabled && !candidate.bypassed ? candidate : undefined;
     const classIdx = vsti?.pluginUid?.includes('#') ? Number(vsti.pluginUid.split('#').pop()) || 0 : 0;
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'auto');
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
@@ -469,6 +470,9 @@ class MidiLiveService {
           busId: track.mix.busId || 'master',
           vstiPluginPath: vsti?.pluginPath || null,
           vstiClassIndex: classIdx,
+          instanceId: vsti?.instanceId ?? null,
+          params: vsti?.parameters || {},
+          ...(vsti?.stateChunkBase64 ? { stateBase64: vsti.stateChunkBase64 } : {}),
           sampleRate: effSr,
           blockSize: effBlock,
           armed: isArmed,
@@ -480,6 +484,10 @@ class MidiLiveService {
         this.state.lastError = d?.message || `Error configurando VSTi en ${track.name} (${r1.status})`;
         this.emit();
         return false;
+      }
+      const configured = await r1.json();
+      if (!configured.ok || (vsti && !configured.hasVstiStream)) {
+        this.state.lastError = configured.message || `VSTi no activo en ${track.name}`; this.emit(); return false;
       }
       const r2 = await fetch('/api/live/mix', {
         method: 'POST',
@@ -504,6 +512,8 @@ class MidiLiveService {
         this.emit();
         return false;
       }
+      const mixed = await r2.json();
+      if (!mixed.ok) { this.state.lastError = mixed.message || `Mezcla no sincronizada en ${track.name}`; this.emit(); return false; }
       return true;
     } catch (e) {
       this.state.lastError = e instanceof Error ? e.message : `Error sincronizando ruta MIDI de ${track.name}`;
@@ -593,7 +603,7 @@ class MidiLiveService {
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
     const effBlock = this.state.blockSize || 256;
     const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
-    const sig = `${fx!.pluginPath}#${classIdx}@${effSr}/${effBlock}`;
+    const sig = `${fx!.instanceId}:${fx!.pluginPath}#${classIdx}@${effSr}/${effBlock}`;
     try {
       if (prevSig !== sig) {
         const r = await fetch('/api/live/monitor/start', {
@@ -602,6 +612,8 @@ class MidiLiveService {
           body: JSON.stringify({
             trackId: track.id,
             pluginPath: fx!.pluginPath,
+            instanceId: fx!.instanceId,
+            stateBase64: fx!.stateChunkBase64,
             classIndex: classIdx,
             sampleRate: effSr,
             blockSize: effBlock,
