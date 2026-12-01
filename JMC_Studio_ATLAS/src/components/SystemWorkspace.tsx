@@ -28,7 +28,7 @@ import type {
 } from '../types/studio';
 import type { StudioAudioEngine } from '../audio/StudioAudioEngine';
 import { midiLiveService } from '../audio/midiLiveService';
-import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
+import { NativeSignalDevicesPanel, type NativeMonitorAction, type NativeMonitorPhase } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
 import { StorageManagerPanel } from './StorageManagerPanel';
 import { SignalTracePanel } from './SignalTracePanel';
@@ -58,6 +58,8 @@ interface SystemWorkspaceProps {
   supportsOutputRouting: boolean;
   permissionError: string | null;
   onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
+  nativeMonitorPhase?:NativeMonitorPhase;
+  onNativeMonitoring?:NativeMonitorAction;
   onRequestPermissions: () => void;
   onRefreshDevices: () => void;
   theme: string;
@@ -96,6 +98,8 @@ export function SystemWorkspace({
   supportsOutputRouting,
   permissionError,
   onUpdateSettings,
+  nativeMonitorPhase,
+  onNativeMonitoring,
   onRequestPermissions,
   onRefreshDevices,
   theme,
@@ -455,7 +459,7 @@ export function SystemWorkspace({
             </div>
 
             <div className="atlas-sys-card">
-              <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
+              <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} nativeMonitorPhase={nativeMonitorPhase} onNativeMonitoring={onNativeMonitoring} />
             </div>
           </div>
         )}
