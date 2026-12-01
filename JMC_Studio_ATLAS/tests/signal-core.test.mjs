@@ -67,12 +67,21 @@ test('PCM24 files are valid and quantisation error < 2^-23', { skip: !available 
   assert.equal(r.ok, true);
   const w = readMonoWav(r.files[0].path);
   assert.equal(w.bits, 24);
+  assert.equal(w.samples.length,48000,'Fixed-length capture must not overshoot or lose samples');
+  assert.equal(r.overrunFrames,0);
   let maxErr = 0;
   for (let i = 0; i < w.samples.length; i++) {
     const ideal = 0.1 * Math.sin((2 * Math.PI * 110 * i) / 48000);
     maxErr = Math.max(maxErr, Math.abs(w.samples[i] - Math.fround(ideal)));
   }
   assert.ok(maxErr < 1e-6, `err ${maxErr}`);
+});
+
+test('Exact non-block-aligned PCM24 capture, including RIFF odd-byte padding and a small offline ring', {skip:!available},async()=>{
+  const r=await recordFor({backend:'synthetic',outDir:path.join(tmp,'p24-exact'),durationSec:257/48000,arm:[0],format:'pcm24',ringSec:.001,progress:false});
+  assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.capturedFrames,257);assert.equal(r.writtenFrames,257);assert.equal(r.overrunFrames,0);
+  const b=fs.readFileSync(r.files[0].path);
+  assert.equal(b.readUInt32LE(40),771);assert.equal(b.length,816);assert.equal(b.readUInt32LE(4),808);
 });
 
 test('disk stall with a tiny ring reports overruns honestly instead of hiding data loss', { skip: !available }, async () => {
