@@ -83,6 +83,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
             onChange={(e) =>
               onUpdateSettings({
                 audioDriverBackend: e.target.value as HardwareSettings['audioDriverBackend'],
+                nativeAudioDeviceId: '',
               })
             }
             className="h-8 px-2 rounded bg-[#0B0D11] border border-[#2B303B] text-xs text-[#F4F4F5]"
@@ -109,7 +110,12 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
               >
                 <option value="">Predeterminada del backend</option>
                 {(data?.devices ?? [])
-                  .filter((d) => d.physical || isQaMode || backend === 'synthetic')
+                  .filter((d) => {
+                    if (backend === 'synthetic') return !d.physical && isQaMode;
+                    if (!d.physical) return false;
+                    if (backend === 'asio') return d.backend === 'asio';
+                    return d.backend === 'wasapi' && d.flow === 'capture';
+                  })
                   .map((d, i) => (
                     <option key={d.id || i} value={d.id}>
                       [{d.backend.toUpperCase()}] {d.name}
