@@ -5,7 +5,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { HardwareSettings } from '../types/studio';
-import { getSignalDevices, type SignalDevicesResponse } from '../utils/signalCoreClient';
+import { getSignalDevices, getNativeWorkspaceStatus, type NativeWorkspaceStatus, type SignalDevicesResponse } from '../utils/signalCoreClient';
 
 interface NativeSignalDevicesPanelProps {
   settings: HardwareSettings;
@@ -18,6 +18,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
   const [data, setData] = useState<SignalDevicesResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [runtime,setRuntime]=useState<NativeWorkspaceStatus|null>(null);
 
   const backend = settings.audioDriverBackend ?? 'webaudio';
   const sampleRate = settings.sampleRatePreferred ?? 48000;
@@ -44,6 +45,15 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
 
   useEffect(() => {
     void probe();
+    let mounted=true, pending=false;
+    async function refresh(){
+      if(pending)return;pending=true;
+      try{const next=await getNativeWorkspaceStatus();if(mounted)setRuntime(next);}
+      catch{if(mounted)setRuntime(null);}
+      finally{pending=false;}
+    }
+    void refresh();const timer=setInterval(()=>void refresh(),1500);
+    return()=>{mounted=false;clearInterval(timer);};
   }, []);
 
   function toggleChannel(ch: number) {
@@ -52,13 +62,12 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
     onUpdateSettings({ nativeArmedChannels: next });
   }
 
-  const maxCh = Math.min(
-    18,
-    Math.max(
-      8,
-      ...(data?.devices ?? []).map((d) => d.inputChannels || d.mixChannels || 0)
-    )
-  );
+  const selectedDevice=(data?.devices??[]).find(d=>d.id===settings.nativeAudioDeviceId && d.physical);
+  const knownChannels=selectedDevice?.inputChannels||selectedDevice?.mixChannels||0;
+  // ASIO registry enumeration does not report channel count until the driver is opened.
+  // Unknown is not eight channels: allow the supported selection range and validate on open.
+  const maxCh=Math.min(32,knownChannels||32);
+  const deviceBusy=Boolean(runtime?.owner);
 
   return (
     <div style={{ marginTop: '12px', padding: '10px', border: '1px solid rgba(255,255,255,0.14)', borderRadius: '8px', fontSize: '12px', display: 'grid', gap: '8px' }}>
@@ -76,8 +85,9 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-          <span>Motor de captura (REC)</span>
+          <span>Motor solicitado de captura (REC)</span>
           <select
+            disabled={deviceBusy}
             aria-label="Backend de captura nativa"
             value={backend}
             onChange={(e) =>
@@ -103,6 +113,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
             <label style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
               <span>Interfaz nativa</span>
               <select
+                disabled={deviceBusy}
                 aria-label="Interfaz nativa SIGNAL CORE"
                 value={settings.nativeAudioDeviceId ?? ''}
                 onChange={(e) => onUpdateSettings({ nativeAudioDeviceId: e.target.value })}
@@ -127,6 +138,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
             <label style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
               <span>Sample Rate</span>
               <select
+                disabled={deviceBusy}
                 aria-label="Sample Rate nativo"
                 value={sampleRate}
                 onChange={(e) => onUpdateSettings({ sampleRatePreferred: Number(e.target.value) })}
@@ -142,6 +154,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
               <span>Buffer / Formato</span>
               <div style={{ display: 'flex', gap: '4px' }}>
                 <select
+                  disabled={deviceBusy}
                   aria-label="Buffer nativo"
                   value={bufferFrames}
                   onChange={(e) => onUpdateSettings({ bufferSizeSamples: Number(e.target.value) })}
@@ -151,8 +164,10 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
                   <option value={128}>128 smp</option>
                   <option value={256}>256 smp</option>
                   <option value={512}>512 smp</option>
+                  <option value={1024}>1024 smp</option>
                 </select>
                 <select
+                  disabled={deviceBusy}
                   aria-label="Formato WAV nativo"
                   value={format}
                   onChange={(e) => onUpdateSettings({ nativeFormat: e.target.value as 'float32' | 'pcm24' })}
@@ -179,6 +194,7 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
                 <button
                   key={ch}
                   type="button"
+                  disabled={deviceBusy}
                   aria-pressed={active}
                   aria-label={`Armar canal físico ${ch}`}
                   onClick={() => toggleChannel(ch)}
@@ -205,6 +221,16 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
         </div>
       )}
 
+      <div role="status" className="rounded border border-[#2B303B] p-2 text-xs">
+        <strong>Estado real del dispositivo</strong>
+        {!runtime ? <div>Estado no disponible.</div> : runtime.profile && runtime.state==='active' ?
+          <div>{runtime.profile.backend} · {runtime.profile.sampleRate} Hz · {runtime.profile.blockFrames} muestras · {runtime.profile.inputChannels} IN / {runtime.profile.outputChannels} OUT</div> :
+          runtime.owner ? <div>Ocupado: {runtime.owner.kind==='capture'?'captura nativa':'sesión nativa'}.</div> :
+          <div>Sin sesión nativa activa. Seleccionar un driver no significa que esté abierto.</div>}
+        {runtime?.lastError && <div className="text-red-400">{runtime.lastError}</div>}
+        {backend==='asio'&&!runtime?.enabled && <div>ASIO: captura nativa. Monitoreo bidireccional en validación técnica; aún no habilitado.</div>}
+        {backend!=='webaudio'&&!knownChannels&&<div>El número real de entradas se confirma al abrir el driver.</div>}
+      </div>
       {error && <p role="alert" style={{ color: '#f87171', margin: '2px 0' }}>{error}</p>}
       {data && (
         <div style={{ display: 'grid', gap: '3px', maxHeight: '110px', overflowY: 'auto', opacity: 0.88 }}>
