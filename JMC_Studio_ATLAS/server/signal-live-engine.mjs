@@ -163,6 +163,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
   // External hardware clock owns rendering exclusively; no WebAudio timer or duplicate output sink.
   let nativeClock = null;
   let nativeRendering = false;
+  const nativeRoutePending = new Map();
+  let nativeDeadlineMisses = 0;
+  let nativeBusyRoutes = 0;
   let realtimeSampleRate = 48000;
   let realtimeBlockSize = 256;
   let nextTickNs = 0n;
@@ -1236,7 +1239,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
    * Measures pre-clip peaks & clipped sample count BEFORE soft limiting, applies Master gain ONCE,
    * and dispatches interleaved Float32 PCM + sequence metadata to all registered output sinks.
    */
-  async function renderRealtimeMasterBlock(frames = realtimeBlockSize, { hardwareToken = null, nativeMonitorBlocks = [] } = {}) {
+  async function renderRealtimeMasterBlock(frames = realtimeBlockSize, { hardwareToken = null, nativeMonitorBlocks = [], nativeMonitorWork = null } = {}) {
     if (nativeClock && hardwareToken !== nativeClock.token) throw new Error('Hardware clock owns master rendering.');
     const hardwareMix = Boolean(nativeClock && hardwareToken === nativeClock.token);
     ensureScratchCapacity(frames);
@@ -1281,11 +1284,12 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
     if (activeMidiRoutes.length > 0) {
       const results = await Promise.allSettled(
-        activeMidiRoutes.map((route) =>
-          route.playbackPlaying
+        activeMidiRoutes.map((route) => {
+          const work = () => route.playbackPlaying
             ? advanceMidiPlaybackBlock(route.trackId, frames)
-            : renderMidiRouteBlock(route.trackId, frames)
-        )
+            : renderMidiRouteBlock(route.trackId, frames);
+          return hardwareMix ? runNativeRoute(route.stream, work) : work();
+        })
       );
 
       for (let rIdx = 0; rIdx < activeMidiRoutes.length; rIdx++) {
@@ -1361,6 +1365,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
     // Hardware input arrives from the same device callback as this master block.
     // Apply track gain in processMonitorBlock, pan here, and global gain only at the master.
+    if (hardwareMix && nativeMonitorWork) nativeMonitorBlocks = await nativeMonitorWork;
     if (hardwareMix) for (const { session, block } of nativeMonitorBlocks) {
       if (monitorSessions.get(String(session.trackId)) !== session || session.muted || (anySolo && !session.solo)) continue;
       const gL = session.pan > 0 ? Math.cos(session.pan * Math.PI / 2) : 1;
@@ -1618,6 +1623,28 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     };
   }
 
+  // A worker may miss a block deadline, but it must not hold the entire master hostage.
+  // Never dispatch a second request to that same persistent worker until the first settles.
+  function runNativeRoute(key, work) {
+    if (nativeRoutePending.has(key)) {
+      nativeBusyRoutes++;
+      return Promise.reject(new Error('Native route still processing previous block'));
+    }
+    const budget = Math.max(1, 1000 * nativeClock.profile.blockFrames / nativeClock.profile.sampleRate);
+    const task = Promise.resolve().then(work);
+    nativeRoutePending.set(key, task);
+    const clear = () => { if (nativeRoutePending.get(key) === task) nativeRoutePending.delete(key); };
+    task.then(clear, clear);
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        nativeDeadlineMisses++;
+        reject(new Error('Native route missed block deadline'));
+      }, budget);
+    });
+    return Promise.race([task, deadline]).finally(() => clearTimeout(timer));
+  }
+
   function validateNativeInput(input, channels) {
     if (!input || !Number.isInteger(input.left) || input.left < 0 || input.left >= channels ||
         (input.right != null && (!Number.isInteger(input.right) || input.right < 0 || input.right >= channels))) {
@@ -1642,7 +1669,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       validateNativeInput(s.nativeInput, profile.inputChannels);
     }
     const token = Symbol('native-clock');
-    nativeClock = { token, profile: Object.freeze({ ...profile }), lastSequence: -1 };
+    nativeClock = { token, profile: Object.freeze({ ...profile }), lastSequence: -1, closing: false };
+    nativeDeadlineMisses = 0; nativeBusyRoutes = 0;
     stopRealtimeOutput();
     const until = Date.now() + 5000;
     while (realtimeInFlight && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 2));
@@ -1655,7 +1683,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
   }
 
   async function renderNativeBlock(token, block, { onDryInput } = {}) {
-    if (!nativeClock || token !== nativeClock.token || nativeRendering) throw new Error('Invalid or busy hardware clock lease');
+    if (!nativeClock || token !== nativeClock.token || nativeClock.closing || nativeRendering) throw new Error('Invalid or busy hardware clock lease');
     const profile = nativeClock.profile;
     if (block.frames !== profile.blockFrames || block.channels !== profile.inputChannels ||
         !(block.samples instanceof Float32Array) || block.samples.length !== block.frames * block.channels ||
@@ -1667,7 +1695,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       // must enqueue it without blocking; persistent disk/AV capture is a separate phase.
       if (onDryInput) onDryInput(block);
       const sessions = [...monitorSessions.values()];
-      const results = await Promise.allSettled(sessions.map(async session => {
+      const nativeMonitorWork = Promise.allSettled(sessions.map(session => runNativeRoute(session.stream || session, async () => {
         validateNativeInput(session.nativeInput, profile.inputChannels);
         const left = new Float32Array(block.frames), right = new Float32Array(block.frames);
         const l = session.nativeInput.left, r = session.nativeInput.right ?? l;
@@ -1677,12 +1705,13 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
         }
         const processed = await processMonitorBlock(session.trackId, left, right, { hardwareToken: token });
         return { session, block: processed };
-      }));
-      const nativeMonitorBlocks = results.filter(r => r.status === 'fulfilled').map(r => r.value);
-      for (const result of results) if (result.status === 'rejected') {
-        routeFaults++; lastEngineError = String(result.reason?.message || result.reason);
-      }
-      const mixed = await renderRealtimeMasterBlock(block.frames, { hardwareToken: token, nativeMonitorBlocks });
+      }))).then(results => {
+        for (const result of results) if (result.status === 'rejected') {
+          routeFaults++; lastEngineError = String(result.reason?.message || result.reason);
+        }
+        return results.filter(r => r.status === 'fulfilled').map(r => r.value);
+      });
+      const mixed = await renderRealtimeMasterBlock(block.frames, { hardwareToken: token, nativeMonitorWork });
       // The returned left/right arrays are pre-master; the PCM is the actual limited master output.
       const samples = new Float32Array(block.frames * 2);
       for (let i = 0; i < samples.length; i++) samples[i] = mixed.pcmBuf.readFloatLE(i * 4);
@@ -1690,8 +1719,10 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     } finally { nativeRendering = false; }
   }
 
-  function releaseNativeClock(token) {
-    if (!nativeClock || token !== nativeClock.token || nativeRendering) throw new Error('Cannot release active or foreign native clock');
+  async function releaseNativeClock(token) {
+    if (!nativeClock || token !== nativeClock.token || nativeRendering || nativeClock.closing) throw new Error('Cannot release active or foreign native clock');
+    nativeClock.closing = true;
+    await Promise.allSettled([...nativeRoutePending.values()]);
     nativeClock = null;
     // Compatibility restarts only by an explicit caller, never implicitly during a device switch.
   }
@@ -1765,6 +1796,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       engineRunning: realtimeRunning || Boolean(nativeClock),
       clockSource: nativeClock ? 'native' : 'compatibility',
       nativeProfile: nativeClock?.profile ?? null,
+      nativeDeadlineMisses,
+      nativeBusyRoutes,
       outputSinksConnected: outputSinks.size,
       sampleRate: realtimeSampleRate,
       blockSize: realtimeBlockSize,
