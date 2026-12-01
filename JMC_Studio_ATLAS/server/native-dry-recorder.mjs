@@ -7,7 +7,7 @@ import path from 'node:path';
 function header(rate,frames,format) {
   const bytes=format==='pcm24'?3:4, n=frames*bytes;
   const b=Buffer.alloc(44);
-  b.write('RIFF',0);b.writeUInt32LE(36+n,4);b.write('WAVEfmt ',8);
+  b.write('RIFF',0);b.writeUInt32LE(36+n+(n%2),4);b.write('WAVEfmt ',8);
   b.writeUInt32LE(16,16);b.writeUInt16LE(format==='pcm24'?1:3,20);b.writeUInt16LE(1,22);
   b.writeUInt32LE(rate,24);b.writeUInt32LE(rate*bytes,28);b.writeUInt16LE(bytes,32);b.writeUInt16LE(bytes*8,34);
   b.write('data',36);b.writeUInt32LE(n,40);return b;
@@ -25,15 +25,16 @@ export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',for
   if(!['float32','pcm24'].includes(format)||!Number.isInteger(queueBlocks)||queueBlocks<1||queueBlocks>512||!/^[a-zA-Z0-9_-]+$/.test(prefix))throw new Error('Invalid native recording format');
   const ev=new EventEmitter(),bytes=format==='pcm24'?3:4;
   const queue=[],files=[];
-  const maxFrames=Math.floor((0xffffffff-36)/bytes);
+  const maxFrames=Math.floor((0xffffffff-37)/bytes);
+  queueBlocks=Math.min(queueBlocks,Math.max(1,Math.floor(32*1024*1024/(profile.blockFrames*profile.inputChannels*4))));
   const limit=durationSec>0?Math.min(maxFrames,Math.ceil(durationSec*profile.sampleRate)):maxFrames;
-  let accepted=0,written=0,firstSequence=null,lastSequence=null,fault='',running=false,stopping=false,pending=null,finalizing=false,resolveDone;
+  let accepted=0,written=0,firstSequence=null,lastSequence=null,fault='',running=false,stopping=false,pending=null,finalizing=false,initialized=false,resolveDone;
   ev.done=new Promise(resolve=>{resolveDone=resolve;});
   function fail(reason){fault ||= String(reason?.message||reason);stopping=true;running=false;drain();}
   async function finalize(){
     if(finalizing)return;finalizing=true;
     for(const f of files){
-      try{await f.handle.truncate(44+written*bytes);await writeAll(f.handle,header(profile.sampleRate,written,format),0);await f.handle.sync();}
+      try{await f.handle.truncate(44+written*bytes+(written*bytes%2));await writeAll(f.handle,header(profile.sampleRate,written,format),0);await f.handle.sync();}
       catch(e){fault ||= e.message;}
       finally{try{await f.handle.close();}catch(e){fault ||= e.message;}}
     }
@@ -43,7 +44,7 @@ export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',for
       firstSequence,lastSequence,files:files.map(f=>({channel:f.channel,path:f.path,frames:written,peak:f.peak,rms:written?Math.sqrt(f.squares/written):0}))});
   }
   function drain(){
-    if(pending||(!running&&!stopping)||finalizing||!files.length)return;
+    if(pending||(!running&&!stopping)||finalizing||!initialized)return;
     pending=Promise.resolve().then(async()=>{
       while(queue.length){
         const block=queue.shift();
@@ -93,6 +94,7 @@ export function createNativeDryRecorder(profile, {arm, outDir, prefix='take',for
         const handle=await open(p,'wx');files.push({channel,path:p,handle,peak:0,squares:0});
         await writeAll(handle,header(profile.sampleRate,0,format),0);
       }
+      initialized=true;
       if(stopping){await finalize();return;}
       running=true;
       ev.emit('started',{event:'started',ok:true,backend:profile.backend,sampleRate:profile.sampleRate,blockFrames:profile.blockFrames,
