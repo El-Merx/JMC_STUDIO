@@ -8,6 +8,7 @@
 #include "ring.h"
 #include "wavstream.h"
 #include "duplex_exchange.h"
+#include "duplex_wake.h"
 
 #include <chrono>
 #include <cmath>
@@ -401,6 +402,9 @@ static int cmdDuplexStream() {
     if (!cap->open(cfg, err)) return duplexFail(err);
     const auto frames = cap->bufferFrames(), inCh = cap->channels(), outCh = cap->outputChannels();
     if (!frames || frames > 32768 || !inCh || inCh > 64 || outCh != 2) return duplexFail("Formato duplex negociado no soportado");
+    DuplexWake wake;
+    if (!wake.valid()) return duplexFail("No se pudo crear evento de audio");
+    ScopedDuplexTimer timer;
     DuplexExchange exchange(frames, inCh, outCh);
     std::vector<float> readBuffer(static_cast<size_t>(frames) * outCh);
     std::vector<float> writeBuffer(static_cast<size_t>(frames) * inCh);
@@ -410,6 +414,7 @@ static int cmdDuplexStream() {
 #endif
     if (!cap->startDuplex([&](const float* in, float* out, size_t n, size_t inputs, size_t outputs, uint64_t position) {
         exchange.process(in, out, n, inputs, outputs, position);
+        wake.notify();
     }, err)) return duplexFail(err);
 
     auto ready = JsonValue::makeObject();
@@ -424,6 +429,7 @@ static int cmdDuplexStream() {
     ready.set("availableOutputChannels", JsonValue::makeInt(cap->availableOutputChannels()));
     ready.set("inputLatencyFrames", JsonValue::makeInt(cap->inputLatencyFrames()));
     ready.set("outputLatencyFrames", JsonValue::makeInt(cap->outputLatencyFrames()));
+    ready.set("timerResolution1ms", JsonValue::makeBool(timer.active()));
     duplexStatus(std::move(ready));
 
     std::thread reader([&] {
@@ -438,6 +444,7 @@ static int cmdDuplexStream() {
             exchange.submitOutput(get64(header + 16), readBuffer.data());
         }
         stop = true;
+        wake.notify();
     });
     reader.detach(); // explicit process termination below, after stopping and releasing the driver
     bool outputFailed = false;
@@ -445,7 +452,7 @@ static int cmdDuplexStream() {
         cap->serviceEvents();
         uint64_t seq = 0;
         if (!exchange.readCapture(seq, writeBuffer.data())) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            wake.wait();
             continue;
         }
         uint8_t header[duplexHeaderBytes]; encodeDuplexHeader(header, frames, inCh, seq);
@@ -471,6 +478,7 @@ static int cmdDuplexStream() {
     metric("audibleLeftBlocks", exchange.audibleLeftBlocks); metric("audibleRightBlocks", exchange.audibleRightBlocks);
     duplexStatus(std::move(done));
     cap.reset();
+    timer.release();
     std::_Exit(ok ? 0 : 2);
 }
 
