@@ -13,6 +13,7 @@
 #include <mmsystem.h>
 
 #include "capture.h"
+#include "asio_contract.h"
 
 #include <atomic>
 #include <cmath>
@@ -159,6 +160,7 @@ public:
     uint32_t sampleRate() const override { return fmt_ ? fmt_->nSamplesPerSec : 0; }
     uint32_t channels() const override { return ch_; }
     uint32_t latencyFrames() const override { return bufferFrames_; }
+    uint32_t bufferFrames() const override { return bufferFrames_; }
     std::string backendName() const override { return cfg_.exclusive ? "wasapi-exclusive" : "wasapi-shared"; }
 
 private:
@@ -281,91 +283,181 @@ static asio::IASIO* loadAsioDriver(const std::string& clsidStr) {
 }
 
 class AsioCapture;
-static AsioCapture* g_asio = nullptr;
+static std::atomic<AsioCapture*> g_asio{nullptr};
 
 class AsioCapture : public ICapture {
 public:
-    ~AsioCapture() override { stop(); if (drv_) { drv_->disposeBuffers(); drv_->Release(); drv_ = nullptr; } g_asio = nullptr; if (comInit_) CoUninitialize(); }
+    ~AsioCapture() override {
+        stop();
+        if (drv_ && buffersCreated_) drv_->disposeBuffers();
+        AsioCapture* expected = this;
+        g_asio.compare_exchange_strong(expected, nullptr);
+        if (drv_) { drv_->Release(); drv_ = nullptr; }
+        if (comInit_) CoUninitialize();
+    }
 
     bool open(const CaptureConfig& cfg, std::string& err) override {
+        if (drv_) { err = "ASIO ya abierto"; return false; }
         cfg_ = cfg;
         comInit_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+        if (!comInit_) { err = "No se pudo inicializar COM para ASIO"; return false; }
         std::string clsid;
         for (const auto& d : listAsioDrivers())
             if (cfg.deviceId.empty() || d.clsid == cfg.deviceId || d.name == cfg.deviceId) { clsid = d.clsid; driverName_ = d.name; break; }
-        if (clsid.empty()) { err = "No hay drivers ASIO de 64 bits registrados"; return false; }
+        if (clsid.empty()) { err = "Driver ASIO x64 solicitado no encontrado"; return false; }
         drv_ = loadAsioDriver(clsid);
         if (!drv_) { err = "No se pudo instanciar el driver ASIO " + driverName_; return false; }
         if (!drv_->init(GetDesktopWindow())) { char m[128] = {}; drv_->getErrorMessage(m); err = std::string("ASIO init fallo: ") + m; return false; }
         int32_t nIn = 0, nOut = 0;
-        drv_->getChannels(&nIn, &nOut);
-        if (cfg.sampleRate && drv_->canSampleRate(cfg.sampleRate) == asio::kOK) drv_->setSampleRate(cfg.sampleRate);
-        double sr = 0;
-        drv_->getSampleRate(&sr);
-        sampleRate_ = static_cast<uint32_t>(sr);
-        int32_t mn, mx, pref, gran;
-        drv_->getBufferSize(&mn, &mx, &pref, &gran);
-        bufSize_ = pref;
-        if (cfg.bufferFrames >= static_cast<uint32_t>(mn) && cfg.bufferFrames <= static_cast<uint32_t>(mx) && cfg.bufferFrames > 0) {
-            if (gran <= 0 || (cfg.bufferFrames - mn) % gran == 0 || gran == -1) bufSize_ = static_cast<int32_t>(cfg.bufferFrames);
+        if (drv_->getChannels(&nIn, &nOut) != asio::kOK || nIn <= 0 || nOut < 0 || nIn > 256 || nOut > 256) {
+            err = "ASIO no devolvio canales validos"; return false;
         }
-        nChannels_ = cfg.channels ? std::min<uint32_t>(cfg.channels, static_cast<uint32_t>(nIn)) : static_cast<uint32_t>(nIn);
-        infos_.resize(nChannels_);
-        types_.resize(nChannels_);
-        for (uint32_t i = 0; i < nChannels_; ++i) {
-            infos_[i].isInput = 1; infos_[i].channelNum = static_cast<int32_t>(i);
-            asio::ChannelInfo ci = {}; ci.channel = static_cast<int32_t>(i); ci.isInput = 1;
-            drv_->getChannelInfo(&ci);
+        availableIn_ = static_cast<uint32_t>(nIn);
+        availableOut_ = static_cast<uint32_t>(nOut);
+        if (cfg.channels > availableIn_ || cfg.outputFirst > availableOut_ ||
+            cfg.outputChannels > availableOut_ - cfg.outputFirst) {
+            err = "Canales ASIO solicitados fuera del rango del driver"; return false;
+        }
+        nChannels_ = cfg.channels ? cfg.channels : availableIn_;
+        nOutputs_ = cfg.outputChannels;
+        double sr = 0;
+        if (drv_->getSampleRate(&sr) != asio::kOK || !std::isfinite(sr) || sr < 8000 || sr > 384000) {
+            err = "ASIO no devolvio frecuencia de muestreo valida"; return false;
+        }
+        if (cfg.sampleRate && std::fabs(sr - cfg.sampleRate) > 0.5) {
+            if (drv_->canSampleRate(cfg.sampleRate) == asio::kOK)
+                (void)drv_->setSampleRate(cfg.sampleRate);
+            // Always report the actual rate. Never label fallback rate as the requested one.
+            if (drv_->getSampleRate(&sr) != asio::kOK || !std::isfinite(sr) || sr < 8000 || sr > 384000) {
+                err = "ASIO no confirmo la frecuencia activa"; return false;
+            }
+        }
+        sampleRate_ = static_cast<uint32_t>(std::llround(sr));
+        int32_t mn = 0, mx = 0, pref = 0, gran = 0;
+        if (drv_->getBufferSize(&mn, &mx, &pref, &gran) != asio::kOK ||
+            !(bufSize_ = negotiateAsioBlock(cfg.bufferFrames, mn, mx, pref, gran)) || bufSize_ > 32768) {
+            err = "ASIO no devolvio un buffer compatible"; return false;
+        }
+        const uint32_t total = nChannels_ + nOutputs_;
+        infos_.resize(total);
+        types_.resize(total);
+        for (uint32_t i = 0; i < total; ++i) {
+            const bool input = i < nChannels_;
+            const auto ch = static_cast<int32_t>(input ? i : cfg.outputFirst + i - nChannels_);
+            infos_[i] = {};
+            infos_[i].isInput = input ? 1 : 0;
+            infos_[i].channelNum = ch;
+            asio::ChannelInfo ci = {}; ci.channel = ch; ci.isInput = infos_[i].isInput;
+            if (drv_->getChannelInfo(&ci) != asio::kOK || !asioSampleBytes(ci.type)) {
+                err = "Formato PCM ASIO no soportado en canal " + std::to_string(ch + 1); return false;
+            }
             types_[i] = ci.type;
         }
+        input_.assign(static_cast<size_t>(bufSize_) * nChannels_, 0.0f);
+        output_.assign(static_cast<size_t>(bufSize_) * nOutputs_, 0.0f);
         cbs_.bufferSwitch = &AsioCapture::onBufferSwitch;
-        cbs_.sampleRateDidChange = [](double) {};
+        cbs_.sampleRateDidChange = [](double) { if (auto* s = g_asio.load()) s->reopen_ = true; };
         cbs_.asioMessage = &AsioCapture::onMessage;
-        cbs_.bufferSwitchTimeInfo = [](void*, int32_t idx, asio::Bool direct) -> void* { AsioCapture::onBufferSwitch(idx, direct); return nullptr; };
-        g_asio = this;
-        asio::Error e = drv_->createBuffers(infos_.data(), static_cast<int32_t>(nChannels_), bufSize_, &cbs_);
-        if (e != asio::kOK) { err = "ASIO createBuffers fallo"; return false; }
-        int32_t li = 0, lo = 0;
-        drv_->getLatencies(&li, &lo);
-        latency_ = static_cast<uint32_t>(li);
-        mix_.assign(static_cast<size_t>(bufSize_) * nChannels_, 0.0f);
+        cbs_.bufferSwitchTimeInfo = [](void* info, int32_t idx, asio::Bool direct) -> void* { AsioCapture::onBufferSwitch(idx, direct); return info; };
+        AsioCapture* expected = nullptr;
+        if (!g_asio.compare_exchange_strong(expected, this)) { err = "Ya existe una sesion ASIO en este proceso"; return false; }
+        if (drv_->createBuffers(infos_.data(), static_cast<int32_t>(total), bufSize_, &cbs_) != asio::kOK) {
+            err = "ASIO createBuffers fallo"; return false;
+        }
+        buffersCreated_ = true;
+        for (uint32_t i = 0; i < total; ++i) {
+            if (!infos_[i].buffers[0] || !infos_[i].buffers[1]) { err = "ASIO devolvio buffers nulos"; return false; }
+            if (i >= nChannels_) for (int j = 0; j < 2; ++j)
+                std::memset(infos_[i].buffers[j], 0, static_cast<size_t>(bufSize_) * asioSampleBytes(types_[i]));
+        }
+        readLatencies();
+        outputReady_ = nOutputs_ > 0 && drv_->outputReady() == asio::kOK;
         return true;
     }
     bool start(CaptureCallback cb, std::string& err) override {
+        if (!cb || nOutputs_ != 0) { err = "Usa startDuplex para una sesion con salida"; return false; }
+        if (started_) { err = "ASIO ya esta activo"; return false; }
         cb_ = std::move(cb);
-        if (drv_->start() != asio::kOK) { err = "ASIO start fallo"; return false; }
-        return true;
+        return startDriver(err);
     }
-    void stop() override { if (drv_) drv_->stop(); }
+    bool startDuplex(DuplexCallback cb, std::string& err) override {
+        if (!cb || !nOutputs_ || started_) { err = "Sesion ASIO duplex no disponible"; return false; }
+        duplex_ = std::move(cb);
+        return startDriver(err);
+    }
+    void stop() override {
+        if (drv_ && started_) {
+            started_ = false;
+            (void)drv_->stop();
+        }
+    }
     uint32_t sampleRate() const override { return sampleRate_; }
     uint32_t channels() const override { return nChannels_; }
-    uint32_t latencyFrames() const override { return latency_ + static_cast<uint32_t>(bufSize_); }
+    uint32_t bufferFrames() const override { return static_cast<uint32_t>(bufSize_); }
+    uint32_t outputChannels() const override { return nOutputs_; }
+    uint32_t availableInputChannels() const override { return availableIn_; }
+    uint32_t availableOutputChannels() const override { return availableOut_; }
+    int32_t inputLatencyFrames() const override { return latencyIn_; }
+    int32_t outputLatencyFrames() const override { return latencyOut_; }
+    uint32_t latencyFrames() const override { return latencyIn_ >= 0 ? static_cast<uint32_t>(latencyIn_) : 0; }
     std::string backendName() const override { return "asio:" + driverName_; }
+    bool needsReopen() const override { return reopen_.load(); }
+    void serviceEvents() override {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) reopen_ = true;
+            else { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+        if (refreshLatency_.exchange(false)) readLatencies();
+    }
 
 private:
+    void readLatencies() {
+        int32_t li = -1, lo = -1;
+        if (drv_->getLatencies(&li, &lo) == asio::kOK) { latencyIn_ = li >= 0 ? li : -1; latencyOut_ = lo >= 0 ? lo : -1; }
+    }
+    bool startDriver(std::string& err) {
+        if (!drv_ || !buffersCreated_ || reopen_) { err = "ASIO requiere una nueva apertura"; return false; }
+        framePosition_ = 0;
+        if (drv_->start() != asio::kOK) { err = "ASIO start fallo"; return false; }
+        started_ = true;
+        return true;
+    }
     static void onBufferSwitch(int32_t index, asio::Bool) {
-        AsioCapture* s = g_asio;
-        if (!s || !s->cb_) return;
+        auto* s = g_asio.load(std::memory_order_acquire);
+        if (!s || (index != 0 && index != 1)) return;
         const size_t n = static_cast<size_t>(s->bufSize_);
-        for (uint32_t c = 0; c < s->nChannels_; ++c) {
-            const void* src = s->infos_[c].buffers[index ? 1 : 0];
-            switch (s->types_[c]) {
-                case asio::kInt16LSB: { auto* p = static_cast<const int16_t*>(src); for (size_t i = 0; i < n; ++i) s->mix_[i * s->nChannels_ + c] = p[i] / 32768.0f; break; }
-                case asio::kInt24LSB: { auto* p = static_cast<const uint8_t*>(src); for (size_t i = 0; i < n; ++i) { int32_t v = (p[i*3] << 8) | (p[i*3+1] << 16) | (static_cast<int32_t>(p[i*3+2]) << 24); s->mix_[i * s->nChannels_ + c] = static_cast<float>(v) / 2147483648.0f; } break; }
-                case asio::kInt32LSB: { auto* p = static_cast<const int32_t*>(src); for (size_t i = 0; i < n; ++i) s->mix_[i * s->nChannels_ + c] = static_cast<float>(p[i]) / 2147483648.0f; break; }
-                case asio::kFloat32LSB: { auto* p = static_cast<const float*>(src); for (size_t i = 0; i < n; ++i) s->mix_[i * s->nChannels_ + c] = p[i]; break; }
-                case asio::kFloat64LSB: { auto* p = static_cast<const double*>(src); for (size_t i = 0; i < n; ++i) s->mix_[i * s->nChannels_ + c] = static_cast<float>(p[i]); break; }
-                default: for (size_t i = 0; i < n; ++i) s->mix_[i * s->nChannels_ + c] = 0.0f; ++s->deviceXruns; break;  // big-endian / unsupported
+        const bool healthy = !s->reopen_.load(std::memory_order_relaxed);
+        if (healthy && (s->cb_ || s->duplex_)) {
+            for (uint32_t c = 0; c < s->nChannels_; ++c) {
+                const void* src = s->infos_[c].buffers[index];
+                for (size_t i = 0; i < n; ++i) s->input_[i * s->nChannels_ + c] = src ? readAsioSample(src, s->types_[c], i) : 0.0f;
             }
         }
-        s->cb_(s->mix_.data(), n, s->nChannels_);
+        std::fill(s->output_.begin(), s->output_.end(), 0.0f);
+        if (healthy) {
+            if (s->duplex_) s->duplex_(s->input_.data(), s->output_.data(), n, s->nChannels_, s->nOutputs_, s->framePosition_);
+            else if (s->cb_) s->cb_(s->input_.data(), n, s->nChannels_);
+        }
+        for (uint32_t c = 0; c < s->nOutputs_; ++c) {
+            const uint32_t ch = s->nChannels_ + c;
+            void* dst = s->infos_[ch].buffers[index];
+            if (dst) for (size_t i = 0; i < n; ++i) writeAsioSample(dst, s->types_[ch], i, s->output_[i * s->nOutputs_ + c]);
+        }
+        s->framePosition_ += n;
+        if (s->outputReady_) (void)s->drv_->outputReady();
     }
     static int32_t onMessage(int32_t selector, int32_t value, void*, double*) {
         switch (selector) {
-            case asio::kSelectorSupported: return (value == asio::kEngineVersion || value == asio::kResetRequest || value == asio::kSupportsTimeInfo) ? 1 : 0;
+            case asio::kSelectorSupported:
+                return value == asio::kEngineVersion || value == asio::kResetRequest || value == asio::kBufferSizeChange ||
+                       value == asio::kResyncRequest || value == asio::kLatenciesChanged || value == asio::kSupportsTimeInfo;
             case asio::kEngineVersion: return 2;
             case asio::kSupportsTimeInfo: return 0;
-            case asio::kResetRequest: if (g_asio) ++g_asio->deviceXruns; return 1;
+            case asio::kResetRequest: case asio::kBufferSizeChange: case asio::kResyncRequest:
+                if (auto* s = g_asio.load()) { ++s->deviceXruns; s->reopen_ = true; } return 1;
+            case asio::kLatenciesChanged:
+                if (auto* s = g_asio.load()) s->refreshLatency_ = true; return 1;
             default: return 0;
         }
     }
@@ -374,12 +466,15 @@ private:
     std::string driverName_;
     std::vector<asio::BufferInfo> infos_;
     std::vector<int32_t> types_;
-    std::vector<float> mix_;
+    std::vector<float> input_, output_;
     asio::Callbacks cbs_ = {};
     CaptureCallback cb_;
-    uint32_t sampleRate_ = 0, nChannels_ = 0, latency_ = 0;
-    int32_t bufSize_ = 0;
-    bool comInit_ = false;
+    DuplexCallback duplex_;
+    uint32_t sampleRate_ = 0, nChannels_ = 0, nOutputs_ = 0, availableIn_ = 0, availableOut_ = 0;
+    int32_t bufSize_ = 0, latencyIn_ = -1, latencyOut_ = -1;
+    uint64_t framePosition_ = 0;
+    bool comInit_ = false, buffersCreated_ = false, started_ = false, outputReady_ = false;
+    std::atomic<bool> reopen_{false}, refreshLatency_{false};
 };
 
 std::unique_ptr<ICapture> makeAsioCapture() { return std::make_unique<AsioCapture>(); }
