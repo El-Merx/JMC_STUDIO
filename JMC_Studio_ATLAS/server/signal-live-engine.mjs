@@ -80,7 +80,7 @@ function createIncrementalDryWavWriter(filePath, sampleRate) {
   };
 }
 
-export function createSignalLiveEngine() {
+export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
   // Active persistent VST3 FX monitoring sessions keyed by trackId
   const monitorSessions = new Map();
   // Active MIDI routes & persistent VSTi workers keyed by trackId
@@ -281,7 +281,7 @@ export function createSignalLiveEngine() {
     const prev = monitorSessions.get(String(trackId));
     // Open replacement stream BEFORE tearing down previous session (S04/S10 resilience)
     const stream = pluginPath
-      ? await openPluginStream({
+      ? await openStream({
           pluginPath,
           classIndex,
           sampleRate,
@@ -509,7 +509,7 @@ export function createSignalLiveEngine() {
     for (const route of midiRoutes.values()) {
       for (const [key, active] of [...route.activeNotes.entries()]) {
         if (active.deviceId === String(deviceId)) {
-          route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: 0 });
+          route.pendingEvents.push({ type: 'noteOff', channel: active.channel ?? 0, pitch: active.pitch, velocity: 0, sampleOffset: 0 });
           route.activeNotes.delete(key);
           released.push({ trackId: route.trackId, pitch: active.pitch });
           if (route.recording) {
@@ -575,7 +575,7 @@ export function createSignalLiveEngine() {
 
     if (needsNewStream) {
       // S04: Open and validate replacement stream BEFORE closing previous stream (preserves state on failure)
-      const nextStream = await openPluginStream({
+      const nextStream = await openStream({
         pluginPath: effPath,
         classIndex: vstiClassIndex,
         sampleRate: effSr,
@@ -736,7 +736,12 @@ export function createSignalLiveEngine() {
   }
 
   function routeMatchesEvent(route, ev) {
-    if (!route.armed && route.monitorMode === 'off') return false;
+    // Always deliver release for a held note, even if AUTO has since been disarmed.
+    const noteOff = ev.type === 'noteOff' || (ev.type === 'noteOn' && Number(ev.velocity) === 0);
+    const noteKey = `${String(ev.deviceId || 'unknown')}:${Number(ev.channel ?? 0)}:${Math.max(0, Math.min(127, Math.round(Number(ev.pitch))))}`;
+    if (noteOff && route.activeNotes.has(noteKey)) return true;
+    const sustainRelease = ev.type === 'cc' && Number(ev.controller) === 64 && Number(ev.value) < (ev.normalized ? 0.5 : 64) && route.sustainDown;
+    if (!route.armed && route.monitorMode !== 'on' && !route.recording && !sustainRelease) return false;
     if (route.deviceId === 'none' || !route.deviceId) return false;
     if (route.deviceId !== 'all' && route.deviceId !== String(ev.deviceId || '')) return false;
     const evCh = Number(ev.channel ?? 0); // 0..15
@@ -976,6 +981,9 @@ export function createSignalLiveEngine() {
         const effCh = route.outputChannel > 0 ? ((route.outputChannel - 1) & 0x0f) : srcCh;
         const mappedPitch = mapOutboundPitch(route, e.pitch);
         packedPitch = (effCh << 8) | (mappedPitch & 0x7f);
+      } else if (route.outputChannel > 0) {
+        // Controller events must follow the same output channel as their notes.
+        packedPitch = (((route.outputChannel - 1) & 0x0f) << 16) | (Number(e.pitch) & 0xffff);
       }
       return {
         offset: e.sampleOffset ?? 0,
@@ -1120,7 +1128,7 @@ export function createSignalLiveEngine() {
       // Close any still-held notes cleanly (no stuck/hanging notes!)
       for (const active of route.activeNotes.values()) {
         finalizeRecordedNote(route, active, endSec);
-        route.pendingEvents.push({ type: 'noteOff', pitch: active.pitch, velocity: 0, sampleOffset: 0 });
+        route.pendingEvents.push({ type: 'noteOff', channel: active.channel ?? 0, pitch: active.pitch, velocity: 0, sampleOffset: 0 });
       }
       route.activeNotes.clear();
       route.sustainDown = false;
