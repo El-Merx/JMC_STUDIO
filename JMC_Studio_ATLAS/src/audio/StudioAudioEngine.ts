@@ -189,6 +189,7 @@ export class StudioAudioEngine {
 
   public async setNativeOutputLock(locked:boolean):Promise<void>{
     this.nativeOutputLocked=locked;
+    if(this.monitorBusGain)this.monitorBusGain.gain.value=locked?0:1;
     if(locked){
       this.stopMetronome();this.stopAllTrackBuffers();
       this.configureLiveInputMonitor({mode:'off',gain:0,trackId:null});
@@ -347,7 +348,7 @@ export class StudioAudioEngine {
     this.masterGain.connect(this.exportDestination);
 
     this.monitorBusGain = ctx.createGain();
-    this.monitorBusGain.gain.value = 1;
+    this.monitorBusGain.gain.value = this.nativeOutputLocked ? 0 : 1;
     this.monitorBusGain.connect(ctx.destination);
     this.masterGain.connect(this.monitorBusGain);
 
