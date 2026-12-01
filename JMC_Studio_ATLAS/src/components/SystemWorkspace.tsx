@@ -145,7 +145,7 @@ export function SystemWorkspace({
       const liveSnap = midiLiveService.getSnapshot();
       const report = {
         app: 'JMC Studio ATLAS Native Engine',
-        version: backendStatus?.version || '3.5.1',
+        version: backendStatus?.version || '3.5.2',
         commit: backendStatus?.commit || import.meta.env.VITE_JMC_COMMIT || 'local',
         generatedAt: new Date().toISOString(),
         audio: {
@@ -656,7 +656,7 @@ export function SystemWorkspace({
                 </div>
                 <div>
                   <dt>Versión</dt>
-                  <dd>{backendStatus?.version || '3.5.1'}</dd>
+                  <dd>{backendStatus?.version || '3.5.2'}</dd>
                 </div>
                 <div>
                   <dt>Edición UI</dt>

@@ -213,7 +213,7 @@ try {
     (Math.abs(homeInfo.sidebarW - 56) > 2 && Math.abs(homeInfo.sidebarW - 184) > 2) ||
     Math.abs(homeInfo.shellLeft - homeInfo.sidebarW) > 2
   ) {
-    throw new Error('3.5.1 Precision Shell geometry regression detected: ' + JSON.stringify(homeInfo));
+    throw new Error('3.5.2 Precision Shell geometry regression detected: ' + JSON.stringify(homeInfo));
   }
   recordStep('home_render_precision_351', homeInfo);
   fs.writeFileSync(path.join(evidenceDir, 'e2e-351-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
@@ -638,7 +638,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.5.1');
+    setter.call(inp, 'E2E Electron 3.5.2');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -646,16 +646,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.1')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.2')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.1');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.2');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.1', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.2', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

@@ -2341,7 +2341,7 @@ export default function App() {
         toolbarOpen={toolbarOpen}
         mixerOpen={mixerOpen}
         projectName={currentProjectName}
-        versionLabel="3.5.1"
+        versionLabel="3.5.2"
         onRewindToStart={handleRewindToStart}
         onPlayPause={() => void handlePlayPause()}
         onStop={() => { if (statusRef.current === 'recording' || statusRef.current === 'counting_in') void stopRecordingTake(); else stopAll(); }}
@@ -2547,7 +2547,7 @@ export default function App() {
       <div className="atlas-shell-main" data-testid="atlas-shell-main">
       <div className="jmc-workarea" data-testid="atlas-workarea">
       {workspace==='home'&&<section className="atlas-home" aria-labelledby="atlas-home-title">
-        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="76" height="76"/><div><small>ATLAS · PRECISION WORKSPACE / 3.5.1 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Estación audiovisual de precisión: SIGNAL Console, MIDI nativo multipista, VSTi en tiempo real, edición y exportación.</p></div></header>
+        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="76" height="76"/><div><small>ATLAS · FLAGSHIP GLASS / 3.5.2 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Estación audiovisual de precisión: SIGNAL Console, MIDI nativo multipista, VSTi en tiempo real, edición y exportación.</p></div></header>
         <div className="atlas-home-actions"><button onClick={()=>switchWorkspace('record')}><Video size={22}/><strong>Continuar en Grabación</strong><span>Conserva la sesión actual</span></button><button disabled={projectsBusy||status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>setProjectsModalOpen(true)}><strong>Biblioteca de proyectos</strong><span>Abrir, guardar o crear sesiones</span></button><button onClick={()=>switchWorkspace('smart')}><Sparkles size={22}/><strong>Smart Session</strong><span>Importar canción, MIDI o stems</span></button><button onClick={()=>switchWorkspace('mix')}><SlidersHorizontal size={22}/><strong>SIGNAL Console</strong><span>Mezcla, insertos VST3 y VSTi</span></button></div>
         <div className="atlas-home-panels"><section><h2>Sesiones recientes</h2>{savedProjects.length===0?<p>No hay sesiones guardadas.</p>:<ul>{[...savedProjects].sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,5).map(p=><li key={p.id}><strong>{p.name}</strong><small>{p.recordedCount}/{p.template} tomas · {p.aspectRatio} · {p.bpm} BPM · {new Date(p.updatedAt).toLocaleDateString('es-CO')}</small></li>)}</ul>}<button disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>Gestionar sesiones</button></section><section><h2>Sesión actual</h2><strong>{currentProjectName}</strong><p>{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</p><p>Tempo: {metronome.bpm} BPM · {aspectRatio}</p><div className="flex flex-wrap gap-2"><button onClick={()=>setHardwareModalOpen(true)}>Dispositivos</button><button onClick={()=>openSystemSection('audio')}>System Center</button></div></section></div>
       </section>}
@@ -3112,7 +3112,7 @@ export default function App() {
             }),
           }).catch(() => {});
         }}
-        buildLabel={`ATLAS 3.5.1 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
+        buildLabel={`ATLAS 3.5.2 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
       />
       </div>
 

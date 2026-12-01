@@ -1,0 +1,306 @@
+/**
+ * JMC STUDIO · ATLAS 3.5.2 — OBSIDIAN GLASS PRO (UI-ONLY).
+ * Pure presentation layer: no logic, no new data. Scoped to the default `atlas`
+ * theme so every other theme keeps its existing look. Static surfaces only:
+ * no backdrop-filter, no animated gradients/shadows, no blur per channel/camera.
+ * Loaded after index.css so equal-specificity rules win by order.
+ */
+
+.jmc-app.jmc-workspace-layout[data-theme=atlas] {
+  /* Obsidian Glass palette (reference: Concept06 tokens) */
+  --atlas-canvas: #080a0f;
+  --atlas-surface: #0d1118;
+  --atlas-panel: #11151f;
+  --atlas-elevated: #161c2a;
+  --atlas-hover: #1d2536;
+  --atlas-border: rgba(255, 255, 255, 0.09);
+  --atlas-border-hi: rgba(255, 255, 255, 0.18);
+  --atlas-accent: #2ee6c5;
+  --atlas-accent-hover: #5cf0d6;
+  --atlas-text-primary: #f1f5f9;
+  --atlas-text-secondary: #94a3b8;
+  --atlas-text-muted: #7b8aa0;
+  --atlas-record: #ff4769;
+  --atlas-monitor: #4da6ff;
+  --atlas-midi: #9b7bff;
+  --atlas-warning: #f5b951;
+  --atlas-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --atlas-font-ui: 'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif;
+  --atlas-font-mono: Consolas, 'Cascadia Mono', 'IBM Plex Mono', ui-monospace, monospace;
+
+  --jmc-bg: #080a0f;
+  --jmc-stage-color: #0d1118;
+  --jmc-panel: #11151f;
+  --jmc-tile: #11151f;
+  --jmc-surface: #161c2a;
+  --jmc-border: rgba(255, 255, 255, 0.09);
+  --jmc-accent: #2ee6c5;
+  --jmc-accent-hover: #5cf0d6;
+  --jmc-text: #f1f5f9;
+  --jmc-muted: #94a3b8;
+  --wx-border: rgba(255, 255, 255, 0.09);
+  --wx-surface: #11151f;
+  --wx-rail-color: #0d1118;
+  --signal-command: #2ee6c5;
+  --signal-audio: #2ee6c5;
+  --signal-visual: #9b7bff;
+  --signal-rec: #ff4769;
+  --studio-accent: #2ee6c5;
+  font-family: var(--atlas-font-ui);
+  font-variant-numeric: tabular-nums;
+}
+
+body:has(.jmc-app[data-theme=atlas]) {
+  background: #05070b;
+  font-family: 'Segoe UI', 'Inter', system-ui, sans-serif;
+}
+
+/* ---------- 01 SHELL ---------- */
+.jmc-app[data-theme=atlas] .atlas-title-bar {
+  background: linear-gradient(180deg, #0f131c, #0a0d14);
+  box-shadow: var(--atlas-inset);
+  border-bottom-color: var(--atlas-border);
+}
+.jmc-app[data-theme=atlas] .atlas-title-name { letter-spacing: .01em; }
+.jmc-app[data-theme=atlas] .atlas-title-edition,
+.jmc-app[data-theme=atlas] .atlas-version-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(46, 230, 197, .35);
+  background: rgba(46, 230, 197, .1);
+  color: var(--atlas-accent);
+}
+.jmc-app.atlas-precision-shell[data-theme=atlas] .atlas-transport-bar {
+  background: linear-gradient(180deg, #131824, #0e121b);
+  border-bottom: 1px solid var(--atlas-border);
+  box-shadow: var(--atlas-inset);
+}
+.jmc-app[data-theme=atlas] .atlas-transport-group {
+  background: #080a0f;
+  border-radius: 10px;
+  border-color: var(--atlas-border);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, .55);
+}
+.jmc-app[data-theme=atlas] .atlas-tr-btn { border-radius: 8px; transition: background-color .12s, border-color .12s, color .12s; }
+.jmc-app[data-theme=atlas] .atlas-tr-btn:hover:not(:disabled) { background: var(--atlas-hover); border-color: var(--atlas-border-hi); }
+.jmc-app[data-theme=atlas] .atlas-tr-btn.is-playing { background: var(--atlas-accent); color: #04110e; }
+.jmc-app[data-theme=atlas] .atlas-tr-rec { border-radius: 8px; border-color: rgba(255, 71, 105, .5); color: #ff9aae; }
+.jmc-app[data-theme=atlas] .atlas-tr-rec.is-recording { background: var(--atlas-record); border-color: var(--atlas-record); color: #fff; }
+/* OLED clock */
+.jmc-app[data-theme=atlas] .atlas-lcd-time {
+  background: #020305 !important;
+  border-color: rgba(46, 230, 197, .28) !important;
+  border-radius: 10px;
+  color: var(--atlas-accent);
+  box-shadow: inset 0 0 12px rgba(0, 0, 0, .9), inset 0 1px 0 rgba(255, 255, 255, .04);
+  letter-spacing: .04em;
+}
+.jmc-app[data-theme=atlas] .atlas-chrome-btn,
+.jmc-app[data-theme=atlas] .atlas-chrome-cta { border-radius: 8px; }
+.jmc-app[data-theme=atlas] .atlas-chrome-cta { background: var(--atlas-accent); color: #04110e; font-weight: 700; }
+.jmc-app[data-theme=atlas] .atlas-chrome-cta:hover { background: var(--atlas-accent-hover); }
+
+/* Segmented navigation rail */
+.jmc-app.atlas-precision-shell[data-theme=atlas] .jmc-workspaces.atlas-sidebar {
+  background: linear-gradient(180deg, #0b0e15, #080a0f) !important;
+  border-right-color: var(--atlas-border) !important;
+}
+.jmc-app.atlas-precision-shell[data-theme=atlas] .atlas-sidebar-item {
+  border-radius: 10px !important;
+  border-left-width: 3px !important;
+}
+.jmc-app.atlas-precision-shell[data-theme=atlas] .atlas-sidebar-item[aria-pressed=true],
+.jmc-app.atlas-precision-shell[data-theme=atlas] .atlas-sidebar-item[aria-current=page] {
+  background: rgba(46, 230, 197, .12) !important;
+  border-color: rgba(46, 230, 197, .4) !important;
+  border-left-color: var(--atlas-accent) !important;
+  color: var(--atlas-text-primary) !important;
+  box-shadow: var(--atlas-inset);
+}
+
+/* Focus visibility (a11y) */
+.jmc-app[data-theme=atlas] button:focus-visible,
+.jmc-app[data-theme=atlas] select:focus-visible,
+.jmc-app[data-theme=atlas] input:focus-visible,
+.jmc-app[data-theme=atlas] [tabindex]:focus-visible {
+  outline: 2px solid var(--atlas-accent);
+  outline-offset: 1px;
+}
+
+/* ---------- 02 INICIO ---------- */
+.jmc-app[data-theme=atlas] .atlas-home-hero {
+  background:
+    radial-gradient(120% 140% at 0% 0%, rgba(46, 230, 197, .12), transparent 55%),
+    radial-gradient(90% 120% at 100% 100%, rgba(77, 166, 255, .1), transparent 60%),
+    #0f141e;
+  border-color: var(--atlas-border-hi);
+  border-radius: 16px;
+  box-shadow: var(--atlas-inset), 0 10px 28px rgba(0, 0, 0, .35);
+}
+.jmc-app[data-theme=atlas] .atlas-home-panels > *,
+.jmc-app[data-theme=atlas] .atlas-library,
+.jmc-app[data-theme=atlas] .atlas-library-card {
+  border-radius: 14px;
+  border-color: var(--atlas-border);
+  background: #11151f;
+  box-shadow: var(--atlas-inset);
+}
+
+/* ---------- 03 GRABACIÓN ---------- */
+.jmc-app[data-theme=atlas] [data-testid=multitrack-stage] {
+  background: #05070b;
+  border-color: var(--atlas-border-hi);
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+}
+
+/* ---------- 04 MEZCLA — SIGNAL CONSOLE FLAGSHIP ---------- */
+.jmc-workspace-layout[data-workspace=mix][data-theme=atlas] .signal-console-body {
+  background: #0a0d14;
+  border-color: var(--atlas-border);
+  border-radius: 14px;
+  box-shadow: var(--atlas-inset);
+}
+.jmc-app[data-theme=atlas] .signal-strip {
+  background: linear-gradient(180deg, #151b29 0%, #0f1420 55%, #0b0f18 100%);
+  border-color: var(--atlas-border);
+  border-radius: 10px;
+  box-shadow: var(--atlas-inset), 0 2px 6px rgba(0, 0, 0, .4);
+}
+.jmc-app[data-theme=atlas] .signal-strip:hover { border-color: var(--atlas-border-hi); }
+.jmc-app[data-theme=atlas] .signal-strip[data-selected=true] {
+  border-color: var(--atlas-accent);
+  background: linear-gradient(180deg, rgba(46, 230, 197, .1) 0%, #0f1420 45%, #0b0f18 100%);
+  box-shadow: var(--atlas-inset), 0 0 0 1px rgba(46, 230, 197, .35);
+}
+.jmc-app[data-theme=atlas] .signal-strip-stripe { height: 4px; border-radius: 10px 10px 0 0; }
+.jmc-app[data-theme=atlas] .signal-strip-id {
+  background: rgba(255, 255, 255, .045);
+  border-radius: 6px;
+  padding: 2px 4px;
+  font-family: var(--atlas-font-mono);
+  font-size: 10px;
+}
+.jmc-app[data-theme=atlas] .signal-strip-inserts { display: flex; flex-direction: column; gap: 2px; }
+.jmc-app[data-theme=atlas] .signal-strip-name {
+  font-size: 11px;
+  letter-spacing: .02em;
+  border-top-color: var(--atlas-border);
+}
+.jmc-app[data-theme=atlas] .signal-mini-btn {
+  background: #0a0d14;
+  border-color: var(--atlas-border);
+  border-radius: 6px;
+  transition: background-color .12s, border-color .12s, color .12s;
+}
+.jmc-app[data-theme=atlas] .signal-mini-btn:hover:not(:disabled) { border-color: var(--atlas-border-hi); color: var(--atlas-text-primary); }
+.jmc-app[data-theme=atlas] .signal-mini-btn.is-rec,
+.jmc-app[data-theme=atlas] .signal-mini-btn.is-mute { background: var(--atlas-record); border-color: var(--atlas-record); }
+.jmc-app[data-theme=atlas] .signal-mini-btn.is-mon { background: var(--atlas-monitor); border-color: var(--atlas-monitor); }
+.jmc-app[data-theme=atlas] .signal-mini-btn.is-solo { background: var(--atlas-warning); border-color: var(--atlas-warning); }
+/* Physical-looking fader groove (appearance only; range/curve untouched) */
+.jmc-app[data-theme=atlas] .signal-strip .studio-fader,
+.jmc-app[data-theme=atlas] .signal-master-strip .studio-fader {
+  accent-color: var(--atlas-accent);
+  filter: none;
+}
+.jmc-app[data-theme=atlas] .signal-strip-fader-zone {
+  background: linear-gradient(180deg, rgba(0, 0, 0, .28), rgba(0, 0, 0, .1));
+  border-radius: 8px;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, .6);
+  padding: 4px 2px;
+}
+.jmc-app[data-theme=atlas] .signal-master-strip {
+  background: linear-gradient(180deg, rgba(46, 230, 197, .1), #0f1420 40%, #0a0d14);
+  border-left: 3px solid var(--atlas-accent);
+  border-radius: 10px;
+  box-shadow: var(--atlas-inset), -8px 0 16px rgba(0, 0, 0, .35);
+}
+.jmc-app[data-theme=atlas] .signal-console-scrollbar { accent-color: var(--atlas-accent); }
+
+/* Right dock / ableton-style rack surface */
+.jmc-app[data-theme=atlas] .atlas-console-rightdock {
+  background: #0d1118;
+  border-color: var(--atlas-border);
+  border-radius: 14px;
+  box-shadow: var(--atlas-inset);
+}
+.jmc-app[data-theme=atlas] .atlas-rightdock-tabs { background: #11151f; }
+.jmc-app[data-theme=atlas] .atlas-rightdock-tabs button { border-radius: 8px; }
+.jmc-app[data-theme=atlas] .atlas-rightdock-tabs button[aria-selected=true],
+.jmc-app[data-theme=atlas] .atlas-rightdock-tabs button[aria-pressed=true] {
+  background: rgba(46, 230, 197, .14);
+  border-color: rgba(46, 230, 197, .4);
+  color: var(--atlas-accent);
+}
+.jmc-app[data-theme=atlas] .jmc-fx-card,
+.jmc-app[data-theme=atlas] .jmc-fx-analysis {
+  background: linear-gradient(180deg, #151b29, #0f1420);
+  border-color: var(--atlas-border);
+  border-radius: 10px;
+  box-shadow: var(--atlas-inset);
+}
+
+/* ---------- 05 EDICIÓN ---------- */
+.jmc-app[data-theme=atlas] .jmc-editor-workspace .jmc-timeline { background: #080a0f; }
+.jmc-app[data-theme=atlas] .jmc-editor-workspace .jmc-timeline-scroll {
+  background: #0a0d14;
+  border-color: var(--atlas-border);
+  border-radius: 12px;
+}
+.jmc-app[data-theme=atlas] .jmc-editor-workspace .jmc-editor-mode {
+  background: #0a0d14;
+  border: 1px solid var(--atlas-border);
+  border-radius: 10px;
+}
+.jmc-app[data-theme=atlas] .jmc-editor-mode button { border-radius: 8px; }
+.jmc-app[data-theme=atlas] .jmc-editor-mode button[aria-pressed=true] {
+  background: rgba(46, 230, 197, .16);
+  color: var(--atlas-accent);
+  border-color: rgba(46, 230, 197, .4);
+}
+.jmc-app[data-theme=atlas] .jmc-editor-workspace .jmc-editor-tools,
+.jmc-app[data-theme=atlas] .jmc-editor-workspace .jmc-clip-tools {
+  border-radius: 10px;
+  border-color: var(--atlas-border);
+}
+.jmc-app[data-theme=atlas] .jmc-time-overview { border-radius: 6px; }
+
+/* ---------- 06 SMART SESSION / 07 EXPORT & SYSTEM ---------- */
+.jmc-app[data-theme=atlas] .jmc-smart-workspace fieldset,
+.jmc-app[data-theme=atlas] .jmc-smart-lock,
+.jmc-app[data-theme=atlas] .atlas-smart-steps > * {
+  background: #11151f;
+  border-color: var(--atlas-border);
+  border-radius: 14px;
+  box-shadow: var(--atlas-inset);
+}
+.jmc-app[data-theme=atlas] .jmc-export-actions,
+.jmc-app[data-theme=atlas] .jmc-export-workspace .jmc-export-dialog {
+  background: #0f131c;
+  border-color: var(--atlas-border);
+  border-radius: 14px;
+}
+.jmc-app[data-theme=atlas] .atlas-system-workspace .atlas-system-nav-btn { border-radius: 8px; }
+.jmc-app[data-theme=atlas] .atlas-kv-grid > div {
+  background: #0a0d14;
+  border-color: var(--atlas-border);
+  border-radius: 10px;
+}
+.jmc-app[data-theme=atlas] .atlas-kv-grid dd { color: var(--atlas-accent); }
+
+/* ---------- STATUS BAR ---------- */
+.jmc-app[data-theme=atlas] [data-testid=atlas-status-bar] {
+  background: #080a0f;
+  border-top-color: var(--atlas-border);
+}
+.jmc-app[data-theme=atlas] .atlas-status-pill {
+  border-radius: 999px;
+}
+
+/* Scrollbars: static, thin */
+.jmc-app[data-theme=atlas] * { scrollbar-color: #2a3448 #0a0d14; }
+
+@media (prefers-reduced-motion: reduce) {
+  .jmc-app[data-theme=atlas] * { transition: none !important; animation: none !important; }
+}
