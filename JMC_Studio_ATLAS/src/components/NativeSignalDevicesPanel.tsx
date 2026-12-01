@@ -5,20 +5,25 @@
  */
 import { useEffect, useState } from 'react';
 import type { HardwareSettings } from '../types/studio';
-import { getSignalDevices, getNativeWorkspaceStatus, type NativeWorkspaceStatus, type SignalDevicesResponse } from '../utils/signalCoreClient';
+import { getSignalDevices, getNativeWorkspaceStatus, type NativeWorkspaceStatus, type NativeMonitorProfile, type SignalDevicesResponse } from '../utils/signalCoreClient';
 
+export type NativeMonitorPhase='off'|'opening'|'active'|'closing'|'error';
+export type NativeMonitorAction=(action:'start'|'stop',profile?:NativeMonitorProfile,channel?:number)=>Promise<void>;
 interface NativeSignalDevicesPanelProps {
   settings: HardwareSettings;
   onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
+  nativeMonitorPhase?: NativeMonitorPhase;
+  onNativeMonitoring?: NativeMonitorAction;
 }
 
 const DEFAULT_CHANNELS = [1, 2];
 
-export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeSignalDevicesPanelProps) {
+export function NativeSignalDevicesPanel({ settings, onUpdateSettings, nativeMonitorPhase='off', onNativeMonitoring }: NativeSignalDevicesPanelProps) {
   const [data, setData] = useState<SignalDevicesResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [runtime,setRuntime]=useState<NativeWorkspaceStatus|null>(null);
+  const [monitorChannel,setMonitorChannel]=useState(1);
 
   const backend = settings.audioDriverBackend ?? 'webaudio';
   const sampleRate = settings.sampleRatePreferred ?? 48000;
@@ -66,8 +71,18 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
   const knownChannels=selectedDevice?.inputChannels||selectedDevice?.mixChannels||0;
   // ASIO registry enumeration does not report channel count until the driver is opened.
   // Unknown is not eight channels: allow the supported selection range and validate on open.
-  const maxCh=Math.min(32,knownChannels||32);
-  const deviceBusy=Boolean(runtime?.owner);
+  const maxCh=Math.min(32,runtime?.profile?.inputChannels||knownChannels||32);
+  const deviceBusy=Boolean(runtime?.owner)||nativeMonitorPhase!=='off';
+  const switching=nativeMonitorPhase==='opening'||nativeMonitorPhase==='closing';
+  const canStart=Boolean(runtime?.enabled&&onNativeMonitoring&&!deviceBusy&&monitorChannel>=1&&monitorChannel<=maxCh&&(backend==='asio'&&settings.nativeAudioDeviceId||backend==='synthetic'&&isQaMode));
+  async function changeMonitoring(action:'start'|'stop'){
+    if(!onNativeMonitoring)return;
+    setError('');
+    try{
+      await onNativeMonitoring(action,action==='start'?{backend:backend==='synthetic'?'synthetic':'asio',device:settings.nativeAudioDeviceId||undefined,sampleRate,blockFrames:bufferFrames,outputFirst:0,...(backend==='synthetic'?{inputChannels:knownChannels||2}:{})}:undefined,monitorChannel-1);
+      setRuntime(await getNativeWorkspaceStatus());
+    }catch(e){setError(e instanceof Error?e.message:String(e));}
+  }
 
   return (
     <div style={{ marginTop: '12px', padding: '10px', border: '1px solid rgba(255,255,255,0.14)', borderRadius: '8px', fontSize: '12px', display: 'grid', gap: '8px' }}>
@@ -231,6 +246,22 @@ export function NativeSignalDevicesPanel({ settings, onUpdateSettings }: NativeS
         {backend==='asio'&&!runtime?.enabled && <div>ASIO: captura nativa. Monitoreo bidireccional en validación técnica; aún no habilitado.</div>}
         {backend!=='webaudio'&&!knownChannels&&<div>El número real de entradas se confirma al abrir el driver.</div>}
       </div>
+      {onNativeMonitoring&&(runtime?.enabled||nativeMonitorPhase!=='off')&&(
+        <section className="rounded border border-[#2B303B] p-3 grid gap-2" aria-label="Validación de monitoreo ASIO">
+          <strong>Monitoreo nativo · Validación técnica</strong>
+          <span>Selecciona el driver ASIO y una entrada mono. Salida física 1/2. Usa la pista de audio armada con IN/AUTO; VSTi en sus pistas MIDI.</span>
+          <label>Entrada de monitoreo <select aria-label="Entrada mono de monitoreo ASIO" disabled={deviceBusy} value={monitorChannel} onChange={e=>setMonitorChannel(Number(e.target.value))}>
+            {Array.from({length:maxCh},(_,i)=><option key={i+1} value={i+1}>In {i+1}</option>)}
+          </select></label>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="atlas-btn-primary" data-testid="native-monitor-start" disabled={!canStart||switching} onClick={()=>void changeMonitoring('start')}>Activar monitoreo nativo</button>
+            <button type="button" data-testid="native-monitor-stop" disabled={switching||(nativeMonitorPhase==='off'&&runtime?.owner?.kind!=='native-workspace')} onClick={()=>void changeMonitoring('stop')}>Cerrar monitoreo nativo</button>
+          </div>
+          <span role="status">Estado de la transición: {nativeMonitorPhase}</span>
+          {runtime?.profile&&<span>Latencia informada por driver: entrada {runtime.profile.inputLatencyFrames>=0?((runtime.profile.inputLatencyFrames/runtime.profile.sampleRate)*1000).toFixed(2)+' ms':'no informada'} · salida {runtime.profile.outputLatencyFrames>=0?((runtime.profile.outputLatencyFrames/runtime.profile.sampleRate)*1000).toFixed(2)+' ms':'no informada'}. No incluye procesamiento ni mide latencia física total.</span>}
+          <span>Durante esta validación se liberan cámara/micrófono y se suspende el audio del navegador. Grabación, reproducción audiovisual y exportación se habilitan al cerrar.</span>
+        </section>
+      )}
       {error && <p role="alert" style={{ color: '#f87171', margin: '2px 0' }}>{error}</p>}
       {data && (
         <div style={{ display: 'grid', gap: '3px', maxHeight: '110px', overflowY: 'auto', opacity: 0.88 }}>
