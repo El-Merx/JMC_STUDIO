@@ -87,6 +87,7 @@ export function startNativeRecording(opts: {
   block?: number;
   format?: 'float32' | 'pcm24';
   durationSec?: number;
+  projectPositionSec?: number;
   realtime?: boolean;
 }) {
   return jsonFetch<{ ok: boolean; sessionId: string; state: string; backend: string; sampleRate: number; blockFrames: number | null; requestedSampleRate: number; requestedBlockFrames: number; startedInfo: NativeStartedInfo; arm: number[] }>(
@@ -117,3 +118,16 @@ export async function fetchNativeChannelWav(sessionId: string, channel: number):
 export function discardNativeRecording(sessionId: string) {
   return jsonFetch<{ ok: boolean }>(`/api/signal/record/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
 }
+
+export interface NativeRecoveredTake {
+  id:string;state:'done'|'interrupted';recoverable:boolean;frames:number;sampleRate:number;
+  format:'pcm24'|'float32';arm:number[];backend:string;device:string;startedAt:number;updatedAt:number;
+  projectPositionSec:number|null;reason:string;
+}
+export const listNativeRecoveredTakes=()=>jsonFetch<{ok:boolean;enabled:boolean;takes:NativeRecoveredTake[]}>('/api/signal/recovery');
+export async function fetchRecoveredNativeWav(id:string,channel:number):Promise<ArrayBuffer>{
+  const res=await fetch('/api/signal/recovery/'+encodeURIComponent(id)+'/channel/'+channel,{headers:H});
+  if(!res.ok)throw Error('No se pudo recuperar la entrada '+(channel+1)+'.');
+  return res.arrayBuffer();
+}
+export const discardRecoveredNativeTake=(id:string)=>jsonFetch<{ok:boolean}>('/api/signal/recovery/'+encodeURIComponent(id),{method:'DELETE'});
