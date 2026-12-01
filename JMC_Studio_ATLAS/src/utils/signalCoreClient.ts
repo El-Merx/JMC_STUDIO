@@ -65,6 +65,10 @@ export interface NativeWorkspaceStatus {
   lastError: string;
 }
 export const getNativeWorkspaceStatus = () => jsonFetch<NativeWorkspaceStatus>('/api/live/native-workspace');
+export type NativeMonitorProfile = {backend:'asio'|'synthetic';device?:string;sampleRate:number;blockFrames:number;outputFirst?:number;inputChannels?:number};
+export function setNativeWorkspace(action:'start'|'stop',profile?:NativeMonitorProfile) {
+  return jsonFetch<NativeWorkspaceStatus>('/api/live/native-workspace',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,profile})});
+}
 
 /** UI channels are 1-based; SIGNAL CORE and WAV channel IDs are 0-based. */
 export function toNativeChannelIndices(channels: readonly number[]): number[] {
