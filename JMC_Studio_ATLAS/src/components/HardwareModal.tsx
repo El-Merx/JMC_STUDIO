@@ -1,7 +1,7 @@
 import {readAudioPrecision,saveAudioPrecision,audioPrecisionDefaults,type AudioPrecision} from '../audio/audioPrecision';
 import {saveHardware} from "../utils/desktopU1.mjs";
 import { useState } from 'react';
-import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
+import { NativeSignalDevicesPanel, type NativeMonitorAction, type NativeMonitorPhase } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
 import { StorageManagerPanel } from './StorageManagerPanel';
 import { StudioGuideContent } from './StudioGuideModal';
@@ -38,6 +38,8 @@ interface HardwareModalProps {
   inputClipping: boolean;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
+  nativeMonitorPhase?:NativeMonitorPhase;
+  onNativeMonitoring?:NativeMonitorAction;
   onRequestPermissions: () => void;
   onRefreshDevices: () => void;
   onInputClipChange: (clip: boolean) => void;
@@ -56,6 +58,8 @@ export function HardwareModal({
   inputClipping,
   onClose,
   onUpdateSettings,
+  nativeMonitorPhase,
+  onNativeMonitoring,
   onRequestPermissions,
   onRefreshDevices,
   onInputClipChange,
@@ -538,7 +542,7 @@ export function HardwareModal({
               </div>
             )}
           </div>
-          <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
+          <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} nativeMonitorPhase={nativeMonitorPhase} onNativeMonitoring={onNativeMonitoring} />
           </>}
           {activeTab === 'midi' && <MidiLivePanel />}
           {activeTab === 'trace' && <SignalTracePanel />}
