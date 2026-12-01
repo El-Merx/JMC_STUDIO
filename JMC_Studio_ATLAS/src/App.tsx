@@ -43,7 +43,7 @@ import {
 } from './utils/workspaceLayout';
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
-import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, toNativeChannelIndices, getNativeWorkspaceStatus, type NativeMonitorProfile } from './utils/signalCoreClient';
+import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, fetchRecoveredNativeWav, type NativeRecoveredTake, toNativeChannelIndices, getNativeWorkspaceStatus, type NativeMonitorProfile } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import {
@@ -341,6 +341,10 @@ export default function App() {
   // Hardware hook (camera, audio input, output sink, Pure Music Mode)
   const hardware = useMediaHardware();
   const nativeMonitorLockRef=useRef(false);
+  const nativeTakeImportRef=useRef(false);
+  const [nativeTakeImportBusy,setNativeTakeImportBusy]=useState(false);
+  const nativeTakeProjectRef=useRef(workspaceGeneration);
+  nativeTakeProjectRef.current=workspaceGeneration;
   const nativeMonitorBusyRef=useRef(false);
   const [nativeMonitorPhase,setNativeMonitorPhase]=useState<'off'|'opening'|'active'|'closing'|'error'>('off');
 
@@ -1753,6 +1757,28 @@ export default function App() {
     ]
   );
 
+  async function importRecoveredNativeTake(take:NativeRecoveredTake,channels:number[]){
+    if(nativeTakeImportRef.current||projectsBusy||nativeMonitorBusyRef.current||preparingRecordingRef.current||stopRecordingInFlightRef.current||!['stopped','paused'].includes(statusRef.current))throw Error('Detén el transporte antes de recuperar audio.');
+    if(!take.recoverable||!channels.length||channels.some(ch=>!take.arm.includes(ch)))throw Error('Toma no recuperable.');
+    if(take.frames*8*channels.length>192*1024*1024)throw Error('La toma supera el límite de importación en memoria. Importa entradas por separado.');
+    nativeTakeImportRef.current=true;setNativeTakeImportBusy(true);
+    const generation=nativeTakeProjectRef.current;
+    const position=take.projectPositionSec??0;
+    const entries:NativeTakeEntry[]=[];
+    try{
+      for(const channel of channels){
+        const raw=await fetchRecoveredNativeWav(take.id,channel);
+        const audioBuffer=nativeTakeBuffer(raw,{frames:take.frames,sampleRate:take.sampleRate});
+        const blob=new Blob([raw],{type:'audio/wav'});
+        entries.push({channel,blob,audioBuffer,videoUrl:URL.createObjectURL(blob)});
+      }
+      if(generation!==nativeTakeProjectRef.current||!['stopped','paused'].includes(statusRef.current))throw Error('La sesión cambió durante la recuperación. La copia permanece en disco.');
+      setTracks(prev=>appendNativeTakeTracks(prev,entries,{device:take.device||take.backend,backend:take.backend,startSec:position,recordedAt:take.startedAt,recovered:true}));
+      setBannerNotice('Recuperación incorporada como '+entries.length+' pistas nuevas. Guarda el proyecto. '+(take.projectPositionSec===null?'Posición original desconocida; se insertó en 00:00.':''));
+    }catch(error){entries.forEach(e=>URL.revokeObjectURL(e.videoUrl));throw error;}
+    finally{nativeTakeImportRef.current=false;setNativeTakeImportBusy(false);}
+  }
+
   // Main Record / Overdub Toggle (supports optional overrideTrackId for 1-click tile record/rerecord)
   const handleRecordToggle = useCallback(
     async (overrideTrackId?: number) => {
@@ -2902,6 +2928,8 @@ export default function App() {
           metronome={metronome}
           liveStream={hardware.liveStream}
           onOpenHardwareModal={() => setHardwareModalOpen(true)}
+          onImportNativeTake={importRecoveredNativeTake}
+          nativeTakeImportBusy={nativeTakeImportBusy||projectsBusy}
           onBackupNow={() => {
             setProjectsStatusMsg(null);
             void refreshSavedProjects();
