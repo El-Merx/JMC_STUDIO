@@ -45,7 +45,7 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
     id: 'mix',
     label: 'Mezcla',
     defaults: { browser: false, inspector: false, dock: false },
-    allowBrowser: false,   // SIGNAL CONSOLE owns the shared contextual Right Dock (Inspector / Plugins)
+    allowBrowser: true,    // U07: Universal JMC Browser accessible on demand in Mezcla (default closed)
     allowInspector: false,
     allowDock: true,
   },
