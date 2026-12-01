@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <thread>
@@ -216,13 +218,14 @@ static int cmdRecord() {
     if (arm.empty()) for (uint32_t c = 0; c < cap->channels(); ++c) arm.push_back(c);
     for (uint32_t c : arm) if (c >= cap->channels()) return fail("canal armado fuera de rango: " + std::to_string(c));
 
-    std::string mk;
-#if defined(_WIN32)
-    mk = "mkdir \"" + outDir + "\" 2>nul";
-#else
-    mk = "mkdir -p '" + outDir + "'";
-#endif
-    if (std::system(mk.c_str()) != 0) { /* may already exist */ }
+    std::error_code dirError;
+    std::filesystem::create_directories(std::filesystem::u8path(outDir), dirError);
+    if (dirError) return fail("no se pudo crear directorio de captura");
+    const double duration = argNum("duration", 0);
+    const uint64_t maxFrames = (uint64_t(UINT32_MAX) - 37) / (pcm24 ? 3u : 4u);
+    if (!std::isfinite(duration) || duration < 0 || duration * cap->sampleRate() > maxFrames) return fail("duracion fuera de rango WAV");
+    const uint64_t targetFrames = duration > 0 ? std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(duration * cap->sampleRate()))) : maxFrames;
+    const bool offlineSynthetic = synth && !synth->realtime;
 
     const size_t A = arm.size();
     std::vector<WavStreamWriter> writers(A);
@@ -237,7 +240,7 @@ static int cmdRecord() {
     SpscRing ring(static_cast<size_t>(argNum("ring-sec", 2.0) * cap->sampleRate()), A);
     std::atomic<uint64_t> overrunFrames{0}, capturedFrames{0};
     std::vector<float> scratch(65536 * A);
-    std::atomic<bool> stopWriter{false};
+    std::atomic<bool> stopWriter{false}, writerFailed{false};
     std::vector<double> peaks(A, 0.0), sumSq(A, 0.0);
     std::atomic<uint64_t> writtenFrames{0};
     const long long stallMs = static_cast<long long>(argNum("stall-ms", 0));
@@ -265,21 +268,32 @@ static int cmdRecord() {
                     if (a > peaks[c]) peaks[c] = a;
                     sumSq[c] += static_cast<double>(v) * v;
                 }
-                writers[c].write(mono.data(), n);
+                if (!writers[c].write(mono.data(), n)) { writerFailed = true; break; }
             }
+            if (writerFailed) break;
             writtenFrames += n;
         }
     });
 
     const uint32_t devCh = cap->channels();
     auto cb = [&](const float* in, size_t frames, size_t channels) {
-        // real-time thread: only copies + lock-free push; no allocation, no locks
+        // Physical and realtime capture never wait for disk. Only the offline QA generator
+        // can yield until space is available, since it has no hardware clock or deadlines.
+        const uint64_t already = capturedFrames.load();
+        if (writerFailed || already >= targetFrames) return;
+        frames = static_cast<size_t>(std::min<uint64_t>(frames,targetFrames-already));
         size_t done = 0;
         while (done < frames) {
             size_t take = std::min<size_t>(frames - done, 65536);
             for (size_t i = 0; i < take; ++i)
                 for (size_t c = 0; c < A; ++c) scratch[i * A + c] = in[(done + i) * channels + arm[c]];
             size_t w = ring.write(scratch.data(), take);
+            if (offlineSynthetic) {
+                while (w < take && !writerFailed) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    w += ring.write(scratch.data()+w*A,take-w);
+                }
+            }
             if (w < take) overrunFrames += take - w;
             done += take;
         }
@@ -313,15 +327,14 @@ static int cmdRecord() {
     });
     stdinWatcher.detach();
 
-    const double duration = argNum("duration", 0);
     auto t0 = std::chrono::steady_clock::now();
     auto lastProgress = t0;
-    while (!stopRequested && !cap->needsReopen()) {
+    while (!stopRequested && !cap->needsReopen() && !writerFailed && capturedFrames.load() < targetFrames) {
         cap->serviceEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         auto now = std::chrono::steady_clock::now();
         double el = std::chrono::duration<double>(now - t0).count();
-        if (duration > 0 && static_cast<double>(capturedFrames.load()) / cap->sampleRate() >= duration) break;
+        if (capturedFrames.load() >= targetFrames) break;
         if (arg("progress", "1") == "1" && now - lastProgress > std::chrono::milliseconds(500)) {
             lastProgress = now;
             JsonValue p = JsonValue::makeObject();
@@ -338,7 +351,7 @@ static int cmdRecord() {
     writer.join();
 
     JsonValue files = JsonValue::makeArray();
-    bool allOk = true;
+    bool allOk = !writerFailed && !cap->needsReopen();
     for (size_t i = 0; i < A; ++i) {
         uint64_t fr = writers[i].frames();
         allOk = writers[i].close() && allOk;
@@ -359,7 +372,8 @@ static int cmdRecord() {
     o.set("writtenFrames", JsonValue::makeInt(static_cast<int64_t>(writtenFrames.load())));
     o.set("overrunFrames", JsonValue::makeInt(static_cast<int64_t>(overrunFrames.load())));
     o.set("deviceXruns", JsonValue::makeInt(static_cast<int64_t>(cap->deviceXruns.load())));
-    o.set("interrupted", JsonValue::makeBool(cap->needsReopen()));
+    o.set("interrupted", JsonValue::makeBool(cap->needsReopen() || writerFailed));
+    if (writerFailed) o.set("error", JsonValue::makeString("fallo de escritura WAV"));
     o.set("format", JsonValue::makeString(pcm24 ? "pcm24" : "float32"));
     o.set("files", std::move(files));
     emitLine(std::move(o));
