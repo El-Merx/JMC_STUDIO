@@ -69,7 +69,7 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
       if(p.startsWith('/api/signal/recovery/')&&journal){
         const parts=p.slice('/api/signal/recovery/'.length).split('/'),id=decodeURIComponent(parts[0]);
         if(activeRecordingId===id||['starting','recording','finalizing'].includes(sessions.get(id)?.state))return sendJson(res,409,{ok:false,message:'La toma aún está activa.'});
-        if(parts.length===3&&parts[1]==='channel'&&req.method==='GET'&&/^\\d+$/.test(parts[2]))return await journal.download(id,Number(parts[2]),res);
+        if(parts.length===3&&parts[1]==='channel'&&req.method==='GET'&&/^[0-9]+$/.test(parts[2]))return await journal.download(id,Number(parts[2]),res);
         if(parts.length===1&&req.method==='DELETE'){
           const existing=sessions.get(id);
           if(existing)await cleanupSession(existing,{discard:true});else await journal.discard(id);
@@ -160,7 +160,7 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
             sess.state='finalizing';
             sess.result=finalRes;
             sess.lease?.release();
-            try{if(take)await take.finish(finalRes);}
+            try{if(take){const verified=await take.finish(finalRes);if(!verified.ok)sess.result={...finalRes,ok:false,interrupted:true,error:finalRes?.error||'Toma incompleta; revisa Recuperación de tomas nativas.'};}}
             catch(e){sess.result={...finalRes,ok:false,error:'No se confirmó el respaldo de la toma: '+e.message};}
             sess.state=sess.result?.ok?'done':'error';
             if(activeRecordingId===id)activeRecordingId=null;
@@ -270,7 +270,7 @@ export function signalCoreApi({ record = startRecording, startupTimeoutMs = 1500
     handle,
     active: () => Boolean(activeRecordingId),
     close: async () => {
-      for (const s of [...sessions.values()]) await cleanupSession(s);
+      await Promise.allSettled([...sessions.values()].map(s=>cleanupSession(s)));
     },
   };
 }
