@@ -1,42 +1,46 @@
-# JMC Studio ATLAS 3.5.0 — ATLAS Precision Workspace & SIGNAL Console · Estado de Ingeniería (`STATUS.md`)
+# JMC Studio ATLAS 3.5.1 — SIGNAL STABILITY & PERFORMANCE · Estado de Ingeniería (`STATUS.md`)
 
 - **Rama activa**: `engineering/atlas-native-complete` (protegidas intactas: `main`=`6c5fec6d`, `baseline-3.0.1`=`6c5fec6d`, `audit/3.1.0`=`e50e256d`).
-- **Versión consolidada**: `3.5.0` — ATLAS Precision Workspace & SIGNAL Console (candidatos previos `3.2.1`..`3.4.0` conservados íntegros).
-- **Transparencia de entorno**: toda la compilación Windows x64, despliegue limpio, E2E real sobre Electron instalado y las 9 capturas PNG a `1366×768` se ejecutaron en el runner oficial `windows-latest` de GitHub Actions (no en el computador físico del propietario). La validación física en Windows con interfaz UMC1820, controlador MIDI M-Vave SMK25, archivo binario original de *Historia Negra*, plugins comerciales (SWAM/Ample/Mantra) y escalado DPI 125%/150% queda marcada como **pendiente de validación física**.
+- **Versión consolidada**: `3.5.1` — SIGNAL STABILITY & PERFORMANCE (conserva íntegramente la estética Precision Workspace & SIGNAL Console de `3.5.0`, compatibilidad verificada de carga de EZdrummer y candidatos previos `3.2.1`..`3.5.0`).
+- **Transparencia de entorno**: toda la compilación Windows x64, despliegue limpio, pruebas automatizadas (`S01–S11`), E2E real sobre Electron instalado y las capturas PNG a `1366×768` se ejecutaron en el runner oficial `windows-latest` de GitHub Actions (no en el computador físico del propietario). La validación física en Windows con Roland SRX Piano 1, EZdrummer, Mantra, interfaz UMC1820, controlador MIDI M-Vave SMK25 y escalado DPI 125%/150% queda marcada como **pendiente de validación física**.
 
-## Transformación UI/UX Completa en `3.5.0` (Preservando 100 % de los Motores Reales)
+## Correcciones Estructurales Implementadas en `3.5.1` (`S01–S11` + Diagnóstico P0)
 
-1. **Design System Centralizado (`src/styles/atlas-tokens.css` + `src/index.css`)**:
-   - Los 15 tokens obligatorios aplicados de forma semántica: Canvas `#101319`, Surface `#161A21`, Panel `#1C212A`, Elevated `#242B35`, Hover `#2B3440`, Border `#303742`, Accent `#52D9C7`, Primary `#EDF1F7`, Secondary `#A7B2C2`, Muted `#788596`, Record `#EF535F`, Monitor `#70A5F5`, Success `#63C68C`, Warning `#E9B75B`, MIDI `#AB91E8`.
-   - Tipografía `Inter` (UI) + `IBM Plex Mono` (lecturas técnicas), espaciado `4..32 px`, radios `4..8 px` (`12 px` diálogos), logotipo oficial JMC Studio conservado.
-2. **Persistent Desktop Workspace Shell (`TopTransportBar.tsx`, `App.tsx`, `AtlasStatusBar.tsx`)**:
-   - **Barra de título**: `36 px` exactos (`data-testid="atlas-title-bar"`).
-   - **Transporte global**: `52 px` exactos (`data-testid="atlas-transport-bar"`), único transporte compartido con Tap Tempo operativo durante reproducción.
-   - **Navegación lateral plegable**: `56 px` contraída ↔ `184 px` expandida (`data-testid="atlas-sidebar"`), persistida en `localStorage`, con los **7 espacios**: `Inicio`, `Grabación`, `Mezcla`, `Edición`, `Smart Session`, `Exportación`, `Sistema`.
-   - **Dock contextual derecho**: compartido (`Plugins | Inspector`) en SIGNAL Console, `0 px` al cerrarse.
-   - **Barra de estado inferior**: `28 px` exactos (`data-testid="atlas-status-bar"`) con telemetría real (`SIGNAL RT`, frecuencia de muestreo, latencia real con procedencia explícita o `N/D`, estado de transporte, respaldo y acceso rápido a `TRACE` / `Almacenamiento`).
-3. **SIGNAL CONSOLE (`MixerPanel.tsx`, `ChannelInsertRack.tsx`, `PluginBrowserDrawer.tsx`)**:
-   - Consola vertical alineada: **Estándar `96 px`**, **Compacto `76 px`**, **Master `116 px`** anclado a la derecha, eliminando controles redundantes de anchura.
-   - Orden vertical estricto: Identificador → Input → Inserts (ranura diferenciada **VSTi** + insertos FX) → Sends → Pan → Arm/Monitor independientes → Mute/Solo → Fader + Medidor → Output → Nombre.
-   - Canales de Audio, Instrumento VSTi, Acompañamiento (`REF`), Buses (`BUS`) y Master; scroll horizontal inferior + `Shift + rueda`; Plugin Browser con búsqueda, fabricante, categorías, favoritos, recientes y diagnóstico real.
-4. **System Center (`SystemWorkspace.tsx`), Smart Session (`ReferencePanel.tsx`) y Edición (`TrackTimeline.tsx`)**:
-   - **`Sistema`** unifica las 10 secciones requeridas sin ventanas flotantes de navegación y sin métricas ficticias (`N/D` cuando un dato no está instrumentado).
-   - **Smart Session** organizado en 4 etapas explícitas: `01 Importar → 02 Analizar → 03 Revisar → 04 Integrar`.
-   - **Edición**: `Ctrl + rueda` (zoom) + `Shift + rueda` (desplazamiento horizontal), encabezados fijos, playhead global único, sin línea de tiempo de video no funcional.
+1. **`S01` Reloj RT Monotónico + Catch-Up Windows (`server/signal-live-engine.mjs`)**:
+   - Reemplazo del `setInterval` truncado a milisegundos enteros (`5.000 ms` vs `5.333 ms` → `+6.7%` overdrive / `-33%` underdrive) por lazo monotónico `hrtime.bigint()` con ventana de catch-up adaptativa (hasta 4 bloques vencidos por despertar del reloj de `15.625 ms` en Windows) y métricas reales (`cadenceRatio`, `skippedTicks`, `p50/p95/p99`, `xruns`).
+2. **`S02` Framing Binario `JMCP` + Backpressure WS (`server/signal-live-ws.mjs`, `src/audio/midiLiveService.ts`)**:
+   - Encabezado binario `JMCP` de 24 bytes (magic, versión, `seq`, `sampleRate`, `frames`, `channels`) sobre WebSocket con control de `bufferedAmount` y contadores honestos `wsDroppedFrames` / `seqGaps`.
+3. **`S03` AudioWorklet con Preroll y Crossfade (`src/audio/live-vst-output-worklet.js`, `src/audio/midiLiveService.ts`)**:
+   - Ring buffer preasignado en `'jmc-live-vst-output'` con preroll objetivo `max(1024, blockSize * 3)` (~`21.3 ms` @ 48 kHz), crossfade lineal en underrun/overflow, telemetría de cola en tiempo real (`workletQueueMs`, `underruns`, `overruns`) y sin `Date.now()` ni allocations por bloque.
+4. **`S04` Aislamiento de Rutas Paralelas y Limiter Transparente (`server/signal-live-engine.mjs`, `src/utils/audioMath.ts`)**:
+   - Despacho paralelo con `Promise.allSettled`, protección contra `NaN`/`Infinity`, soft-clipper transparente previo a saturación y reporte explícito de `clippedSamplesBeforeLimit`.
+5. **`S05` Negociación Real de Buses VST3 (`native/vst3/host/host_core.h`)**:
+   - Consulta de buses de entrada/salida de audio y eventos (`IComponent::getBusCount`/`getBusInfo`/`activateBus`), arreglos de canales reales sin asumirse 1:1 fijo, y soporte limpio para instrumentos VSTi de 0 entradas / 2 salidas y FX estéreo.
+6. **`S06` Aislamiento de Controlador + `ProcessContext` Real (`native/vst3/host/host_core.h`, `native/vst3/host/main.cpp`)**:
+   - Separación del hilo de audio respecto al controlador/UI y relleno real de `ProcessContext` (estado `kPlaying`, `sampleRate`, `projectTimeSamples`, `tempo`, compás).
+7. **`S07` Arranque Seguro de Librerías Pesadas y Protocolo Binario (`server/vst-host.mjs`, `native/vst3/host/main.cpp`)**:
+   - Timeout de arranque separado (`25 s` por defecto para librerías pesadas como EZdrummer manteniendo compatibilidad intacta), drenaje continuo de `stderr` y centinela binario de error `0xFFFFFFFF` para evitar desincronización de stream.
+8. **`S08` Escritor Incremental de WAV Seco (`server/signal-live-engine.mjs`)**:
+   - Escritura `O(blockSize)` en disco (`createIncrementalDryWavWriter` con offset explícito `writePos = 44`) y actualización del encabezado RIFF al cierre sin concatenar buffers gigantes en RAM.
+9. **`S09` MIDI Nativo de Primera Clase sin Conversión Obligatoria a WAV (`src/App.tsx`, `src/components/TrackTimeline.tsx`, `src/components/MidiPianoRollModal.tsx`, `src/audio/StudioAudioEngine.ts`)**:
+   - Play habilitado con 0 tomas/0 WAVs cuando existen clips MIDI; clips MIDI visibles en Edición con barras mini piano-roll y acceso directo al editor (nunca `"Sin toma"`); congelado/bounce reversible a WAV y exportación WAV operativa; corrección de cierre obsoleto React (`clipRef`) en `MidiPianoRollModal` al encadenar ediciones rápidas.
+10. **`S10` Monitoreo Vocal Continuo y Latencia Honesta Separada (`src/audio/midiLiveService.ts`, `src/audio/StudioAudioEngine.ts`, `src/components/AtlasStatusBar.tsx`)**:
+    - Monitoreo vocal `ON` (continuo incluso con transporte detenido), `AUTO` y `OFF` (silencio real), ruteo a través de cadena FX/VST3 → Master → auriculares sin doble monitoreo, captura seca pre-FX preservada, y barra de estado con desglose transparente (`AudioContext base+salida` + `cola` del worklet).
+11. **`S11` Inspector Oculto por Defecto + Exportación Técnica Sanitizada (`P0`) (`src/utils/workspaceLayout.ts`, `src/App.tsx`, `src/components/MixerPanel.tsx`, `src/components/SystemWorkspace.tsx`)**:
+    - Inspector y dock derecho ocultos por defecto al arrancar, cambiar de módulo o cargar proyecto; nunca se auto-abren al seleccionar pista, insertar plugin o importar MIDI.
+    - Exportación de diagnóstico técnico sanitizado (TXT + JSON) en `Sistema` (`SystemWorkspace.tsx`) sin rutas/secretos sensibles.
 
-## Evidencia Verificada de CI Windows x64 (`ATLAS 3.5.0`)
-- **Commit compilado**: `502b0bf55e2c9da1a4960d6ef6f4c526d269d17f` (`502b0bf`)
-- **Run verde Windows x64**: [`46548897938`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46548897938) (`13m0s`, **100 % verde**)
-- **E2E real sobre Electron instalado a `1366×768` (`11/11 OK`) + inspección visual directa de las capturas PNG**:
-  - `home_render_precision_350`: `titleBarH: 36`, `transportH: 52`, `sidebarW: 56` (`sidebarToggledW: 184`), `statusBarH: 28`, `shellLeft: 56`, `shellRight: 1366`, docks cerrados (`0 px`).
-  - `signal_console_350`: `stripStandardW: 96`, `stripCompactW: 76`, `masterW: 116`, `busCreated: true`, `vstiTrackCreated: true`, `channelInsertCount: 2` (`ChannelFX` + `Parametric EQ`), sin pestañas redundantes.
-  - `workspace_precision_geometry_350`: `smartStepsCount: 4`, `systemSectionsCount: 10`, Edición lado a lado (`browserRight: 292 === mainLeft: 292`, `mainRight: 1106 === inspectorLeft: 1106`).
-  - `signal_realtime_pcm_sink_rt01` (transporte detenido, `masterPeak: 0.125`), `webmidi_permission_d01` (`sysexEnabled: false`), `midi_piano_roll_ui`, `vst3_native_gui_win32_handshake` (`HWND` real, cierre limpio), `projects_modal_sqlite_save` (`E2E Electron 3.5.0`).
-- **Artefacto instalador privado**: `atlas-3.5.0-candidate-setup-46548897938` (ID `15440429023`, `684,056,609` bytes / `652.37 MB`)
-  - **SHA-256 de `JMC_Studio_ATLAS_3.5.0_Setup.exe` (binario extraído)**: `9F4EEC5146314B672B068AC92C7B511FCDA54F0F19376BE280AC4D745B31B4DF`
-  - **SHA-256 del archivo ZIP contenedor del artefacto**: `42b0e464dba426ad935ddb0b8033b1dc3943626efc690990cd4b8e16470fe381`
-- **Artefacto de evidencias CI**: `atlas-3.5.0-ci-evidence-46548897938` (ID `15440428964`, `11,308,390` bytes, ZIP SHA-256 `51b2c85cd162c26be786f0796a007767f14ed187bb57823cbff38b9a625a4758`)
+## Evidencia Verificada de CI Windows x64 (`ATLAS 3.5.1`)
+- **Commit compilado**: `3acc988616e094c932aa1d9adca9b814c32d7594` (`3acc988`)
+- **Run verde Windows x64**: [`46568896720`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46568896720) (`15m14s`, **100 % verde — 16/16 pasos**)
+- **Métricas cuantitativas reales**:
+  - Benchmark local 1.0 s (`PolySynth` 3 voces @ 48 kHz / 256 fr): `187` bloques entregados vs `187.9` esperados (`cadenceRatio = 0.9954`), `p50 = 0.471 ms`, `p95 = 2.800 ms`, `p99 = 3.393 ms` (< `5.333 ms` presupuesto), `xruns: 0`, `droppedBlocks: 0`, `skippedTicks: 0`, `overruns: 0`, `underruns: 0`, `wsDroppedFrames: 0`, `seqGaps: 0`, `clippedSamplesBeforeLimit: 0`.
+  - E2E real sobre Electron Windows x64 (`12/12 OK` a `1366×768` + inspección visual directa de las 4 capturas PNG): `engineRunning: true`, `outputSinksConnected: 1`, `blocksRendered: 161`, `masterPeak: 0.125`, `blockPeriodMs: 5.333`, `skippedTicks: 0`, `wsDroppedFrames: 0`; editor VST3 nativo Win32 `hwnd: 0xa005e` (`420×180`, cierre limpio); `S09` Play habilitado con 0 WAVs y clip MIDI visible en Edición; `S11` inspector cerrado en Grabación y Mezcla (`recordInspectorAttr: "false"`).
+- **Artefacto instalador privado**: `atlas-3.5.1-candidate-setup-46568896720` (ID `15449424989`, `684,079,609` bytes / `652.4 MiB`)
+  - **SHA-256 de `JMC_Studio_ATLAS_3.5.1_Setup.exe` (binario extraído)**: `516D9D37479A61BA216BFA2E0986730CC59061E06FF4057AB18694D55FC117FB`
+  - **SHA-256 del archivo ZIP contenedor del artefacto**: `4cf6c6f7656133cc2c7ab58c7f6969c7f97cb3a323160287e62793bc3e0dc6d8`
+- **Artefacto de evidencias CI**: `atlas-3.5.1-ci-evidence-46568896720` (ID `15450640924`, `11,351,524` bytes / `10.8 MiB`, ZIP SHA-256 `4743c373c58ebbd87f1a87074b59456794ac56078fe5b7feb39bd3bb5b880155`)
 
 ## Dictamen de Estado
-- **GO PARA VALIDACIÓN PRIVADA** (instalación convencional y pruebas físicas del propietario en Windows con UMC1820, M-Vave SMK25, binario original de Historia Negra, plugins VST3/VSTi comerciales y escalado DPI 100%/125%/150%).
+- **GO PARA VALIDACIÓN PRIVADA** (instalación convencional y pruebas físicas del propietario en Windows con Roland SRX Piano 1, EZdrummer, Mantra, UMC1820, M-Vave SMK25, importación MIDI nativa y monitoreo vocal).
 - **NO-GO PARA PRODUCCIÓN** hasta completar validación física en equipo Windows del propietario y firma Authenticode.
