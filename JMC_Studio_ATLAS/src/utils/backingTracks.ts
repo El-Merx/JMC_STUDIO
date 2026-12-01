@@ -5,7 +5,7 @@ export function isDrums(t: Pick<TrackState,'name'>){
  return /\b(drums?|drumkit|bateria|batería|kit de bateria)\b/i.test(t.name.normalize('NFD').replace(/[\u0300-\u036f]/g,''));
 }
 export function cameras(tracks:TrackState[], template:number){return tracks.filter(t=>t.id<8&&!t.audioOnly).slice(0,template);}
-export function sessionChannels(tracks:TrackState[], template:number){return [...cameras(tracks,template),...tracks.filter(t=>t.audioOnly&&(t.blob||t.isInstrumentTrack||t.midiClip))];}
+export function sessionChannels(tracks:TrackState[], template:number){return [...cameras(tracks,template),...tracks.filter(t=>t.audioOnly&&(t.blob||t.pagedPcmSessionId||t.isInstrumentTrack||t.midiClip))];}
 export function masterGuide(tracks:TrackState[]){return tracks.find(t=>t.audioOnly&&t.referenceInfo&&t.referenceInfo.role!=='rhythm')??tracks.find(t=>t.audioOnly&&t.referenceInfo);}
 export function tempoPriority(t:TrackState){
  if(t.referenceInfo?.source==='manual'||t.referenceInfo?.midi)return 0;
@@ -17,7 +17,16 @@ export function tempoPriority(t:TrackState){
 /** Old sessions used the eight camera slots for audio; migrate without deleting any take. */
 export function migrateBacking(tracks:TrackState[], defaults:TrackState[], analyze?:(b:AudioBuffer)=>import('./reference').ReferenceGrid|null){
  const camera=defaults.map(t=>tracks.find(x=>x.id===t.id&&!x.audioOnly)??t);
- const backing=tracks.filter(t=>t.audioOnly&&(t.blob||t.isInstrumentTrack||t.midiClip)).map((t,i)=>({...t,id:8+i}));
+ const candidates=tracks.filter(t=>t.audioOnly&&(t.blob||t.pagedPcmSessionId||t.isInstrumentTrack||t.midiClip));
+ // Existing track IDs are project identities, not positions in the mixer. Only migrate
+ // legacy camera-slot audio or duplicate/invalid IDs, without colliding with valid saved IDs.
+ const reserved=new Set(candidates.map(t=>t.id).filter(id=>Number.isSafeInteger(id)&&id>=8));
+ const used=new Set<number>();let nextId=8;
+ const backing=candidates.map(t=>{
+  if(Number.isSafeInteger(t.id)&&t.id>=8&&!used.has(t.id)){used.add(t.id);return {...t};}
+  while(reserved.has(nextId)||used.has(nextId))nextId++;
+  const id=nextId++;used.add(id);return {...t,id};
+ });
  const drums=backing.find(t=>isDrums(t)&&t.audioBuffer);
  if(drums&&!drums.referenceInfo&&analyze)drums.referenceInfo={midi:false,role:'rhythm',source:'drums',grid:analyze(drums.audioBuffer!)};
  return [...camera,...backing];
