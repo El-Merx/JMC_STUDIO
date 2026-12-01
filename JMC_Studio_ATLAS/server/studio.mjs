@@ -44,7 +44,7 @@ const liveEngine=createSignalLiveEngine();
 // Keep explicit native workspace activation QA-only until playback and AV clock parity is verified.
 const nativeWorkspace=createNativeWorkspace(liveEngine,deviceOwner,{allowSynthetic:process.env.JMC_QA_MIDI==='1'});
 const signalApi=signalCoreApi({owner:deviceOwner,workspace:nativeWorkspace,recoveryRoot:path.join(process.env.JMC_USER_BASE||path.join(process.env.LOCALAPPDATA||homedir(),'JMCStudioAtlas'),'native-takes-v1')});
-liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots,engine:liveEngine,workspace:nativeWorkspace,enableNativeWorkspace:process.env.JMC_ENABLE_NATIVE_WORKSPACE_QA==='1' });
+liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots,engine:liveEngine,workspace:nativeWorkspace,enableNativeWorkspace:process.env.JMC_ENABLE_NATIVE_WORKSPACE_QA!=='0' });
 const storageManager=createStorageManager({
   appRoot: path.resolve(here, '..'),
   isBusy: () => !!active || nativeRender.active() || signalApi.active() || liveApi.active(),
