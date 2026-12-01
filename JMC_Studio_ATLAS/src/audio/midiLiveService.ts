@@ -136,7 +136,7 @@ class MidiLiveService {
     }
     if (Number.isFinite(Number(blockSize)) && [128, 256, 512, 1024].includes(Number(blockSize))) {
       this.state.blockSize = Number(blockSize);
-      this.state.targetFrames = Math.max(256, Math.min(2048, this.state.blockSize * 2));
+      this.state.targetFrames = Math.max(1024, Math.min(3072, this.state.blockSize * 3));
       this.workletNode?.port.postMessage({ type: 'configure', targetFrames: this.state.targetFrames });
     }
     if (Number.isFinite(Number(sampleRate)) && [44100, 48000, 96000].includes(Number(sampleRate))) {

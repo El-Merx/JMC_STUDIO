@@ -1146,45 +1146,58 @@ export function createSignalLiveEngine() {
   }
 
   /**
-   * S01: Monotonic high-resolution hrtime scheduler with consumer-demand watermark pacing.
-   * Eliminates truncated setInterval(Math.max(4, Math.floor(...))) overdrive/underdrive drift.
+   * S01: Monotonic high-resolution hrtime scheduler with catch-up burst & consumer-demand watermark pacing.
+   * Handles both Linux (1 ms timer) and Windows (15.625 ms default timer tick) cleanly:
+   * on each wake-up, renders every block whose monotonic deadline has elapsed (capped at 4 blocks/burst)
+   * so sustained sample rate matches sampleRate exactly without starvation or overdrive.
    */
   function scheduleNextTick() {
     if (!realtimeRunning) return;
     const periodNs = BigInt(Math.round((realtimeBlockSize * 1e9) / Math.max(8000, realtimeSampleRate)));
     const nowNs = process.hrtime.bigint();
-    if (nextTickNs === 0n) nextTickNs = nowNs + periodNs;
+    if (nextTickNs === 0n) nextTickNs = nowNs;
 
-    // Consumer-demand watermark gently speeds up / slows down within ±15% when WS feedback is fresh (<1s)
+    // Consumer-demand watermark gently adjusts pacing within ±1 block when WS feedback is fresh (<1s)
     let targetDelayNs = nextTickNs - nowNs;
     const feedbackFresh = consumerStats.updatedAt > 0 && Date.now() - consumerStats.updatedAt < 1000;
     if (feedbackFresh && outputSinks.size > 0) {
-      if (consumerStats.bufferedFrames < consumerStats.targetFrames * 0.75) {
-        targetDelayNs = targetDelayNs > periodNs / 3n ? periodNs / 3n : 0n;
-      } else if (consumerStats.bufferedFrames > consumerStats.targetFrames * 2.2) {
-        targetDelayNs += periodNs / 2n;
+      if (consumerStats.bufferedFrames < consumerStats.targetFrames * 0.65) {
+        targetDelayNs = 0n;
+      } else if (consumerStats.bufferedFrames > consumerStats.targetFrames * 2.5) {
+        targetDelayNs += periodNs;
       }
     }
 
     const delayMs = targetDelayNs > 0n ? Number(targetDelayNs) / 1e6 : 0;
-    const waitMs = delayMs >= 1.2 ? Math.floor(delayMs) : 0;
+    const waitMs = delayMs >= 1.5 ? Math.floor(delayMs) : 0;
 
-    realtimeTimer = setTimeout(() => {
+    const runTick = () => {
       if (!realtimeRunning) return;
-      const now = process.hrtime.bigint();
-      // Advance monotonic deadline; guard fresh/reconfigured anchor (nextTickNs === 0n) and OS stalls > 4 periods
-      if (nextTickNs === 0n) {
-        nextTickNs = now + periodNs;
-      } else if (now - nextTickNs > periodNs * 4n) {
-        const missed = Number((now - nextTickNs) / periodNs);
-        skippedTicks += Math.max(1, missed);
-        nextTickNs = now + periodNs;
-      } else {
-        nextTickNs += periodNs;
-      }
-
       if (realtimeInFlight) {
         skippedTicks++;
+        scheduleNextTick();
+        return;
+      }
+
+      const now = process.hrtime.bigint();
+      if (nextTickNs === 0n) nextTickNs = now;
+
+      // Determine how many blocks are due right now (absorbs Windows 15.625 ms timer quantum smoothly)
+      let dueBlocks = 0;
+      if (now >= nextTickNs) {
+        const behindNs = now - nextTickNs;
+        const totalDue = 1 + Number(behindNs / periodNs);
+        if (totalDue > 6) {
+          // OS stalled > 6 periods: count skipped ticks honestly and resync monotonic anchor
+          skippedTicks += totalDue - 4;
+          dueBlocks = 4;
+          nextTickNs = now + periodNs;
+        } else {
+          dueBlocks = Math.min(4, totalDue);
+          nextTickNs += periodNs * BigInt(dueBlocks);
+        }
+      } else {
+        // Woke slightly early — wait remaining nanoseconds cleanly
         scheduleNextTick();
         return;
       }
@@ -1202,14 +1215,24 @@ export function createSignalLiveEngine() {
       }
 
       realtimeInFlight = true;
-      void renderRealtimeMasterBlock(realtimeBlockSize)
+      void (async () => {
+        for (let b = 0; b < dueBlocks && realtimeRunning; b++) {
+          await renderRealtimeMasterBlock(realtimeBlockSize);
+        }
+      })()
         .catch((e) => { lastEngineError = e instanceof Error ? e.message : String(e); })
         .finally(() => {
           realtimeInFlight = false;
           scheduleNextTick();
         });
-    }, waitMs);
-    if (realtimeTimer.unref) realtimeTimer.unref();
+    };
+
+    if (waitMs === 0 && delayMs <= 0) {
+      realtimeTimer = setImmediate(runTick);
+    } else {
+      realtimeTimer = setTimeout(runTick, waitMs);
+      if (realtimeTimer.unref) realtimeTimer.unref();
+    }
   }
 
   function startRealtimeOutput({ sampleRate, blockSize } = {}) {
@@ -1235,6 +1258,7 @@ export function createSignalLiveEngine() {
     nextTickNs = 0n;
     if (realtimeTimer) {
       clearTimeout(realtimeTimer);
+      clearImmediate(realtimeTimer);
       realtimeTimer = null;
     }
     return { ok: true, running: false };
