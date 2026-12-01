@@ -309,6 +309,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
         })
       : null;
 
+    if (stream?.instrument === true) { await stream.close(); throw new Error('Instrument cannot be loaded as a monitor effect.'); }
     if (prev) {
       await stopMonitorSession(trackId);
     }
@@ -594,7 +595,11 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
     const effInstance = instanceId === undefined ? (prev?.instanceId ?? null) : instanceId;
     const sameIdentity = prev?.vstiPluginPath === effPath && prev?.vstiClassIndex === vstiClassIndex && prev?.instanceId === effInstance;
-    const effParams = { ...(sameIdentity ? prev?.params : {}), ...(params || {}) };
+    // A project/renderer sync may repeat old parameter values after a GUI edit. Apply only
+    // changes relative to the last client snapshot, preserving the live instance edits.
+    const clientParams = params === undefined && sameIdentity ? (prev?.clientParams || {}) : (params || {});
+    const paramDelta = Object.fromEntries(Object.entries(clientParams).filter(([k,v]) => !sameIdentity || prev?.clientParams?.[k] !== v));
+    const effParams = { ...(sameIdentity ? prev?.params : {}), ...paramDelta };
     const effState = stateBase64 === undefined ? (sameIdentity ? prev?.stateBase64 : null) : stateBase64;
     const effOutputBusMask = outputBusMask !== undefined ? ((Number(outputBusMask) >>> 0) || 1) : (prev?.outputBusMask ?? 1);
     const missingBus = stream?.activeOutputBusMask !== undefined && (effOutputBusMask & ~stream.activeOutputBusMask) !== 0;
@@ -652,8 +657,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       vstiClassIndex,
       instanceId: effInstance,
       params: effParams,
+      clientParams: {...clientParams},
       stateBase64: effState,
-      pendingParams: needsNewStream ? {} : { ...(prev?.pendingParams || {}), ...Object.fromEntries(Object.entries(params || {}).filter(([k,v]) => prev?.params?.[k] !== v)) },
+      pendingParams: needsNewStream ? {} : { ...(prev?.pendingParams || {}), ...paramDelta },
       sampleRate: effSr,
       blockSize: effBlock,
       armed: Boolean(armed),
