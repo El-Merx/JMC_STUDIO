@@ -33,10 +33,7 @@ let liveApi = null;
 const vstApi=vstHostApi({
   onGuiParamChange: (inst, paramId, plainVal) => {
     if (!liveApi?.engine) return;
-    const m = String(inst.trackId || '').match(/^track:(\d+)$/);
-    if (m) {
-      try { liveApi.engine.updateMonitorParams(Number(m[1]), { params: { [paramId]: plainVal } }); } catch { /* not active */ }
-    }
+    liveApi.engine.updatePluginInstanceParams(inst.instanceId, { [paramId]: plainVal });
   },
 });
 const signalApi=signalCoreApi();
