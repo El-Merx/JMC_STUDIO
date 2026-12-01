@@ -42,7 +42,7 @@ import {
 } from './utils/workspaceLayout';
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
-import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, toNativeChannelIndices } from './utils/signalCoreClient';
+import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, toNativeChannelIndices, type NativeMonitorProfile } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import {
@@ -339,6 +339,9 @@ export default function App() {
 
   // Hardware hook (camera, audio input, output sink, Pure Music Mode)
   const hardware = useMediaHardware();
+  const nativeMonitorLockRef=useRef(false);
+  const nativeMonitorBusyRef=useRef(false);
+  const [nativeMonitorPhase,setNativeMonitorPhase]=useState<'off'|'opening'|'active'|'closing'|'error'>('off');
 
   // Refs for sample-accurate AudioBuffer transport & recording
   const videoElementsRef = useRef<Map<number, HTMLVideoElement>>(new Map());
@@ -649,6 +652,7 @@ export default function App() {
 
   useEffect(() => {
     void midiLiveService.reconcileWorkspaceTracks(activeTracks,armedTrackId,armedMidiTrackId,workspaceGeneration);
+    if(nativeMonitorLockRef.current){studioAudioEngine.configureLiveInputMonitor({mode:'off',gain:0,trackId:null});return;}
     // S10: Configure live vocal/audio input monitor (mutually exclusive: off | direct | vst3; never double-routed)
     const monitoredAudioTrack =
       activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && (t.mix.monitorMode === 'on' || (!t.mix.monitorMode && t.mix.inputMonitorEnabled))) ??
@@ -682,7 +686,7 @@ export default function App() {
         });
       }
     }
-  }, [activeTracks, armedTrackId, armedMidiTrackId, workspaceGeneration]);
+  }, [activeTracks, armedTrackId, armedMidiTrackId, workspaceGeneration, nativeMonitorPhase]);
 
   useEffect(() => {
     void midiLiveService.applyOutputSink(hardware.settings.audioOutputDeviceId);
@@ -1130,6 +1134,39 @@ export default function App() {
     setForceLiveTrackId(null);
   }, [clearScheduledTimers, pauseAllVideos]);
 
+  // Deliberately scoped to live monitoring. Normal transport and camera capture stay locked
+  // until a common audiovisual clock is implemented, so no competing output can be scheduled.
+  const handleNativeMonitoring=async(action:'start'|'stop',profile?:NativeMonitorProfile,channel=0)=>{
+    if(nativeMonitorBusyRef.current)throw new Error('Hay un cambio de motor en curso.');
+    if(!['stopped','paused'].includes(statusRef.current)||preparingRecordingRef.current||stopRecordingInFlightRef.current)
+      throw new Error('Detén la reproducción o grabación antes de cambiar de motor.');
+    if(action==='start'&&(!profile||nativeMonitorLockRef.current))throw new Error('Cierra primero el monitoreo nativo actual.');
+    nativeMonitorBusyRef.current=true;
+    nativeMonitorLockRef.current=true;
+    setNativeMonitorPhase(action==='start'?'opening':'closing');
+    try{
+      hardware.setNativeAudioLock(true);
+      await studioAudioEngine.setNativeOutputLock(true);
+      if(action==='start'&&profile){
+        const actual=await midiLiveService.openNativeMonitoring(profile,channel);
+        setNativeMonitorPhase('active');
+        setBannerNotice(`Monitoreo nativo activo: ${actual.profile?.sampleRate} Hz · ${actual.profile?.blockFrames} muestras · salida 1/2. Arma la pista de voz y selecciona IN/AUTO. Reproducción y grabación audiovisual aún bloqueadas.`);
+      }else{
+        await midiLiveService.closeNativeMonitoring();
+        await studioAudioEngine.setNativeOutputLock(false);
+        hardware.setNativeAudioLock(false);
+        nativeMonitorLockRef.current=false;
+        setNativeMonitorPhase('off');
+        setBannerNotice('Motor nativo cerrado. Puedes volver a activar cámara y micrófono.');
+      }
+    }catch(error){
+      // No compatibility fallback when the hardware state may be uncertain.
+      setNativeMonitorPhase('error');
+      setBannerNotice('Monitoreo nativo: '+(error instanceof Error?error.message:String(error))+'. Cierra la sesión para liberar el motor.');
+      throw error;
+    }finally{nativeMonitorBusyRef.current=false;}
+  };
+
   // Playback progress loop driven by the exact AudioContext master clock (supports Loop A–B & 40ms video drift correction)
   const startPlaybackLoop = useCallback(
     (fromSec: number, anchorAudioTime: number) => {
@@ -1297,6 +1334,7 @@ export default function App() {
   }, []);
 
   const handlePlayPause = useCallback(async () => {
+    if(nativeMonitorLockRef.current){setBannerNotice('Cierra el monitoreo ASIO de validación antes de reproducir la sesión audiovisual.');return;}
     if (!hasAnyTakes || status === 'exporting' || status === 'recording' || status === 'counting_in') {
       return;
     }
@@ -1762,6 +1800,7 @@ export default function App() {
   // Main Record / Overdub Toggle (supports optional overrideTrackId for 1-click tile record/rerecord)
   const handleRecordToggle = useCallback(
     async (overrideTrackId?: number) => {
+      if(nativeMonitorLockRef.current){setBannerNotice('Cierra el monitoreo ASIO de validación antes de grabar video.');return;}
       if (
         overrideTrackId === undefined &&
         (status === 'recording' || status === 'counting_in')
@@ -2257,6 +2296,7 @@ export default function App() {
 
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
+      if(nativeMonitorLockRef.current){setExportError('Cierra el monitoreo ASIO de validación antes de exportar.');return;}
       if(statusRef.current==='exporting')return;
       if (!hasAnyTakes || totalDurationSec <= 0) {setExportError('No hay una toma válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
@@ -2888,6 +2928,8 @@ export default function App() {
           supportsOutputRouting={hardware.supportsOutputRouting}
           permissionError={hardware.permissionError}
           onUpdateSettings={hardware.updateSettings}
+          nativeMonitorPhase={nativeMonitorPhase}
+          onNativeMonitoring={handleNativeMonitoring}
           onRequestPermissions={() => void hardware.startLiveStream()}
           onRefreshDevices={() => void hardware.refreshDevices()}
           theme={theme}
@@ -3438,6 +3480,8 @@ export default function App() {
         inputClipping={inputClipping}
         onClose={() => setHardwareModalOpen(false)}
         onUpdateSettings={hardware.updateSettings}
+          nativeMonitorPhase={nativeMonitorPhase}
+          onNativeMonitoring={handleNativeMonitoring}
         onRequestPermissions={() => void hardware.startLiveStream()}
         onRefreshDevices={() => void hardware.refreshDevices()}
         onInputClipChange={setInputClipping}
