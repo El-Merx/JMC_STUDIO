@@ -59,10 +59,9 @@ def main() -> None:
     (dest / 'native/bin').mkdir(parents=True, exist_ok=True)
     for exe in ('jmc-native-core.exe', 'jmc-signal-engine.exe', 'jmc-vst3-host.exe'):
         src_exe = APP / 'native/bin' / exe
-        if exe == 'jmc-native-core.exe' and not src_exe.is_file():
+        if not src_exe.is_file() or src_exe.stat().st_size == 0:
             raise SystemExit(f'Missing required native binary: {src_exe}')
-        if src_exe.is_file():
-            shutil.copy2(src_exe, dest / 'native/bin' / exe)
+        shutil.copy2(src_exe, dest / 'native/bin' / exe)
 
     # Copy optional MIT Reference VST3 bundles (never copy test fault plugin!)
     bundles_src = APP / 'native/vst3/bundles'
