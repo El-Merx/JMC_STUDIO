@@ -9,6 +9,7 @@ foreach($relative in @(
  'Respaldar_Proyectos_ATLAS.ps1',
  'JMC_Studio_ATLAS\scripts\Uninstall.ps1',
  'release\smoke-deploy.ps1',
+ 'release\test-interactive-setup.ps1',
  'release\prepare-runtime.ps1'
 )){
  $tokens=$null;$errors=$null

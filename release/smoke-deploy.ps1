@@ -1,7 +1,7 @@
 # Executes only on disposable Windows runner; never on the user's machine.
 $ErrorActionPreference='Stop';if($env:GITHUB_ACTIONS -ne 'true'){throw 'CI disposable runner only'}
 $root=Split-Path -Parent $PSScriptRoot
-$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_3.5.4_Setup.exe'
+$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_3.5.4.1_Setup.exe'
 $base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas'
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
 $defaultTarget=Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
