@@ -13,6 +13,7 @@ import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMoved
 import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
 import { recordingStart, trackEnd, type EditorMarker } from './utils/editorMath';
 import { RecoveryPanel } from './components/RecoveryPanel';
+import { nativeTakeBuffer, appendNativeTakeTracks, type NativeTakeEntry } from './utils/nativeTakeRecovery';
 import { snapshotTracks, restorePcm, restoreSavedTrackFields } from './utils/recovery';
 import { cameras, sessionChannels, masterGuide, chooseTempoTrack, migrateBacking, prepareBacking } from './utils/backingTracks';
 import { musicRequest, scaleGrid } from './utils/musicClient';
@@ -1450,91 +1451,26 @@ export default function App() {
       nativeRecordingSessionIdRef.current = null;
       try {
         const stopped = await stopNativeRecording(sessionId);
-        const channels = stopped.result?.files ?? [];
-        const recordedAt = Date.now();
-        const startOffsetSec = recordFromRef.current;
-        const decodedEntries: {
-          channel: number;
-          blob: Blob;
-          audioBuffer: AudioBuffer;
-          durationSec: number;
-        }[] = [];
-
-        for (const ch of channels) {
-          const wavAb = await fetchNativeChannelWav(sessionId, ch.channel);
-          const wavBlobObj = new Blob([wavAb], { type: 'audio/wav' });
-          const audioBuffer = await studioAudioEngine.decodeAudioBlob(wavBlobObj);
-          if (!audioBuffer) {
-            throw new Error(`No se pudo decodificar la entrada física ${ch.channel + 1}.`);
+        const result=stopped.result;
+        if(!result?.ok||result.interrupted||result.overrunFrames||result.deviceXruns||!result.files.length)
+          throw new Error('Toma incompleta. El audio se conserva en Sistema > Almacenamiento > Recuperación de tomas nativas.');
+        if(result.files.reduce((n,c)=>n+c.frames*8,0)>192*1024*1024)
+          throw new Error('Toma conservada en disco. Supera el límite de importación PCM en memoria; recupera sus canales por separado.');
+        const entries:NativeTakeEntry[]=[];
+        try{
+          for(const ch of result.files){
+            const raw=await fetchNativeChannelWav(sessionId,ch.channel);
+            const audioBuffer=nativeTakeBuffer(raw,{frames:ch.frames,sampleRate:result.sampleRate});
+            const blob=new Blob([raw],{type:'audio/wav'});
+            entries.push({channel:ch.channel,blob,audioBuffer,videoUrl:URL.createObjectURL(blob)});
           }
-          decodedEntries.push({
-            channel: ch.channel,
-            blob: wavBlobObj,
-            audioBuffer,
-            durationSec: audioBuffer.duration,
-          });
-        }
-
-        if (decodedEntries.length > 0) {
-          setTracks((prev) => {
-            const next = [...prev];
-            let maxId = next.reduce((m, t) => Math.max(m, t.id), 7);
-            const palette = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#f97316', '#22d3ee', '#c084fc'];
-            for (const entry of decodedEntries) {
-              const existingIdx = next.findIndex(
-                (t) => t.audioOnly && t.inputRoute?.leftChannel === entry.channel &&
-                  t.inputRoute.deviceId === (hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native')
-              );
-              const url = URL.createObjectURL(entry.blob);
-              if (existingIdx >= 0) {
-                const prevTrack = next[existingIdx];
-                if (prevTrack.videoUrl) try { URL.revokeObjectURL(prevTrack.videoUrl); } catch {}
-                next[existingIdx] = {
-                  ...prevTrack,
-                  blob: entry.blob,
-                  videoUrl: url,
-                  audioBuffer: entry.audioBuffer,
-                  durationSec: entry.durationSec,
-                  startSec: startOffsetSec,
-                  recordedAtMs: recordedAt,
-                  source: 'recorded',
-                };
-              } else {
-                maxId += 1;
-                next.push({
-                  id: maxId,
-                  name: `In ${entry.channel + 1} (${hardware.settings.audioDriverBackend?.toUpperCase() || 'SIGNAL'})`,
-                  accentColor: palette[entry.channel % palette.length],
-                  mirrored: false,
-                  fitMode: 'cover',
-                  zoom: 1,
-                  blob: entry.blob,
-                  videoUrl: url,
-                  audioBuffer: entry.audioBuffer,
-                  durationSec: entry.durationSec,
-                  trimStartSec: 0,
-                  startSec: startOffsetSec,
-                  recordedAtMs: recordedAt,
-                  source: 'recorded',
-                  audioOnly: true,
-                  inputRoute: {
-                    deviceId: hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native',
-                    leftChannel: entry.channel,
-                    rightChannel: entry.channel,
-                    mono: true,
-                  },
-                  mix: createDefaultMixSettings(),
-                });
-              }
-            }
-            return next;
-          });
-          setBannerNotice(
-            `Captura nativa finalizada (${decodedEntries.length} canales · ${decodedEntries[0].durationSec.toFixed(2)} s).`
-          );
-        } else {
-          setBannerNotice('Captura nativa detenida sin muestras grabadas.');
-        }
+          setTracks(prev=>appendNativeTakeTracks(prev,entries,{
+            device:hardware.settings.nativeAudioDeviceId||hardware.settings.audioDriverBackend||'native',
+            backend:hardware.settings.audioDriverBackend||'SIGNAL',
+            startSec:recordFromRef.current,recordedAt:Date.now(),
+          }));
+          setBannerNotice('Captura nativa finalizada: '+entries.length+' canales. Toma nueva; grabaciones anteriores conservadas.');
+        }catch(error){entries.forEach(entry=>URL.revokeObjectURL(entry.videoUrl));throw error;}
       } catch (e) {
         setBannerNotice(
           `Error finalizando captura nativa SIGNAL CORE: ${e instanceof Error ? e.message : String(e)}`
@@ -1900,6 +1836,7 @@ export default function App() {
                     block: bufferFrames,
                     format,
                     realtime: true,
+                    projectPositionSec:recordFromRef.current,
                   });
                   if (statusRef.current !== 'counting_in') {
                     // User cancelled right as recording started: stop without overwriting prior takes
