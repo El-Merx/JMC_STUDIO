@@ -12,6 +12,7 @@
  */
 import type { MasterSettings, TrackState } from '../types/studio';
 import { faderToGain } from '../utils/audioMath';
+import { setNativeWorkspace, type NativeMonitorProfile, type NativeWorkspaceStatus } from '../utils/signalCoreClient';
 
 export interface LiveMidiPortSummary {
   id: string;
@@ -62,6 +63,11 @@ class MidiLiveService {
   private workspaceRoutes = new Map<number, 'midi' | 'monitor'>();
   private workspaceGeneration = -1;
   private workspaceRevision = 0;
+  private nativeSwitching=false;
+  private nativeProfile:NativeWorkspaceStatus['profile']=null;
+  private nativeDevice='';
+  private nativeMonitorChannel=0;
+  private nativeLocked=false;
   private workspaceSync: Promise<void> = Promise.resolve();
   private activeMonitorKeys = new Map<number, string>(); // trackId -> signature
 
@@ -134,6 +140,7 @@ class MidiLiveService {
     blockSize?: number;
     sinkId?: string;
   }): Promise<void> {
+    if(this.nativeLocked)return;
     if (typeof sinkId === 'string') {
       this.preferredSinkId = sinkId;
       await this.applyOutputSink(sinkId);
@@ -168,6 +175,7 @@ class MidiLiveService {
 
   public async applyOutputSink(deviceId: string): Promise<boolean> {
     this.preferredSinkId = deviceId;
+    if(this.nativeLocked)return false;
     if (!this.audioCtx || typeof this.audioCtx.setSinkId !== 'function') return !deviceId;
     try {
       await this.audioCtx.setSinkId(deviceId);
@@ -180,6 +188,7 @@ class MidiLiveService {
   }
 
   public async ensureAudioOutput(): Promise<boolean> {
+    if(this.nativeLocked)return Boolean(this.nativeProfile);
     if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return false;
     try {
       if (!this.audioCtx) {
@@ -200,7 +209,7 @@ class MidiLiveService {
           this.workletLoading = this.audioCtx.audioWorklet
             .addModule(new URL('./live-vst-output-worklet.js', import.meta.url))
             .then(() => {
-              if (!this.audioCtx) return;
+              if (!this.audioCtx || this.nativeLocked) return;
               const node = new AudioWorkletNode(this.audioCtx, 'jmc-live-vst-output', {
                 numberOfInputs: 0,
                 numberOfOutputs: 1,
@@ -276,6 +285,7 @@ class MidiLiveService {
 
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
+          if(this.nativeLocked)return;
           this.state.pcmBlocksReceived++;
           if (this.workletNode) {
             this.workletNode.port.postMessage(ev.data, [ev.data]);
@@ -283,7 +293,7 @@ class MidiLiveService {
         } else if (typeof ev.data === 'string') {
           try {
             const msg = JSON.parse(ev.data);
-            if (msg?.type === 'ready') {
+            if (msg?.type === 'ready' && !this.nativeLocked) {
               if (Number.isFinite(msg.sampleRate)) this.state.sampleRate = Number(msg.sampleRate);
               if (Number.isFinite(msg.blockSize)) this.state.blockSize = Number(msg.blockSize);
               this.emit();
@@ -415,7 +425,8 @@ class MidiLiveService {
   }
 
   public sendMidiEvent(ev: Record<string, unknown>) {
-    if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
+    if(this.nativeSwitching)return;
+    if (!this.nativeLocked && this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(ev));
       return;
@@ -432,6 +443,7 @@ class MidiLiveService {
    * using the compact `JMCI` binary frame for real VST3 vocal monitoring.
    */
   public sendMonitorAudioBlock(trackId: number, left: Float32Array, right: Float32Array): boolean {
+    if(this.nativeLocked)return false;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     const frames = Math.min(left.length, right.length);
     if (frames <= 0 || frames > 8192) return false;
@@ -528,6 +540,7 @@ class MidiLiveService {
 
   /** Serialize project route changes, including IDs reused by a different project. */
   public reconcileWorkspaceTracks(tracks: TrackState[], cameraArm: number, midiArm: number | null, generation: number): Promise<void> {
+    if(this.nativeSwitching)return this.workspaceSync;
     const revision = ++this.workspaceRevision;
     const next = new Map(tracks.map(t=>[t.id, (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument ? 'midi' : 'monitor') as 'midi' | 'monitor']));
     this.workspaceSync = this.workspaceSync.catch(()=>{}).then(async()=>{
@@ -550,6 +563,43 @@ class MidiLiveService {
       this.emit();
     });
     return this.workspaceSync;
+  }
+
+  // Serialize backend transition against route sync, and do not resume compatibility on ambiguous failure.
+  public async openNativeMonitoring(profile:NativeMonitorProfile,channel:number):Promise<NativeWorkspaceStatus>{
+    if(this.nativeSwitching||this.nativeLocked)throw new Error('Cierra primero la sesión de monitoreo actual.');
+    this.nativeSwitching=true;this.nativeLocked=true;this.workspaceRevision++;
+    try{
+      await this.workspaceSync;
+      await this.workletLoading;
+      this.workletNode?.disconnect();this.workletNode=null;this.workletLoading=null;
+      if(this.audioCtx){await this.audioCtx.close();this.audioCtx=null;}
+      this.state.audioOutputActive=false;
+      for(const id of this.workspaceRoutes.keys())await this.removeWorkspaceRoute(id);
+      this.workspaceRoutes.clear();this.activeMonitorKeys.clear();this.workspaceGeneration=-1;
+      const result=await setNativeWorkspace('start',profile);
+      if(result.state!=='active'||!result.profile)throw new Error('El motor no confirmó el dispositivo.');
+      if(channel<0||channel>=result.profile.inputChannels)throw new Error('La entrada física solicitada no existe.');
+      this.nativeProfile=result.profile;this.nativeDevice=profile.device||'';this.nativeMonitorChannel=channel;
+      this.state.sampleRate=result.profile.sampleRate;this.state.blockSize=result.profile.blockFrames;
+      this.state.audioOutputActive=true;
+      this.state.baseLatencyMs=null;this.state.outputLatencyMs=null;this.state.queueLatencyMs=0;
+      this.emit();return result;
+    }finally{this.nativeSwitching=false;}
+  }
+
+  public async closeNativeMonitoring():Promise<void>{
+    if(this.nativeSwitching)throw new Error('Hay un cambio de motor en curso.');
+    this.nativeSwitching=true;this.workspaceRevision++;
+    try{
+      await this.workspaceSync;
+      const result=await setNativeWorkspace('stop');
+      if(result.state!=='closed')throw new Error('El motor no confirmó el cierre.');
+      this.nativeProfile=null;
+      for(const id of this.workspaceRoutes.keys())await this.removeWorkspaceRoute(id);
+      this.workspaceRoutes.clear();this.activeMonitorKeys.clear();this.workspaceGeneration=-1;
+      this.nativeLocked=false;this.state.audioOutputActive=false;this.emit();
+    }finally{this.nativeSwitching=false;}
   }
 
   private async removeWorkspaceRoute(trackId:number): Promise<void> {
@@ -602,6 +652,7 @@ class MidiLiveService {
    * (zero Windows loopback, zero speaker recapture, excludes WebAudio metronome click!).
    */
   public async getInternalVstiCaptureStream(): Promise<MediaStream | null> {
+    if(this.nativeLocked)return null;
     const ready = await this.ensureAudioOutput();
     if (!ready || !this.audioCtx || !this.workletNode) return null;
     try {
@@ -620,9 +671,10 @@ class MidiLiveService {
   public async syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
     const fx = track.mix.vstInserts?.find((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath);
+    const native = this.nativeProfile;
     const shouldMonitorViaHost =
       !track.isInstrumentTrack &&
-      Boolean(fx) &&
+      (native ? (!track.audioOnly && isArmed) : Boolean(fx)) &&
       (monMode === 'on' || (monMode === 'auto' && isArmed));
 
     const prevSig = this.activeMonitorKeys.get(track.id);
@@ -638,11 +690,13 @@ class MidiLiveService {
       return true;
     }
 
-    const classIdx = fx!.pluginUid?.includes('#') ? Number(fx!.pluginUid.split('#').pop()) || 0 : 0;
+    const classIdx = fx?.pluginUid?.includes('#') ? Number(fx.pluginUid.split('#').pop()) || 0 : 0;
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
     const effBlock = this.state.blockSize || 256;
     const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
-    const sig = `${fx!.instanceId}:${fx!.pluginPath}#${classIdx}@${effSr}/${effBlock}`;
+    const route=track.inputRoute;
+    const input=native?(route?.deviceId===this.nativeDevice?{left:route.leftChannel,...(!route.mono?{right:route.rightChannel}:{})}:{left:this.nativeMonitorChannel}):null;
+    const sig = `${fx?.instanceId||'dry'}:${fx?.pluginPath||''}#${classIdx}@${effSr}/${effBlock}:${JSON.stringify(input)}`;
     try {
       if (prevSig !== sig) {
         const r = await fetch('/api/live/monitor/start', {
@@ -650,13 +704,15 @@ class MidiLiveService {
           headers: { ...H, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             trackId: track.id,
-            pluginPath: fx!.pluginPath,
-            instanceId: fx!.instanceId,
-            stateBase64: fx!.stateChunkBase64,
+            pluginPath: fx?.pluginPath,
+            instanceId: fx?.instanceId,
+            stateBase64: fx?.stateChunkBase64,
+            nativeInput:input,
+            busId:track.mix.busId||'master',
             classIndex: classIdx,
             sampleRate: effSr,
             blockSize: effBlock,
-            params: fx!.parameters || {},
+            params: fx?.parameters || {},
             dryRecord: false,
             monitorMode: monMode,
             armed: isArmed,
@@ -679,8 +735,9 @@ class MidiLiveService {
           headers: { ...H, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             trackId: track.id,
-            params: fx!.parameters || {},
-            bypassed: Boolean(fx!.bypassed),
+            params: fx?.parameters || {},
+            bypassed: Boolean(fx?.bypassed),
+            busId:track.mix.busId||'master',
             monitorMode: monMode,
             armed: isArmed,
             gain: faderToGain(track.mix.volume),
