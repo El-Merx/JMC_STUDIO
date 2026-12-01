@@ -99,6 +99,7 @@ export function createNativeTakeJournal(root){
         }
         await update({state:ok?'done':'interrupted',sampleRate:confirmed===frames?rate:m.sampleRate,frames:confirmed,
           reason:ok?'':String(result?.error||'Take interrupted or not fully verified').slice(0,1024)});
+        return {ok,frames:confirmed};
       }
     };
   }
