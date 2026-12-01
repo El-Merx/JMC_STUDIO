@@ -10,6 +10,7 @@
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstpluginterfacesupport.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/ivstunits.h"
 
@@ -36,6 +37,7 @@ DEF_CLASS_IID(IComponentHandlerBusActivation)
 DEF_CLASS_IID(IComponentHandlerSystemTime)
 DEF_CLASS_IID(IProgress)
 DEF_CLASS_IID(IHostApplication)
+DEF_CLASS_IID(IPlugInterfaceSupport)
 DEF_CLASS_IID(IMessage)
 DEF_CLASS_IID(IConnectionPoint)
 DEF_CLASS_IID(IAttributeList)

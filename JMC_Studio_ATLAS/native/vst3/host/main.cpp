@@ -422,6 +422,19 @@ static int cmdStream() {
             h.setOutputBusMask(hdr[1]);
             continue;
         }
+        if (hdr[0] == 0xFFFFFFFCu) {       // BUG-004/005: live preset/state reload from GUI -> stream without restart
+            uint32_t stateLen = hdr[1];
+            if (stateLen > 64u * 1024u * 1024u) return failStream("state_frame_too_large");
+            std::vector<uint8_t> rawState(stateLen);
+            if (stateLen > 0 && !readExact(rawState.data(), stateLen)) return failStream("truncated_state_frame");
+            if (stateLen > 0) {
+                std::string stErr;
+                touchDeadline(blockTimeout > 0 ? std::max<long long>(blockTimeout, 15000) : 0);
+                h.setState(rawState, stErr);
+                touchDeadline(0);
+            }
+            continue;
+        }
         touchDeadline(blockTimeout);
         uint32_t frames = hdr[0], nEv = hdr[1], nPar = hdr[2];
         if (frames == 0 || frames > 65536 || nEv > 4096 || nPar > 4096) return failStream("invalid_stream_header");

@@ -11,6 +11,7 @@
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstpluginterfacesupport.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/ivstunits.h"
 #include "pluginterfaces/vst/vstspeaker.h"
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -385,11 +387,16 @@ private:
     HostAttributeList* attrs_ = nullptr;
 };
 
-class HostApp : public IHostApplication {
+class HostApp : public IHostApplication, public IPlugInterfaceSupport {
 public:
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
         if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IHostApplication::iid)) {
             *obj = static_cast<IHostApplication*>(this);
+            return kResultOk;
+        }
+        if (FUnknownPrivate::iidEqual(iid, IPlugInterfaceSupport::iid)) {
+            *obj = static_cast<IPlugInterfaceSupport*>(this);
             return kResultOk;
         }
         *obj = nullptr;
@@ -420,6 +427,22 @@ public:
             return r;
         }
         return kNoInterface;
+    }
+    tresult PLUGIN_API isPlugInterfaceSupported(const TUID _iid) override {
+        if (FUnknownPrivate::iidEqual(_iid, IComponent::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IAudioProcessor::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IEditController::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IConnectionPoint::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IMidiMapping::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IUnitInfo::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IPlugView::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IMessage::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IAttributeList::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IHostApplication::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IPlugInterfaceSupport::iid)) {
+            return kResultTrue;
+        }
+        return kResultFalse;
     }
 };
 
@@ -600,7 +623,7 @@ public:
             err = "stage=createInstance: No se pudo instanciar IComponent (" + tresultName(r) + ")";
             return false;
         }
-        r = comp->initialize(&hostApp);
+        r = comp->initialize(static_cast<IHostApplication*>(&hostApp));
         if (r != kResultOk) {
             err = "stage=initialize: IComponent::initialize fallo (" + tresultName(r) + ")";
             return false;
@@ -617,7 +640,7 @@ public:
             if (comp->getControllerClassId(cc) == kResultOk) {
                 if (mod.factory->createInstance(cc, IEditController::iid, reinterpret_cast<void**>(&ctrl)) == kResultOk && ctrl) {
                     ctrlOwned = true;
-                    ctrl->initialize(&hostApp);
+                    ctrl->initialize(static_cast<IHostApplication*>(&hostApp));
                     comp->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&cpA_));
                     ctrl->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&cpB_));
                     if (cpA_ && cpB_) {
@@ -697,11 +720,15 @@ public:
             const BusInfo& bi = inInfos[static_cast<size_t>(i)];
             bool shouldActivate = (i == 0 && !instrument_) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
             tresult ar = comp->activateBus(kAudio, kInput, i, shouldActivate);
+            bool isActive = shouldActivate;
             if (shouldActivate && ar != kResultOk && ar != kNotImplemented) {
-                err = "stage=activateBus(audioIn," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
-                return false;
+                if (i == 0 && !instrument_) {
+                    err = "stage=activateBus(audioIn," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
+                    return false;
+                }
+                isActive = false;
             }
-            activeIn_.push_back(shouldActivate);
+            activeIn_.push_back(isActive);
             int32 cnt = SpeakerArr::getChannelCount(ins[static_cast<size_t>(i)]);
             if (cnt <= 0) cnt = std::max<int32>(1, bi.channelCount);
             chIn_.push_back(cnt);
@@ -710,18 +737,25 @@ public:
             const BusInfo& bi = outInfos[static_cast<size_t>(i)];
             bool shouldActivate = (i == 0) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
             tresult ar = comp->activateBus(kAudio, kOutput, i, shouldActivate);
+            bool isActive = shouldActivate;
             if (shouldActivate && ar != kResultOk && ar != kNotImplemented) {
-                err = "stage=activateBus(audioOut," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
-                return false;
+                if (i == 0) {
+                    err = "stage=activateBus(audioOut," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
+                    return false;
+                }
+                // BUG-005: Commercial multi-out VSTi (EZdrummer 3 16-out, EZbass 3-out) may reject aux bus activation
+                // depending on internal mixer routing; keep main bus active and continue cleanly.
+                isActive = false;
             }
-            activeOut_.push_back(shouldActivate);
+            activeOut_.push_back(isActive);
             int32 cnt = SpeakerArr::getChannelCount(outs[static_cast<size_t>(i)]);
             if (cnt <= 0) cnt = std::max<int32>(1, bi.channelCount);
             chOut_.push_back(cnt);
         }
-        if (comp->getBusCount(kEvent, kInput) > 0) {
-            tresult er = comp->activateBus(kEvent, kInput, 0, true);
-            if (er != kResultOk && er != kNotImplemented) {
+        int32 nEvIn = std::max<int32>(0, comp->getBusCount(kEvent, kInput));
+        for (int32 i = 0; i < nEvIn; ++i) {
+            tresult er = comp->activateBus(kEvent, kInput, i, true);
+            if (i == 0 && er != kResultOk && er != kNotImplemented) {
                 err = "stage=activateBus(eventIn,0): fallo (" + tresultName(er) + ")";
                 return false;
             }
@@ -1045,14 +1079,18 @@ private:
             reusedEventList_.events.push_back(ev);
         }
 
-        // S06/U01: Real ProcessContext with musical quarter-note time & bar position for Toontrack/commercial VSTi
+        // S06/U01/BUG-005: Complete ProcessContext (musical time + bar position + systemTime + continousTimeSamples)
         ProcessContext ctx;
         std::memset(&ctx, 0, sizeof(ctx));
         ctx.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid |
-                    ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid;
+                    ProcessContext::kProjectTimeMusicValid | ProcessContext::kBarPositionValid |
+                    ProcessContext::kSystemTimeValid | ProcessContext::kContTimeValid;
         if (transportCtx_.playing) ctx.state |= ProcessContext::kPlaying;
         ctx.sampleRate = sr_;
         ctx.projectTimeSamples = static_cast<TSamples>(absPos);
+        ctx.continousTimeSamples = static_cast<TSamples>(absPos);
+        ctx.systemTime = static_cast<int64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
         ctx.tempo = transportCtx_.tempo;
         ctx.timeSigNumerator = transportCtx_.timeSigNum;
         ctx.timeSigDenominator = transportCtx_.timeSigDen;
