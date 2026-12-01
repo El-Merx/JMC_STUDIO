@@ -583,8 +583,9 @@ public:
         return "tresult(" + std::to_string(r) + ")";
     }
 
-    bool load(const std::string& path, int classIndex, double sr, int block, bool realtime, std::string& err) {
+    bool load(const std::string& path, int classIndex, double sr, int block, bool realtime, std::string& err, uint32_t outputMask = 1u) {
         sr_ = sr;
+        outputBusMask_ = outputMask ? outputMask : 1u;
         maxBlock_ = std::max(16, block);
         if (!mod.open(path, err)) return false;
         auto classes = mod.audioClasses();
@@ -647,6 +648,9 @@ public:
         // S05: Proper VST3 bus negotiation (respect mono/stereo/aux/multi-out arrangements and activation flags)
         int32 nIn = std::max<int32>(0, comp->getBusCount(kAudio, kInput));
         int32 nOut = std::max<int32>(0, comp->getBusCount(kAudio, kOutput));
+        if (nIn > 64 || nOut < 1 || nOut > 64 || (nOut < 32 && (outputBusMask_ >> nOut) != 0)) {
+            err = "stage=busNegotiation: invalid output bus selection or unsupported bus count"; return false;
+        }
         std::vector<SpeakerArrangement> ins(static_cast<size_t>(nIn), SpeakerArr::kStereo);
         std::vector<SpeakerArrangement> outs(static_cast<size_t>(nOut), SpeakerArr::kStereo);
         std::vector<BusInfo> inInfos(static_cast<size_t>(nIn));
@@ -654,7 +658,9 @@ public:
 
         for (int32 i = 0; i < nIn; ++i) {
             std::memset(&inInfos[static_cast<size_t>(i)], 0, sizeof(BusInfo));
-            comp->getBusInfo(kAudio, kInput, i, inInfos[static_cast<size_t>(i)]);
+            if (comp->getBusInfo(kAudio, kInput, i, inInfos[static_cast<size_t>(i)]) != kResultOk) {
+                err = "stage=getBusInfo: audio input " + std::to_string(i); return false;
+            }
             SpeakerArrangement cur = 0;
             if (proc->getBusArrangement(kInput, i, cur) == kResultOk && cur != 0) {
                 ins[static_cast<size_t>(i)] = cur;
@@ -664,7 +670,9 @@ public:
         }
         for (int32 i = 0; i < nOut; ++i) {
             std::memset(&outInfos[static_cast<size_t>(i)], 0, sizeof(BusInfo));
-            comp->getBusInfo(kAudio, kOutput, i, outInfos[static_cast<size_t>(i)]);
+            if (comp->getBusInfo(kAudio, kOutput, i, outInfos[static_cast<size_t>(i)]) != kResultOk) {
+                err = "stage=getBusInfo: audio output " + std::to_string(i); return false;
+            }
             SpeakerArrangement cur = 0;
             if (proc->getBusArrangement(kOutput, i, cur) == kResultOk && cur != 0) {
                 outs[static_cast<size_t>(i)] = cur;
@@ -674,8 +682,9 @@ public:
         }
 
         // Request negotiated arrangements (respecting each plugin's native bus layout)
-        if (proc->setBusArrangements(ins.empty() ? nullptr : ins.data(), nIn, outs.empty() ? nullptr : outs.data(), nOut) != kResultTrue) {
-            // Re-read authoritative arrangements accepted by plugin
+        (void)proc->setBusArrangements(ins.empty() ? nullptr : ins.data(), nIn, outs.empty() ? nullptr : outs.data(), nOut);
+        {
+            // Always re-read the actual arrangement, including plugins that return success with changes.
             for (int32 i = 0; i < nIn; ++i) {
                 SpeakerArrangement cur = ins[static_cast<size_t>(i)];
                 if (proc->getBusArrangement(kInput, i, cur) == kResultOk && cur != 0) ins[static_cast<size_t>(i)] = cur;
@@ -684,6 +693,23 @@ public:
                 SpeakerArrangement cur = outs[static_cast<size_t>(i)];
                 if (proc->getBusArrangement(kOutput, i, cur) == kResultOk && cur != 0) outs[static_cast<size_t>(i)] = cur;
             }
+        }
+
+        if (proc->canProcessSampleSize(kSample32) != kResultTrue) {
+            err = "stage=canProcessSampleSize: El plugin no soporta procesamiento float32";
+            return false;
+        }
+        ProcessSetup ps;
+        ps.processMode = realtime ? kRealtime : kOffline;
+        procMode_ = ps.processMode;
+        ps.symbolicSampleSize = kSample32;
+        ps.maxSamplesPerBlock = std::max(maxBlock_, 4096);
+        ps.sampleRate = sr_;
+        maxBlock_ = ps.maxSamplesPerBlock;
+        r = proc->setupProcessing(ps);
+        if (r != kResultOk) {
+            err = "stage=setupProcessing: fallo (" + tresultName(r) + ")";
+            return false;
         }
 
         busIn_ = nIn;
@@ -708,11 +734,15 @@ public:
         }
         for (int32 i = 0; i < nOut; ++i) {
             const BusInfo& bi = outInfos[static_cast<size_t>(i)];
-            bool shouldActivate = (i == 0) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
+            const bool requested = i < 32 && (outputBusMask_ & (1u << i)) != 0;
+            bool shouldActivate = requested || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
             tresult ar = comp->activateBus(kAudio, kOutput, i, shouldActivate);
             if (shouldActivate && ar != kResultOk && ar != kNotImplemented) {
                 err = "stage=activateBus(audioOut," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
                 return false;
+            }
+            if (requested && ar == kNotImplemented && !(bi.flags & BusInfo::kDefaultActive)) {
+                err = "stage=activateBus: requested auxiliary output cannot be activated"; return false;
             }
             activeOut_.push_back(shouldActivate);
             int32 cnt = SpeakerArr::getChannelCount(outs[static_cast<size_t>(i)]);
@@ -727,22 +757,6 @@ public:
             }
         }
 
-        if (proc->canProcessSampleSize(kSample32) != kResultTrue) {
-            err = "stage=canProcessSampleSize: El plugin no soporta procesamiento float32";
-            return false;
-        }
-        ProcessSetup ps;
-        ps.processMode = realtime ? kRealtime : kOffline;
-        procMode_ = ps.processMode;
-        ps.symbolicSampleSize = kSample32;
-        ps.maxSamplesPerBlock = std::max(maxBlock_, 4096);
-        ps.sampleRate = sr_;
-        maxBlock_ = ps.maxSamplesPerBlock;
-        r = proc->setupProcessing(ps);
-        if (r != kResultOk) {
-            err = "stage=setupProcessing: fallo (" + tresultName(r) + ")";
-            return false;
-        }
         r = comp->setActive(true);
         if (r != kResultOk) {
             err = "stage=setActive: fallo (" + tresultName(r) + ")";
@@ -768,6 +782,7 @@ public:
         o.set("tailSamples", JsonValue::makeInt(static_cast<int64_t>(proc->getTailSamples())));
         o.set("audioInputs", JsonValue::makeInt(busIn_));
         o.set("audioOutputs", JsonValue::makeInt(busOut_));
+        o.set("activeOutputBusMask", JsonValue::makeInt(activeOutputBusMask()));
         JsonValue inChArr = JsonValue::makeArray();
         for (int32 c : chIn_) inChArr.push(JsonValue::makeInt(c));
         JsonValue outChArr = JsonValue::makeArray();
@@ -907,7 +922,15 @@ private:
 
 public:
     int32 outputBusCount() const { return busOut_; }
-    void setOutputBusMask(uint32_t mask) { outputBusMask_ = mask ? mask : 1u; }
+    uint32_t activeOutputBusMask() const {
+        uint32_t mask = 0; for (size_t i = 0; i < activeOut_.size() && i < 32; ++i) if (activeOut_[i]) mask |= 1u << i;
+        return mask;
+    }
+    bool setOutputBusMask(uint32_t mask) {
+        mask = mask ? mask : 1u;
+        if ((mask & ~activeOutputBusMask()) != 0) return false;
+        outputBusMask_ = mask; return true;
+    }
 
 private:
     // Preallocated non-aliased per-bus/per-channel scratch storage (S05/S06)
