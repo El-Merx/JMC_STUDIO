@@ -185,6 +185,16 @@ export class StudioAudioEngine {
   }
   private currentReverbRoom: ReverbRoomType = 'small_room';
   private gateLoopTimerId: number | null = null;
+  private nativeOutputLocked=false;
+
+  public async setNativeOutputLock(locked:boolean):Promise<void>{
+    this.nativeOutputLocked=locked;
+    if(locked){
+      this.stopMetronome();this.stopAllTrackBuffers();
+      this.configureLiveInputMonitor({mode:'off',gain:0,trackId:null});
+      if(this.ctx?.state==='running')await this.ctx.suspend();
+    }
+  }
 
   public ensureContext(): AudioContextWithSink {
     if (!this.ctx) {
@@ -195,7 +205,8 @@ export class StudioAudioEngine {
       this.buildMasterBus(this.ctx);
       void this.preparePrecision(this.ctx);
     }
-    if (this.ctx.state === 'suspended') {
+    if(this.nativeOutputLocked&&this.ctx.state==='running')void this.ctx.suspend().catch(()=>{});
+    if (!this.nativeOutputLocked && this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     return this.ctx;
@@ -204,6 +215,7 @@ export class StudioAudioEngine {
   public async ensureContextAsync(): Promise<AudioContextWithSink> {
     const ctx = this.ensureContext();
     const wasSuspended = ctx.state === 'suspended';
+    if(this.nativeOutputLocked)throw new Error('Salida WebAudio suspendida durante monitoreo ASIO nativo.');
     if (wasSuspended) {
       try {
         await ctx.resume();
@@ -390,6 +402,7 @@ export class StudioAudioEngine {
   }
 
   public async setAudioOutputDevice(deviceId: string): Promise<boolean> {
+    if(this.nativeOutputLocked)return false;
     const ctx = this.ensureContext();
     if (typeof ctx.setSinkId === 'function') {
       try {
