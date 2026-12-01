@@ -65,7 +65,7 @@ class MidiLiveService {
   private workspaceRevision = 0;
   private nativeSwitching=false;
   private nativeProfile:NativeWorkspaceStatus['profile']=null;
-  private nativeDevice='';
+  private compatProfile:{sampleRate:number;blockSize:number}|null=null;
   private nativeMonitorChannel=0;
   private nativeLocked=false;
   private workspaceSync: Promise<void> = Promise.resolve();
@@ -569,6 +569,8 @@ class MidiLiveService {
   // Serialize backend transition against route sync, and do not resume compatibility on ambiguous failure.
   public async openNativeMonitoring(profile:NativeMonitorProfile,channel:number):Promise<NativeWorkspaceStatus>{
     if(this.nativeSwitching||this.nativeLocked)throw new Error('Cierra primero la sesión de monitoreo actual.');
+    if(!Number.isInteger(channel)||channel<0)throw new Error('Entrada física inválida.');
+    this.compatProfile={sampleRate:this.state.sampleRate,blockSize:this.state.blockSize};
     this.nativeSwitching=true;this.nativeLocked=true;this.workspaceRevision++;
     try{
       await this.workspaceSync;
@@ -581,7 +583,8 @@ class MidiLiveService {
       const result=await setNativeWorkspace('start',profile);
       if(result.state!=='active'||!result.profile)throw new Error('El motor no confirmó el dispositivo.');
       if(channel<0||channel>=result.profile.inputChannels)throw new Error('La entrada física solicitada no existe.');
-      this.nativeProfile=result.profile;this.nativeDevice=profile.device||'';this.nativeMonitorChannel=channel;
+      this.nativeProfile=result.profile;this.nativeMonitorChannel=channel;
+      this.state.lastError='';
       this.state.sampleRate=result.profile.sampleRate;this.state.blockSize=result.profile.blockFrames;
       this.state.audioOutputActive=true;
       this.state.baseLatencyMs=null;this.state.outputLatencyMs=null;this.state.queueLatencyMs=0;
@@ -599,7 +602,8 @@ class MidiLiveService {
       this.nativeProfile=null;
       for(const id of this.workspaceRoutes.keys())await this.removeWorkspaceRoute(id);
       this.workspaceRoutes.clear();this.activeMonitorKeys.clear();this.workspaceGeneration=-1;
-      this.nativeLocked=false;this.state.audioOutputActive=false;this.emit();
+      if(this.compatProfile){this.state.sampleRate=this.compatProfile.sampleRate;this.state.blockSize=this.compatProfile.blockSize;this.compatProfile=null;}
+      this.nativeLocked=false;this.state.audioOutputActive=false;this.state.lastError='';this.emit();
     }finally{this.nativeSwitching=false;}
   }
 
@@ -679,6 +683,10 @@ class MidiLiveService {
       (monMode === 'on' || (monMode === 'auto' && isArmed));
 
     const prevSig = this.activeMonitorKeys.get(track.id);
+    if(native&&shouldMonitorViaHost&&((track.mix.vstInserts?.filter(v=>!v.isInstrument&&v.enabled&&!v.bypassed&&v.pluginPath).length||0)>1||track.mix.dspChain?.some(v=>v.enabled))){
+      if(prevSig){await this.removeWorkspaceRoute(track.id);}
+      this.state.lastError='Monitoreo nativo: '+track.name+' tiene una cadena de efectos todavía no admitida en esta validación. Usa un solo VST3 o entrada sin insertos.';this.emit();return false;
+    }
     if (!shouldMonitorViaHost) {
       if (prevSig) {
         this.activeMonitorKeys.delete(track.id);
@@ -695,8 +703,8 @@ class MidiLiveService {
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
     const effBlock = this.state.blockSize || 256;
     const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
-    const route=track.inputRoute;
-    const input=native?(route&&route.deviceId===this.nativeDevice?{left:route.leftChannel,...(!route.mono?{right:route.rightChannel}:{})}:{left:this.nativeMonitorChannel}):null;
+    // The explicit QA input selection wins; do not alter the saved project route.
+    const input=native?{left:this.nativeMonitorChannel}:null;
     const sig = `${fx?.instanceId||'dry'}:${fx?.pluginPath||''}#${classIdx}@${effSr}/${effBlock}:${JSON.stringify(input)}`;
     try {
       if (prevSig !== sig) {
