@@ -1,0 +1,63 @@
+name: ATLAS Foundation focused checks
+on:
+  workflow_dispatch:
+  push:
+    branches: ['engineering/atlas-foundation']
+permissions:
+  contents: read
+concurrency:
+  group: foundation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: JMC_Studio_ATLAS
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Compile and run portable native contract
+        run: |
+          $suffix = if ($IsWindows) { '.exe' } else { '' }
+          $test = Join-Path $env:RUNNER_TEMP "foundation-contract$suffix"
+          g++ -std=c++17 -O2 -Wall -Wextra native/signal/foundation_contract_test.cpp -o $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile only SIGNAL native engine
+        run: |
+          $cfg = @('-S','native/signal','-B','native/signal/build-foundation','-DCMAKE_BUILD_TYPE=Release')
+          if ($IsWindows) { $cfg += @('-G','MinGW Makefiles') }
+          cmake @cfg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build native/signal/build-foundation --config Release -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native duplex transport and device API tests
+        run: |
+          node --test tests/foundation-duplex.test.mjs tests/foundation-native-session.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  renderer-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: JMC_Studio_ATLAS
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+          cache-dependency-path: JMC_Studio_ATLAS/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: node --import tsx --test tests/foundation-routing.test.mjs
+      - run: npm run lint
