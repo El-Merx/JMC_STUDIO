@@ -29,6 +29,9 @@ const jobsRoot=path.join(cache,'atlas-jobs-v1');
 const nativeRender=nativeRenderApi(path.join(cache,'atlas-native-render-v1'));
 const storageApi=storageEngineApi();
 const smartApi=smartEngineApi();
+import { createAudioDeviceOwner } from './audio-device-owner.mjs';
+import { createNativeWorkspace } from './native-workspace.mjs';
+import { createSignalLiveEngine } from './signal-live-engine.mjs';
 let liveApi = null;
 const vstApi=vstHostApi({
   onGuiParamChange: (inst, paramId, plainVal) => {
@@ -36,13 +39,17 @@ const vstApi=vstHostApi({
     liveApi.engine.updatePluginInstanceParams(inst.instanceId, { [paramId]: plainVal });
   },
 });
-const signalApi=signalCoreApi();
-liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots });
+const deviceOwner=createAudioDeviceOwner();
+const liveEngine=createSignalLiveEngine();
+// Keep explicit native workspace activation QA-only until playback and AV clock parity is verified.
+const nativeWorkspace=createNativeWorkspace(liveEngine,deviceOwner,{allowSynthetic:process.env.JMC_QA_MIDI==='1'});
+const signalApi=signalCoreApi({owner:deviceOwner,workspace:nativeWorkspace});
+liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots,engine:liveEngine,workspace:nativeWorkspace,enableNativeWorkspace:process.env.JMC_ENABLE_NATIVE_WORKSPACE_QA==='1' });
 const storageManager=createStorageManager({
   appRoot: path.resolve(here, '..'),
   isBusy: () => !!active || nativeRender.active() || signalApi.active() || liveApi.active(),
 });
-const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close(),signalApi.close(),vstApi.shutdown(),liveApi.shutdown()]).finally(()=>process.exit(0));
+const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close(),signalApi.close().finally(()=>liveApi.shutdown()),vstApi.shutdown()]).finally(()=>process.exit(0));
 process.on('SIGTERM',()=>{void shutdownAll();});
 process.on('SIGINT',()=>{void shutdownAll();});
 const configFile=path.join(process.env.LOCALAPPDATA||homedir(),'JMCStudioAtlas','music-config.json');
@@ -158,7 +165,7 @@ async function handle(req,res){
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
-  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close(),vstApi.shutdown(),liveApi.shutdown()]);setTimeout(()=>process.exit(0),300).unref();return;
+  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close().finally(()=>liveApi.shutdown()),vstApi.shutdown()]);setTimeout(()=>process.exit(0),300).unref();return;
  }
  if(url.pathname==='/api/system/wav'){
   if(req.method!=='POST'||req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
