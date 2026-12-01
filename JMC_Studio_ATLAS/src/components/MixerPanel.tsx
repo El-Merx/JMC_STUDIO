@@ -44,6 +44,7 @@ interface MixerPanelProps {
   locked?: boolean;
   tracks: TrackState[];
   armedTrackId: number;
+  armedMidiTrackId?: number | null;
   master: MasterSettings;
   metronome: MetronomeSettings;
   onUpdateTrackMix: (trackId: number, patch: Partial<ChannelMixSettings>) => void;
@@ -116,6 +117,7 @@ function PanKnobVisual({ pan }: { pan: number }) {
 function SignalConsoleStrips({
   tracks,
   armedTrackId,
+  armedMidiTrackId,
   master,
   metronome,
   locked,
@@ -240,7 +242,8 @@ function SignalConsoleStrips({
             const isSelected = targetScope === scopeKey;
             const isAudible = computeEffectiveAudible(idx, tracks);
             const hasTake = Boolean(track.videoUrl);
-            const isArmed = track.id === armedTrackId;
+            const isMidi = Boolean(track.isInstrumentTrack || track.midiClip);
+            const isArmed = track.id === (isMidi && track.id >= 8 ? armedMidiTrackId : armedTrackId);
             const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
             const cycleMonitor = () => {
               const next = monMode === 'off' ? 'auto' : monMode === 'auto' ? 'on' : 'off';
@@ -503,7 +506,7 @@ function SignalConsoleStrips({
                 <div className="signal-strip-btnrow" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
-                    disabled={Boolean(track.audioOnly)}
+                    disabled={locked || (Boolean(track.audioOnly) && !isMidi)}
                     onClick={() => onSelectArm(track.id)}
                     aria-pressed={isArmed}
                     aria-label={`Armar grabación ${track.name}`}
@@ -973,6 +976,7 @@ export function MixerPanel(props: MixerPanelProps) {
       const prev = targetMix ? resolveOrderedInserts(targetMix) : [];
       const item: ChannelInsertItem = { id: slot.instanceId, kind: 'vst3', vst: slot };
       commitTargetInserts(targetScope, [...prev, item]);
+      if (i.instrument && targetTrackId !== null && channel && (channel.isInstrumentTrack || channel.midiClip)) props.onSelectArm(targetTrackId);
       setSelectedInsert({ scopeKey: targetScope, id: item.id });
       setVstLiveInfo(i);
       // S11: Never auto-open Inspector when inserting a plugin; user opens Inspector explicitly if desired.
