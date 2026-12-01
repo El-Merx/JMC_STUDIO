@@ -478,6 +478,9 @@ export function vstHostApi(opts = {}) {
               if (Number.isFinite(Number(v))) {
                 const num = Number(v);
                 inst.params[String(k)] = num;
+                if (typeof opts.onGuiParamChange === 'function') {
+                  try { opts.onGuiParamChange(inst, String(k), num); } catch { /* inactive instance */ }
+                }
                 const desc = (inst.parameters || []).find((d) => String(d.id) === String(k));
                 if (desc) desc.plain = num;
                 if (sess && sess.status === 'open' && sess.child?.exitCode === null) {
