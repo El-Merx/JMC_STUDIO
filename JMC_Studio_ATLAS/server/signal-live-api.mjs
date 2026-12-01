@@ -38,6 +38,12 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots, engine = cre
         if (body.action==='stop') return sendJson(res,200,await workspace.stop());
         return sendJson(res,400,{ok:false,message:'Acción de sesión nativa no válida.'});
       }
+      if (p === '/api/live/native-transport' && req.method === 'POST') {
+        if (!enableNativeWorkspace || !workspace?.active()) return sendJson(res,409,{ok:false,message:'Native transport is only available in an active validation session.'});
+        // Maximum 64 MiB decoded PCM across the session; base64 requires approximately 4/3.
+        const body=await readJson(req,90*1024*1024);
+        return sendJson(res,200,engine.nativeTransportControl(body));
+      }
       if (p === '/api/live/status' && req.method === 'GET') {
         return sendJson(res, 200, engine.getStatus());
       }
