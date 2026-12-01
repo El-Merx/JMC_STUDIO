@@ -104,6 +104,38 @@ test('Real native host: reference VST3 gain affects native master, not dry input
   } finally { await engine.releaseNativeClock(token);await engine.shutdown(); }
 });
 
+test('Batched native capture packets are processed serially within the render lead', async () => {
+  const { EventEmitter } = await import('node:events');
+  const events = new EventEmitter();
+  let finish, released=false;
+  const submitted=[], rendered=[];
+  const done=new Promise(resolve=>{finish=resolve;});
+  const worker={events,profile,ready:Promise.resolve(profile),done,
+    submit:(sequence)=>{submitted.push(sequence);return true;},
+    close:async()=>{finish({ok:true});return done;}
+  };
+  const engine={
+    acquireNativeClock:async()=>Symbol('clock'),
+    renderNativeBlock:async(_token,block)=>{rendered.push(block.sequence);return {sequence:block.sequence,samples:new Float32Array(512)};},
+    releaseNativeClock:async()=>{released=true;}
+  };
+  const session=await openNativeSignalSession(engine,{openDevice:()=>worker,leadBlocks:4});
+  events.emit('capture',frame(10));
+  events.emit('capture',frame(11));
+  events.emit('capture',frame(12));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(rendered,[10,11,12]);
+  assert.deepEqual(submitted,[14,15,16]);
+  assert.equal(session.stats().renderBusyDrops,0);
+  assert.equal(session.stats().maxQueuedBlocks,3);
+  // A burst longer than the lead cannot be rendered in time: keep only the usable tail.
+  for(let seq=13;seq<=18;seq++)events.emit('capture',frame(seq));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(rendered,[10,11,12,15,16,17,18]);
+  assert.equal(session.stats().renderBusyDrops,2);
+  const result=await session.close();
+  assert.equal(result.ok,true);assert.equal(released,true);
+});
 test('Native subprocess -> SIGNAL -> native stereo output with independent raw input tap', {timeout:20000},async()=>{
   const engine=createSignalLiveEngine();
   let dry=0;
@@ -115,6 +147,7 @@ test('Native subprocess -> SIGNAL -> native stereo output with independent raw i
   try {await new Promise(resolve=>setTimeout(resolve,1300));}
   finally {
     const result=await session.close();await engine.shutdown();
+    console.log('Integrated native graph counters:',result);
     assert.equal(result.ok,true,JSON.stringify(result));
     assert.ok(dry>=40);assert.equal(result.graph.errors,0);
     assert.equal(result.graph.renderBusyDrops,0);
@@ -122,6 +155,5 @@ test('Native subprocess -> SIGNAL -> native stereo output with independent raw i
     assert.ok(result.renderedBlocks/result.callbackBlocks>=.95,JSON.stringify(result));
     assert.ok(result.audibleLeftBlocks>=40);
     assert.equal(result.audibleLeftBlocks,result.audibleRightBlocks);
-    console.log('Integrated native graph counters:',result);
   }
 });
