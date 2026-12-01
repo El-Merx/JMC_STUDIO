@@ -22,6 +22,17 @@ export interface SignalDevicesResponse {
   cameras?: { name: string; modes?: { width: number; height: number; fps: number }[] }[];
 }
 
+export interface NativeStartedInfo {
+  backend: string;
+  sampleRate: number;
+  blockFrames: number;
+  inputLatencyFrames: number;
+  deviceChannels: number;
+  outputChannels: number;
+  requestedSampleRate: number;
+  requestedBlockFrames: number;
+}
+
 export interface SignalRecordResult {
   ok: boolean;
   backend: string;
@@ -30,6 +41,7 @@ export interface SignalRecordResult {
   writtenFrames: number;
   overrunFrames: number;
   deviceXruns: number;
+  interrupted?: boolean;
   format: string;
   files: { channel: number; path: string; frames: number; peak: number; rms: number }[];
 }
@@ -64,7 +76,7 @@ export function startNativeRecording(opts: {
   durationSec?: number;
   realtime?: boolean;
 }) {
-  return jsonFetch<{ ok: boolean; sessionId: string; state: string; backend: string; sampleRate: number; arm: number[] }>(
+  return jsonFetch<{ ok: boolean; sessionId: string; state: string; backend: string; sampleRate: number; blockFrames: number | null; requestedSampleRate: number; requestedBlockFrames: number; startedInfo: NativeStartedInfo; arm: number[] }>(
     '/api/signal/record/start',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts) }
   );
