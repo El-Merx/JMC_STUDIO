@@ -7,6 +7,7 @@
 #include "capture.h"
 #include "ring.h"
 #include "wavstream.h"
+#include "duplex_exchange.h"
 
 #include <chrono>
 #include <cmath>
@@ -94,6 +95,32 @@ public:
     uint32_t sampleRate() const override { return cfg_.sampleRate; }
     uint32_t channels() const override { return cfg_.channels; }
     uint32_t latencyFrames() const override { return cfg_.bufferFrames; }
+    uint32_t bufferFrames() const override { return cfg_.bufferFrames; }
+    uint32_t outputChannels() const override { return cfg_.outputChannels; }
+    uint32_t availableOutputChannels() const override { return 2; }
+    int32_t inputLatencyFrames() const override { return static_cast<int32_t>(cfg_.bufferFrames); }
+    int32_t outputLatencyFrames() const override { return cfg_.outputChannels ? static_cast<int32_t>(cfg_.bufferFrames) : -1; }
+    bool startDuplex(DuplexCallback cb, std::string& err) override {
+        if (!cb || cfg_.outputChannels != 2 || cfg_.outputFirst != 0 || running_) { err = "Fixture duplex requiere salida 1/2"; return false; }
+        const size_t block = cfg_.bufferFrames;
+        if (!block || !cfg_.sampleRate) { err = "Fixture duplex sin formato"; return false; }
+        running_ = true;
+        thread_ = std::thread([this, cb, block] {
+            std::vector<float> input(block * cfg_.channels), output(block * cfg_.outputChannels);
+            uint64_t n = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (running_) {
+                for (size_t i = 0; i < block; ++i)
+                    for (uint32_t c = 0; c < cfg_.channels; ++c)
+                        input[i * cfg_.channels + c] = static_cast<float>((0.1 + 0.04 * c) * std::sin(2.0 * M_PI * frequency(c) * static_cast<double>(n + i) / cfg_.sampleRate));
+                cb(input.data(), output.data(), block, cfg_.channels, cfg_.outputChannels, n);
+                n += block;
+                const auto due = t0 + std::chrono::microseconds(static_cast<long long>(1e6 * static_cast<double>(n) / cfg_.sampleRate));
+                std::this_thread::sleep_until(due);
+            }
+        });
+        return true;
+    }
     std::string backendName() const override { return "synthetic"; }
     static double frequency(uint32_t c) { return 110.0 * (c + 1); }
     bool realtime = false;
@@ -268,6 +295,11 @@ static int cmdRecord() {
     st.set("deviceChannels", JsonValue::makeInt(cap->channels()));
     st.set("armedChannels", JsonValue::makeInt(static_cast<int64_t>(A)));
     st.set("latencyFrames", JsonValue::makeInt(cap->latencyFrames()));
+    st.set("requestedSampleRate", JsonValue::makeInt(cfg.sampleRate));
+    st.set("requestedBlockFrames", JsonValue::makeInt(cfg.bufferFrames));
+    st.set("blockFrames", JsonValue::makeInt(cap->bufferFrames()));
+    st.set("inputLatencyFrames", JsonValue::makeInt(cap->inputLatencyFrames()));
+    st.set("outputChannels", JsonValue::makeInt(cap->outputChannels()));
     emitLine(std::move(st));
 
     std::atomic<bool> stopRequested{false};
@@ -283,7 +315,8 @@ static int cmdRecord() {
     const double duration = argNum("duration", 0);
     auto t0 = std::chrono::steady_clock::now();
     auto lastProgress = t0;
-    while (!stopRequested) {
+    while (!stopRequested && !cap->needsReopen()) {
+        cap->serviceEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         auto now = std::chrono::steady_clock::now();
         double el = std::chrono::duration<double>(now - t0).count();
@@ -325,22 +358,132 @@ static int cmdRecord() {
     o.set("writtenFrames", JsonValue::makeInt(static_cast<int64_t>(writtenFrames.load())));
     o.set("overrunFrames", JsonValue::makeInt(static_cast<int64_t>(overrunFrames.load())));
     o.set("deviceXruns", JsonValue::makeInt(static_cast<int64_t>(cap->deviceXruns.load())));
+    o.set("interrupted", JsonValue::makeBool(cap->needsReopen()));
     o.set("format", JsonValue::makeString(pcm24 ? "pcm24" : "float32"));
     o.set("files", std::move(files));
     emitLine(std::move(o));
     std::fflush(stdout);
+    cap.reset(); // release driver even though the stdin watcher is still blocked
     std::_Exit(allOk ? 0 : 2);  // stdin watcher thread may still be blocked in fgets
+}
+
+// Experimental duplex transport: one native driver clock, binary float32 blocks on stdout/stdin.
+// The callback only touches preallocated queues. JSON lifecycle/telemetry uses stderr.
+// No direct or automatic input monitoring. Without a matching render block, hardware output is silent.
+static void duplexStatus(JsonValue value) {
+    const auto line = value.dump();
+    std::fwrite(line.data(), 1, line.size(), stderr); std::fputc('\n', stderr); std::fflush(stderr);
+}
+static int duplexFail(const std::string& message) {
+    auto o = JsonValue::makeObject(); o.set("ok", JsonValue::makeBool(false));
+    o.set("event", JsonValue::makeString("error")); o.set("error", JsonValue::makeString(message));
+    duplexStatus(std::move(o)); return 1;
+}
+static int cmdDuplexStream() {
+    const auto backend = arg("backend", "asio");
+    CaptureConfig cfg;
+    cfg.deviceId = arg("device");
+    const double rate = argNum("rate", 48000), block = argNum("block", 256),
+                 inputs = argNum("device-channels", backend == "synthetic" ? 2 : 0),
+                 first = argNum("output-first", 0);
+    auto integral = [](double x, double min, double max) { return std::isfinite(x) && x >= min && x <= max && std::floor(x) == x; };
+    if (!integral(rate, 8000, 384000) || !integral(block, 16, 32768) ||
+        !integral(inputs, 0, 64) || !integral(first, 0, 254)) return duplexFail("Configuracion duplex fuera de rango");
+    cfg.sampleRate = static_cast<uint32_t>(rate); cfg.bufferFrames = static_cast<uint32_t>(block);
+    cfg.channels = static_cast<uint32_t>(inputs); cfg.outputFirst = static_cast<uint32_t>(first); cfg.outputChannels = 2;
+    std::unique_ptr<ICapture> cap;
+    if (backend == "synthetic") cap = std::make_unique<SyntheticCapture>();
+#if defined(_WIN32)
+    else if (backend == "asio") cap = makeAsioCapture();
+#endif
+    if (!cap) return duplexFail("Backend duplex no disponible: " + backend);
+    std::string err;
+    if (!cap->open(cfg, err)) return duplexFail(err);
+    const auto frames = cap->bufferFrames(), inCh = cap->channels(), outCh = cap->outputChannels();
+    if (!frames || frames > 32768 || !inCh || inCh > 64 || outCh != 2) return duplexFail("Formato duplex negociado no soportado");
+    DuplexExchange exchange(frames, inCh, outCh);
+    std::vector<float> readBuffer(static_cast<size_t>(frames) * outCh);
+    std::vector<float> writeBuffer(static_cast<size_t>(frames) * inCh);
+    std::atomic<bool> stop{false}, invalidPacket{false};
+#if defined(_WIN32)
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
+    if (!cap->startDuplex([&](const float* in, float* out, size_t n, size_t inputs, size_t outputs, uint64_t position) {
+        exchange.process(in, out, n, inputs, outputs, position);
+    }, err)) return duplexFail(err);
+
+    auto ready = JsonValue::makeObject();
+    ready.set("ok", JsonValue::makeBool(true)); ready.set("event", JsonValue::makeString("ready"));
+    ready.set("backend", JsonValue::makeString(cap->backendName()));
+    ready.set("physical", JsonValue::makeBool(backend != "synthetic"));
+    ready.set("sampleRate", JsonValue::makeInt(cap->sampleRate()));
+    ready.set("blockFrames", JsonValue::makeInt(frames)); ready.set("inputChannels", JsonValue::makeInt(inCh));
+    ready.set("outputChannels", JsonValue::makeInt(outCh)); ready.set("outputFirst", JsonValue::makeInt(cfg.outputFirst));
+    ready.set("requestedSampleRate", JsonValue::makeInt(cfg.sampleRate)); ready.set("requestedBlockFrames", JsonValue::makeInt(cfg.bufferFrames));
+    ready.set("availableInputChannels", JsonValue::makeInt(cap->availableInputChannels()));
+    ready.set("availableOutputChannels", JsonValue::makeInt(cap->availableOutputChannels()));
+    ready.set("inputLatencyFrames", JsonValue::makeInt(cap->inputLatencyFrames()));
+    ready.set("outputLatencyFrames", JsonValue::makeInt(cap->outputLatencyFrames()));
+    duplexStatus(std::move(ready));
+
+    std::thread reader([&] {
+        uint8_t header[duplexHeaderBytes];
+        while (!stop) {
+            const auto got = std::fread(header, 1, sizeof(header), stdin);
+            if (got == 0) break; // clean EOF means stop
+            if (got != sizeof(header) || !validDuplexHeader(header, frames, outCh) ||
+                std::fread(readBuffer.data(), sizeof(float), readBuffer.size(), stdin) != readBuffer.size()) {
+                invalidPacket = true; break;
+            }
+            exchange.submitOutput(get64(header + 16), readBuffer.data());
+        }
+        stop = true;
+    });
+    reader.detach(); // explicit process termination below, after stopping and releasing the driver
+    bool outputFailed = false;
+    while (!stop && !cap->needsReopen()) {
+        cap->serviceEvents();
+        uint64_t seq = 0;
+        if (!exchange.readCapture(seq, writeBuffer.data())) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        uint8_t header[duplexHeaderBytes]; encodeDuplexHeader(header, frames, inCh, seq);
+        if (std::fwrite(header, 1, sizeof(header), stdout) != sizeof(header) ||
+            std::fwrite(writeBuffer.data(), sizeof(float), writeBuffer.size(), stdout) != writeBuffer.size() ||
+            std::fflush(stdout) != 0) { outputFailed = true; break; }
+    }
+    stop = true;
+    cap->stop();
+    const bool interrupted = cap->needsReopen();
+    const bool ok = !invalidPacket && !outputFailed && !interrupted && exchange.formatFaults == 0;
+    auto done = JsonValue::makeObject();
+    done.set("ok", JsonValue::makeBool(ok)); done.set("event", JsonValue::makeString("done"));
+    done.set("interrupted", JsonValue::makeBool(interrupted));
+    done.set("invalidPacket", JsonValue::makeBool(invalidPacket));
+    done.set("outputFailed", JsonValue::makeBool(outputFailed));
+    done.set("deviceXruns", JsonValue::makeInt(static_cast<int64_t>(cap->deviceXruns.load())));
+    auto metric = [&](const char* name, const std::atomic<uint64_t>& n) { done.set(name, JsonValue::makeInt(static_cast<int64_t>(n.load()))); };
+    metric("callbackBlocks", exchange.callbackBlocks); metric("renderedBlocks", exchange.renderedBlocks);
+    metric("silentBlocks", exchange.silentBlocks); metric("captureDrops", exchange.captureDrops);
+    metric("outputDrops", exchange.outputDrops); metric("lateOutput", exchange.lateOutput);
+    metric("rejectedOutput", exchange.rejectedOutput); metric("formatFaults", exchange.formatFaults);
+    metric("audibleLeftBlocks", exchange.audibleLeftBlocks); metric("audibleRightBlocks", exchange.audibleRightBlocks);
+    duplexStatus(std::move(done));
+    cap.reset();
+    std::_Exit(ok ? 0 : 2);
 }
 
 int main(int argc, char** argv) {
 #if defined(_WIN32)
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    if (argc < 2) return fail("uso: jmc-signal-engine <devices|record|version>");
+    if (argc < 2) return fail("uso: jmc-signal-engine <devices|record|duplex-stream|version>");
     std::string cmd = argv[1];
     parseArgs(argc, argv, 2);
     if (cmd == "devices" || cmd == "enumerate") return cmdDevices();
     if (cmd == "record") return cmdRecord();
+    if (cmd == "duplex-stream") return cmdDuplexStream();
     if (cmd == "version" || cmd == "--version") {
         JsonValue o = JsonValue::makeObject();
         o.set("ok", JsonValue::makeBool(true));
