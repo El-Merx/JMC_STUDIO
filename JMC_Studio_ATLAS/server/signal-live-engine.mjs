@@ -365,7 +365,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     };
   }
 
-  function updateMonitorParams(trackId, { params, bypassed, monitorMode, armed, gain, pan, muted, solo } = {}) {
+  function updateMonitorParams(trackId, { params, bypassed, monitorMode, armed, gain, pan, muted, solo, busId } = {}) {
     const s = monitorSessions.get(String(trackId));
     if (!s) throw new Error(`No hay sesión de monitoreo activa en pista ${trackId}.`);
     if (params && typeof params === 'object') {
@@ -379,6 +379,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     if (Number.isFinite(Number(pan))) s.pan = Math.max(-1, Math.min(1, Number(pan)));
     if (typeof muted === 'boolean') s.muted = muted;
     if (typeof solo === 'boolean') s.solo = solo;
+    if (typeof busId === 'string') s.busId = busId || 'master';
     return {
       ok: true,
       trackId,
@@ -1356,7 +1357,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
         const audible = anySolo
           ? (route.solo || (busIsSoloed && !route.muted))
           : (hardwareMix ? !route.muted : (!route.muted || route.monitorMode === 'on'));
-        const chGain = audible && (!hardwareMix || !route.muted) ? route.gain : 0;
+        const chGain = audible && (!hardwareMix || (!route.muted && (!route.busId || route.busId === 'master' || targetBus))) ? route.gain : 0;
         const panAngle = ((route.pan + 1) * Math.PI) / 4;
         const gL = chGain * Math.cos(panAngle);
         const gR = chGain * Math.sin(panAngle);
@@ -1406,7 +1407,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
     // U08: Sum real Group Buses into Master ONCE (zero accidental parallel Master path!)
     for (const { L: bL, R: bR, bus } of busAccum.values()) {
-      const busAudible = anyBusSolo ? bus.solo : !bus.muted;
+      const busAudible = hardwareMix ? (!bus.muted && (!anyBusSolo || bus.solo)) : (anyBusSolo ? bus.solo : !bus.muted);
       const bGain = busAudible ? bus.gain : 0;
       const bPanAngle = ((bus.pan + 1) * Math.PI) / 4;
       const bgL = bGain * Math.cos(bPanAngle);
