@@ -59,6 +59,10 @@ class MidiLiveService {
   private listeners = new Set<(s: LiveServiceSnapshot) => void>();
   private started = false;
   private preferredSinkId = '';
+  private workspaceRoutes = new Map<number, 'midi' | 'monitor'>();
+  private workspaceGeneration = -1;
+  private workspaceRevision = 0;
+  private workspaceSync: Promise<void> = Promise.resolve();
   private activeMonitorKeys = new Map<number, string>(); // trackId -> signature
 
   private state: LiveServiceSnapshot = {
@@ -522,6 +526,41 @@ class MidiLiveService {
     }
   }
 
+  /** Serialize project route changes, including IDs reused by a different project. */
+  public reconcileWorkspaceTracks(tracks: TrackState[], cameraArm: number, midiArm: number | null, generation: number): Promise<void> {
+    const revision = ++this.workspaceRevision;
+    const next = new Map(tracks.map(t=>[t.id, (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument ? 'midi' : 'monitor') as 'midi' | 'monitor']));
+    this.workspaceSync = this.workspaceSync.catch(()=>{}).then(async()=>{
+      if (revision !== this.workspaceRevision) return;
+      const changedProject = this.workspaceGeneration !== generation;
+      for (const [id,kind] of this.workspaceRoutes) {
+        if (changedProject || next.get(id) !== kind) {
+          await this.removeWorkspaceRoute(id);
+          this.workspaceRoutes.delete(id);
+        }
+      }
+      this.workspaceGeneration = generation;
+      if (revision !== this.workspaceRevision) return;
+      for(const [id,kind] of next) this.workspaceRoutes.set(id,kind);
+      await Promise.all(tracks.map(t=>next.get(t.id)==='midi'
+        ? this.syncTrackToEngine(t,t.id===(t.id>=8?midiArm:cameraArm))
+        : this.syncAudioMonitorTrack(t,t.id===cameraArm)));
+    }).catch(e=>{
+      this.state.lastError=e instanceof Error?e.message:'No se pudo reconciliar las rutas de sesión.';
+      this.emit();
+    });
+    return this.workspaceSync;
+  }
+
+  private async removeWorkspaceRoute(trackId:number): Promise<void> {
+    for(const endpoint of ['/api/live/midi/route/delete','/api/live/monitor/stop']) {
+      const res=await fetch(endpoint,{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify({trackId})});
+      const data=await res.json();
+      if(!res.ok || !data.ok) throw new Error(data.message || 'No se pudo liberar la ruta '+trackId);
+    }
+    this.activeMonitorKeys.delete(trackId);
+  }
+
   /**
    * U05: Cleanly delete a track's MIDI route and release its persistent VSTi worker.
    */
@@ -680,6 +719,7 @@ class MidiLiveService {
   }
 
   public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number, armedMidiTrackId: number | null = null): Promise<{ started: number; missingVstiTracks: string[]; failedVstiTracks: string[] }> {
+    await this.workspaceSync;
     await this.ensureAudioOutput();
     const playable: TrackState[] = [];
     const missingVstiTracks: string[] = [];
