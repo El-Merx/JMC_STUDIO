@@ -84,7 +84,14 @@ export function vstHostApi(opts = {}) {
     try {
       if (fs.existsSync(sess.stateOutPath)) {
         const b = await readFile(sess.stateOutPath);
-        if (b.length > 0) inst.stateBase64 = b.toString('base64');
+        if (b.length > 0) {
+          const nextB64 = b.toString('base64');
+          const changed = inst.stateBase64 !== nextB64;
+          inst.stateBase64 = nextB64;
+          if (changed && typeof opts.onGuiStateSaved === 'function') {
+            try { opts.onGuiStateSaved(inst, nextB64); } catch { /* ignore */ }
+          }
+        }
       }
     } catch { /* non-fatal */ }
   }
@@ -211,10 +218,10 @@ export function vstHostApi(opts = {}) {
           statusCode: 504,
           status: 'error',
           error: 'gui_open_timeout',
-          message: 'Tiempo agotado (10 s) esperando apertura de la ventana nativa del plugin VST3.',
+          message: 'Tiempo agotado (25 s) esperando apertura de la ventana nativa del plugin VST3.',
           logs: sess.logs,
         });
-      }, 10000);
+      }, 25000);
 
       child.stderr.on('data', (chunk) => {
         for (const l of chunk.toString('utf8').split(/\r?\n/)) {

@@ -141,7 +141,7 @@ export function openPluginStream({
 }) {
   const bin = hostBinaryPath();
   if (!bin) return Promise.reject(new Error('jmc-vst3-host no esta compilado.'));
-  const effStartupTimeout = Math.max(2000, Math.min(30000, Number(startupTimeoutMs) || 15000));
+  const effStartupTimeout = Math.max(2000, Math.min(60000, Number(startupTimeoutMs) || 45000));
   const effBlockTimeout = Math.max(250, Math.min(15000, Number(timeoutMs) || 2000));
   const args = [
     'stream', '--plugin', pluginPath, '--class', String(classIndex),
@@ -285,6 +285,21 @@ export function openPluginStream({
         ctrlBuf.writeUInt32LE(0, 8);
         try {
           child.stdin.write(ctrlBuf);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      setStateBase64(stateB64) {
+        if (faulted || closed || typeof stateB64 !== 'string' || !stateB64.trim()) return false;
+        const raw = Buffer.from(stateB64, 'base64');
+        if (raw.length === 0 || raw.length > 64 * 1024 * 1024) return false;
+        const hdr = Buffer.allocUnsafe(12);
+        hdr.writeUInt32LE(0xfffffffc, 0);
+        hdr.writeUInt32LE(raw.length >>> 0, 4);
+        hdr.writeUInt32LE(0, 8);
+        try {
+          child.stdin.write(Buffer.concat([hdr, raw]));
           return true;
         } catch {
           return false;

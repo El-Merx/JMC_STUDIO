@@ -133,6 +133,8 @@ export function createSignalLiveEngine() {
   let monitorMuted = false;
   let monitorGain = 1.0;
   let lowLatencyMode = false;
+  let selectedTrackId = null;
+  let nativeOutputActive = false;
 
   const latencySamplesMs = [];
   let xruns = 0;
@@ -634,6 +636,7 @@ export function createSignalLiveEngine() {
       drumMap: drumMap !== undefined ? String(drumMap || 'none') : (prev?.drumMap ?? 'none'),
       drumMapOverrides: drumMapOverrides !== undefined ? (drumMapOverrides || null) : (prev?.drumMapOverrides ?? null),
       stream,
+      pendingParams: prev?.pendingParams ?? {},
       pendingEvents: prev?.pendingEvents ?? [],
       activeNotes: prev?.activeNotes ?? new Map(), // `${deviceId}:${ch}:${pitch}` -> { pitch, startSec, velocity, channel, deviceId }
       sustainDown: prev?.sustainDown ?? false,
@@ -736,7 +739,9 @@ export function createSignalLiveEngine() {
   }
 
   function routeMatchesEvent(route, ev) {
-    if (!route.armed && route.monitorMode === 'off') return false;
+    const isSelected = selectedTrackId != null && String(route.trackId) === String(selectedTrackId);
+    const monitorActive = route.monitorMode === 'on' || (route.monitorMode === 'auto' && (route.armed || isSelected));
+    if (!route.armed && !monitorActive) return false;
     if (route.deviceId === 'none' || !route.deviceId) return false;
     if (route.deviceId !== 'all' && route.deviceId !== String(ev.deviceId || '')) return false;
     const evCh = Number(ev.channel ?? 0); // 0..15
@@ -986,9 +991,13 @@ export function createSignalLiveEngine() {
       };
     });
     route.eventsSentToVsti = (route.eventsSentToVsti || 0) + events.length;
+    const mergedParams = Object.keys(route.pendingParams || {}).length > 0
+      ? { ...route.pendingParams, ...(params || {}) }
+      : (params || undefined);
+    if (route.pendingParams && Object.keys(route.pendingParams).length > 0) route.pendingParams = {};
     const silent = new Float32Array(frames);
     const t0 = performance.now();
-    const res = await route.stream.process(silent, silent, { events, params: params || undefined });
+    const res = await route.stream.process(silent, silent, { events, params: mergedParams });
     const elapsedMs = performance.now() - t0;
     recordBlockLatency(elapsedMs, (frames / route.sampleRate) * 1000);
     let peak = 0;
@@ -1232,7 +1241,8 @@ export function createSignalLiveEngine() {
     // S02: Execute independent VSTi routes CONCURRENTLY with per-route fault isolation
     const activeMidiRoutes = [];
     for (const route of midiRoutes.values()) {
-      const monitoring = route.monitorMode === 'on' || (route.monitorMode === 'auto' && route.armed);
+      const isSelected = selectedTrackId != null && String(route.trackId) === String(selectedTrackId);
+      const monitoring = route.monitorMode === 'on' || (route.monitorMode === 'auto' && (route.armed || isSelected));
       const shouldRun =
         Boolean(route.stream) &&
         !route.stream.faulted &&
@@ -1274,9 +1284,10 @@ export function createSignalLiveEngine() {
         const targetBus = route.busId && route.busId !== 'master' ? busAccum.get(route.busId) : null;
         // If a track belongs to a soloed group bus, allow it through the bus even if the track itself isn't soloed
         const busIsSoloed = Boolean(targetBus?.bus.solo);
+        // Section 12 / BUG-004 strict contract: Mute ALWAYS silences monitoring too (never bypassed by monitorMode==='on')
         const audible = anySolo
-          ? (route.solo || (busIsSoloed && !route.muted))
-          : (!route.muted || route.monitorMode === 'on');
+          ? ((route.solo && !route.muted) || (busIsSoloed && !route.muted))
+          : !route.muted;
         const chGain = audible ? route.gain : 0;
         const panAngle = ((route.pan + 1) * Math.PI) / 4;
         const gL = chGain * Math.cos(panAngle);
@@ -1309,7 +1320,7 @@ export function createSignalLiveEngine() {
       }
     }
 
-    // U08: Sum real Group Buses into Master ONCE (zero accidental parallel Master path!)
+    // U08: Sum real Group Buses into Master ONCE (zero accidental parallel Master double-summing!)
     for (const { L: bL, R: bR, bus } of busAccum.values()) {
       const busAudible = anyBusSolo ? bus.solo : !bus.muted;
       const bGain = busAudible ? bus.gain : 0;
@@ -1334,7 +1345,7 @@ export function createSignalLiveEngine() {
     // S10: Mix queued live vocal/audio monitor blocks through the same Master bus
     for (const s of monitorSessions.values()) {
       if (s.pendingOutputBlocks.length === 0) continue;
-      const audible = anySolo ? s.solo : (!s.muted || s.monitorMode === 'on');
+      const audible = anySolo ? (s.solo && !s.muted) : !s.muted;
       const panAngle = ((s.pan + 1) * Math.PI) / 4;
       const gL = audible ? Math.cos(panAngle) : 0;
       const gR = audible ? Math.sin(panAngle) : 0;
@@ -1541,8 +1552,8 @@ export function createSignalLiveEngine() {
   }
 
   function startRealtimeOutput({ sampleRate, blockSize } = {}) {
-    const validSr = [44100, 48000, 96000];
-    const validBlocks = [128, 256, 512, 1024];
+    const validSr = [44100, 48000, 88200, 96000];
+    const validBlocks = [64, 128, 256, 512, 1024];
     if (sampleRate != null && validSr.includes(Number(sampleRate))) realtimeSampleRate = Number(sampleRate);
     if (blockSize != null && validBlocks.includes(Number(blockSize))) realtimeBlockSize = Number(blockSize);
     ensureScratchCapacity(realtimeBlockSize);
@@ -1578,13 +1589,44 @@ export function createSignalLiveEngine() {
     };
   }
 
+  function setSelectedTrack(trackId) {
+    selectedTrackId = trackId != null ? trackId : null;
+    return { ok: true, selectedTrackId };
+  }
+
+  function setNativeOutputActive(active) {
+    nativeOutputActive = Boolean(active);
+    return { ok: true, nativeOutputActive };
+  }
+
+  function updateVstiRouteParams(trackId, params = {}) {
+    const route = midiRoutes.get(String(trackId));
+    if (!route) return { ok: false, message: `Ruta MIDI ${trackId} no encontrada.` };
+    if (!route.pendingParams) route.pendingParams = {};
+    if (params && typeof params === 'object') {
+      for (const [k, v] of Object.entries(params)) {
+        if (Number.isFinite(Number(v))) route.pendingParams[k] = Number(v);
+      }
+    }
+    return { ok: true, trackId, pendingCount: Object.keys(route.pendingParams).length };
+  }
+
+  function updateVstiRouteState(trackId, stateBase64) {
+    const route = midiRoutes.get(String(trackId));
+    if (!route?.stream || route.stream.faulted) {
+      return { ok: false, message: `No hay VSTi stream activo en pista ${trackId}.` };
+    }
+    const ok = typeof route.stream.setStateBase64 === 'function' ? route.stream.setStateBase64(stateBase64) : false;
+    return { ok, trackId };
+  }
+
   function getSignalTrace() {
     const routes = [...midiRoutes.values()].map((r) => {
       let diagnosis = 'Esperando notas MIDI';
       if (!r.stream && !diagnosticSynthEnabled) diagnosis = 'Sin instrumento VSTi cargado';
       else if (r.stream?.faulted) diagnosis = `Plugin aislado por fallo: ${r.stream.faulted.error || 'fault'}`;
       else if (r.monitorMode === 'off' && !r.playbackPlaying) diagnosis = 'Monitoreo OFF (activa IN o AUTO)';
-      else if (r.muted && r.monitorMode !== 'on') diagnosis = 'Pista silenciada (Mute)';
+      else if (r.muted) diagnosis = 'Pista silenciada (Mute)';
       else if (r.lastPeak > 0.0005) diagnosis = 'OK · Generando audio';
       else if (r.eventsDelivered > 0) diagnosis = 'MIDI recibido por VSTi (verificar preset / CC11 / rango)';
       return {
@@ -1645,6 +1687,8 @@ export function createSignalLiveEngine() {
     return {
       ok: true,
       engineRunning: realtimeRunning,
+      nativeOutputActive,
+      selectedTrackId,
       outputSinksConnected: outputSinks.size,
       sampleRate: realtimeSampleRate,
       blockSize: realtimeBlockSize,
@@ -1713,6 +1757,10 @@ export function createSignalLiveEngine() {
       if (typeof lowLatency === 'boolean') lowLatencyMode = lowLatency;
       return { ok: true, monitorMuted, monitorGain, lowLatencyMode };
     },
+    setSelectedTrack,
+    setNativeOutputActive,
+    updateVstiRouteParams,
+    updateVstiRouteState,
     registerMidiPort,
     disconnectMidiPort,
     reconnectMidiPort,
@@ -1748,6 +1796,8 @@ export function createSignalLiveEngine() {
         monitorMuted,
         monitorGain,
         lowLatencyMode,
+        nativeOutputActive,
+        selectedTrackId,
         transportContext,
         metrics: getMetrics(),
         monitorSessions: [...monitorSessions.values()].map((s) => ({

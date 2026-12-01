@@ -9,6 +9,7 @@ import { vstHostApi } from './vst-host-api.mjs';
 import { signalCoreApi } from './signal-core-api.mjs';
 import { signalLiveApi } from './signal-live-api.mjs';
 import { attachSignalLiveWebSocket } from './signal-live-ws.mjs';
+import { createAtlasDeviceManager } from './atlas-device-manager.mjs';
 import { hostVersion } from './vst-host.mjs';
 import { signalDevices, signalVersion } from './signal-core.mjs';
 import http from 'node:http';
@@ -35,17 +36,29 @@ const vstApi=vstHostApi({
     if (!liveApi?.engine) return;
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);
     if (m) {
-      try { liveApi.engine.updateMonitorParams(Number(m[1]), { params: { [paramId]: plainVal } }); } catch { /* not active */ }
+      const tid = Number(m[1]);
+      try { liveApi.engine.updateMonitorParams(tid, { params: { [paramId]: plainVal } }); } catch { /* not active */ }
+      try { liveApi.engine.updateVstiRouteParams(tid, { [paramId]: plainVal }); } catch { /* not active */ }
+    }
+  },
+  onGuiStateSaved: (inst, stateBase64) => {
+    if (!liveApi?.engine || !stateBase64) return;
+    const m = String(inst.trackId || '').match(/^track:(\d+)$/);
+    if (m) {
+      const tid = Number(m[1]);
+      try { liveApi.engine.updateVstiRouteState(tid, stateBase64); } catch { /* not active */ }
     }
   },
 });
 const signalApi=signalCoreApi();
 liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots });
+const deviceManager=createAtlasDeviceManager();
+deviceManager.attachLiveEngine(liveApi.engine);
 const storageManager=createStorageManager({
   appRoot: path.resolve(here, '..'),
   isBusy: () => !!active || nativeRender.active() || signalApi.active() || liveApi.active(),
 });
-const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close(),signalApi.close(),vstApi.shutdown(),liveApi.shutdown()]).finally(()=>process.exit(0));
+const shutdownAll=()=>Promise.allSettled([nativeRender.close(),storageApi.close(),signalApi.close(),deviceManager.close(),vstApi.shutdown(),liveApi.shutdown()]).finally(()=>process.exit(0));
 process.on('SIGTERM',()=>{void shutdownAll();});
 process.on('SIGINT',()=>{void shutdownAll();});
 const configFile=path.join(process.env.LOCALAPPDATA||homedir(),'JMCStudioAtlas','music-config.json');
@@ -161,7 +174,13 @@ async function handle(req,res){
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
-  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close(),vstApi.shutdown(),liveApi.shutdown()]);setTimeout(()=>process.exit(0),300).unref();return;
+  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close(),deviceManager.close(),vstApi.shutdown(),liveApi.shutdown()]);setTimeout(()=>process.exit(0),300).unref();return;
+ }
+ if(url.pathname.startsWith('/api/audio/')){
+  if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
+  return deviceManager.handle(req,res,url,{
+   getVstSummary: () => ({ version: hostVersion(), allowedRoots: vstApi.allowedRoots() }),
+  });
  }
  if(url.pathname==='/api/system/wav'){
   if(req.method!=='POST'||req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});

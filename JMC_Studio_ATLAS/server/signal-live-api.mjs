@@ -162,6 +162,21 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
         return sendJson(res, 200, engine.updateTrackMix(body.trackId, body));
       }
 
+      if (p === '/api/live/select-track' && req.method === 'POST') {
+        const body = await readJson(req, 16 * 1024);
+        return sendJson(res, 200, engine.setSelectedTrack(body.trackId ?? null));
+      }
+
+      if (p === '/api/live/vsti/params' && req.method === 'POST') {
+        const body = await readJson(req, 64 * 1024);
+        return sendJson(res, 200, engine.updateVstiRouteParams(body.trackId, body.params || {}));
+      }
+
+      if (p === '/api/live/vsti/state' && req.method === 'POST') {
+        const body = await readJson(req, 16 * 1024 * 1024);
+        return sendJson(res, 200, engine.updateVstiRouteState(body.trackId, body.stateBase64));
+      }
+
       if (p === '/api/live/master' && req.method === 'POST') {
         const body = await readJson(req, 32 * 1024);
         return sendJson(res, 200, engine.setMasterMix(body));
