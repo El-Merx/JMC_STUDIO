@@ -39,7 +39,7 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
       }
 
       if (p === '/api/live/monitor/start' && req.method === 'POST') {
-        const body = await readJson(req, 64 * 1024);
+        const body = await readJson(req, 17 * 1024 * 1024);
         if (body.pluginPath && !isAuthorizedVstPath(body.pluginPath, allowedVstRoots())) {
           return sendJson(res, 403, { ok: false, message: 'Ruta de plugin .vst3 no autorizada.' });
         }
@@ -93,7 +93,7 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
       }
 
       if (p === '/api/live/midi/route' && req.method === 'POST') {
-        const body = await readJson(req, 64 * 1024);
+        const body = await readJson(req, 17 * 1024 * 1024);
         if (body.vstiPluginPath && !isAuthorizedVstPath(body.vstiPluginPath, allowedVstRoots())) {
           return sendJson(res, 403, { ok: false, message: 'Ruta de instrumento .vst3 no autorizada.' });
         }
@@ -159,7 +159,8 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
 
       if (p === '/api/live/mix' && req.method === 'POST') {
         const body = await readJson(req, 32 * 1024);
-        return sendJson(res, 200, engine.updateTrackMix(body.trackId, body));
+        const result = engine.updateTrackMix(body.trackId, body);
+        return sendJson(res, result.ok ? 200 : 409, result);
       }
 
       if (p === '/api/live/master' && req.method === 'POST') {
