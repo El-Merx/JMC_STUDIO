@@ -45,6 +45,7 @@ export function useMediaHardware() {
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [isRequesting, setIsRequesting] = useState(false);
 
+  const nativeAudioLocked = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
   const generation=useRef(0);
   const appliedSettings=useRef<HardwareSettings|null>(null);
@@ -64,6 +65,11 @@ export function useMediaHardware() {
     studioAudioEngine.attachInputStream(null, settingsRef.current.channelMode);
   }, []);
 
+  const setNativeAudioLock = useCallback((locked:boolean)=>{
+    nativeAudioLocked.current=locked;
+    if(locked)stopCurrentStream();
+  },[stopCurrentStream]);
+
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
@@ -80,6 +86,7 @@ export function useMediaHardware() {
 
   const startLiveStream = useCallback(
     async (overrideSettings?: HardwareSettings): Promise<MediaStream | null> => {
+      if(nativeAudioLocked.current){setPermissionError('Cierra el monitoreo ASIO nativo antes de activar cámara y micrófono.');return null;}
       if (!navigator.mediaDevices?.getUserMedia) {
         setPermissionError(
           'Tu navegador no admite captura de cámara y audio (getUserMedia). Usa un navegador moderno en HTTPS o localhost.'
@@ -192,7 +199,7 @@ export function useMediaHardware() {
       const next={...settingsRef.current,...patch};
       const previous=settingsRef.current;settingsRef.current=next;setSettings(next);
       if(next.channelMode!==previous.channelMode)studioAudioEngine.setInputChannelMode(next.channelMode);
-      if(next.audioOutputDeviceId!==previous.audioOutputDeviceId)void studioAudioEngine.setAudioOutputDevice(next.audioOutputDeviceId);
+      if(!nativeAudioLocked.current&&next.audioOutputDeviceId!==previous.audioOutputDeviceId)void studioAudioEngine.setAudioOutputDevice(next.audioOutputDeviceId);
       const keys: (keyof HardwareSettings)[]=['videoDeviceId','audioInputDeviceId','musicMode','echoCancellation','noiseSuppression','autoGainControl'];
       if(keys.some(k=>next[k]!==previous[k])&&(streamRef.current||isRequesting))void startLiveStream(next);
 
@@ -209,6 +216,7 @@ export function useMediaHardware() {
     supportsOutputRouting: studioAudioEngine.supportsSetSinkId(),
     startLiveStream,
     stopCurrentStream,
+    setNativeAudioLock,
     refreshDevices,
     updateSettings,
   };
