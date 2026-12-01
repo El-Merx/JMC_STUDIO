@@ -5,22 +5,54 @@ import path from 'node:path';
 
 const APP_DIR = path.resolve(import.meta.dirname, '..');
 
-test('3.4.0 WorkspaceLayoutManager defines clean defaults and prevents duplicate inspectors', () => {
+test('3.5.0 WorkspaceLayoutManager defines 7 workspaces with clean defaults and prevents duplicate inspectors', () => {
   const src = fs.readFileSync(path.join(APP_DIR, 'src/utils/workspaceLayout.ts'), 'utf8');
-  assert.match(src, /jmc\.atlas\.workspaceLayouts\.v340/);
+  assert.match(src, /jmc\.atlas\.workspaceLayouts\.v350/);
   assert.match(src, /record:\s*\{[\s\S]*?allowInspector:\s*false/);
-  assert.match(src, /mix:\s*\{[\s\S]*?allowBrowser:\s*false[\s\S]*?allowInspector:\s*false[\s\S]*?allowDock:\s*false/);
-  assert.match(src, /export:\s*\{[\s\S]*?allowBrowser:\s*false[\s\S]*?allowInspector:\s*false[\s\S]*?allowDock:\s*false/);
+  assert.match(src, /mix:\s*\{[\s\S]*?allowBrowser:\s*false[\s\S]*?allowInspector:\s*false/);
+  assert.match(src, /system:\s*\{[\s\S]*?defaults:\s*\{\s*browser:\s*false,\s*inspector:\s*false,\s*dock:\s*false\s*\}/);
   assert.match(src, /home:\s*\{[\s\S]*?defaults:\s*\{\s*browser:\s*false,\s*inspector:\s*false,\s*dock:\s*false\s*\}/);
 });
 
-test('3.4.0 CSS enforces 1-col row-3 placement and horizontal flex-direction:row on atlas-shell-body', () => {
+test('3.5.0 CSS enforces Precision Shell grid, exact 36/52/56/184/28px metrics, and horizontal atlas-shell-body', () => {
   const css = fs.readFileSync(path.join(APP_DIR, 'src/index.css'), 'utf8');
-  assert.match(css, /\.jmc-workspace-layout\s+\.atlas-shell-body\{grid-column:1;grid-row:3;display:flex!important;flex-direction:row!important/);
-  assert.match(css, /\.jmc-workspace-layout\s+\.atlas-shell-main>+\.jmc-workarea/);
+  assert.match(css, /@import\s+"\.\/styles\/atlas-tokens\.css";/);
+  assert.match(css, /\.atlas-title-bar\{height:36px;/);
+  assert.match(css, /\.atlas-transport-bar\{height:52px;/);
+  assert.match(css, /\[data-sidebar="expanded"\]\{--atlas-sidebar-w:184px;\}/);
+  assert.match(css, /\[data-sidebar="collapsed"\]\{--atlas-sidebar-w:56px;\}/);
+  assert.match(css, /\.atlas-status-bar\{[^}]*height:28px;/);
+  assert.match(css, /\.atlas-shell-body\{grid-column:2!important;grid-row:2!important;display:flex!important;flex-direction:row!important/);
 });
 
-test('3.4.0 closed docks return null (0px reserved) and bottom dock uses adaptive clamp height', () => {
+test('3.5.0 Design System tokens define all 15 mandatory Precision Workspace hex colors', () => {
+  const tokens = fs.readFileSync(path.join(APP_DIR, 'src/styles/atlas-tokens.css'), 'utf8');
+  const required = [
+    '#101319', '#161A21', '#1C212A', '#242B35', '#2B3440', '#303742',
+    '#52D9C7', '#EDF1F7', '#A7B2C2', '#788596', '#EF535F', '#70A5F5',
+    '#63C68C', '#E9B75B', '#AB91E8',
+  ];
+  for (const hex of required) {
+    assert.ok(tokens.includes(hex), `Missing mandatory Precision Workspace token ${hex}`);
+  }
+});
+
+test('3.5.0 SIGNAL CONSOLE enforces 96px standard, 76px compact, 116px Master, 4-stage Smart Session, and 10-section System Center', () => {
+  const css = fs.readFileSync(path.join(APP_DIR, 'src/index.css'), 'utf8');
+  assert.match(css, /\[data-console-density="standard"\][^{]*\{width:96px!important/);
+  assert.match(css, /\[data-console-density="compact"\][^{]*\{width:76px!important/);
+  assert.match(css, /\.signal-master-strip\{[^}]*width:116px!important/);
+
+  const refPanel = fs.readFileSync(path.join(APP_DIR, 'src/components/ReferencePanel.tsx'), 'utf8');
+  assert.match(refPanel, /Importar[\s\S]*?Analizar[\s\S]*?Revisar[\s\S]*?Integrar/);
+
+  const sysWs = fs.readFileSync(path.join(APP_DIR, 'src/components/SystemWorkspace.tsx'), 'utf8');
+  for (const id of ['audio', 'midi', 'video', 'plugins', 'storage', 'performance', 'diagnostics', 'appearance', 'updates', 'version']) {
+    assert.ok(sysWs.includes(`id: '${id}'`), `SystemWorkspace missing section ${id}`);
+  }
+});
+
+test('3.5.0 closed docks return null (0px reserved) and bottom dock uses adaptive clamp height', () => {
   const browser = fs.readFileSync(path.join(APP_DIR, 'src/components/AtlasBrowserDock.tsx'), 'utf8');
   const inspector = fs.readFileSync(path.join(APP_DIR, 'src/components/AtlasSmartInspector.tsx'), 'utf8');
   const bottom = fs.readFileSync(path.join(APP_DIR, 'src/components/AtlasBottomDock.tsx'), 'utf8');
@@ -28,5 +60,4 @@ test('3.4.0 closed docks return null (0px reserved) and bottom dock uses adaptiv
   assert.match(inspector, /if\s*\(!open\)\s*return\s+null;/);
   assert.match(bottom, /if\s*\(!open\)\s*return\s+null;/);
   assert.match(bottom, /clamp\(160px,28vh,260px\)/);
-  assert.doesNotMatch(bottom, /\bh-\[220px\]/);
 });

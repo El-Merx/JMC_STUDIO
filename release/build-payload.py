@@ -1,10 +1,10 @@
-"""CI-only deployable payload for JMC Studio ATLAS 3.4.0. No JS source/dev toolchain ships in the installed app."""
+"""CI-only deployable payload for JMC Studio ATLAS 3.5.0. No JS source/dev toolchain ships in the installed app."""
 import argparse, hashlib, json, pathlib, re, shutil, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP = ROOT / 'JMC_Studio_ATLAS'
 OUT = ROOT / '.ci-output'
-VERSION = '3.4.0'
+VERSION = '3.5.0'
 
 
 def sha(p: pathlib.Path) -> str:

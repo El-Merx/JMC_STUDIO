@@ -1,0 +1,538 @@
+/**
+ * JMC STUDIO · ATLAS 3.5.0 — Unified System Center Workspace (Section 11).
+ * Unifies all 10 desktop studio administration areas without floating navigation modals:
+ * Audio & Hardware, MIDI, Cameras & Video, Plugins, Storage, Performance, Diagnostics,
+ * Appearance, Updates/Backup, and Version Info. Never fabricates CPU/GPU/DSP/RAM metrics.
+ */
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  Camera,
+  Cpu,
+  HardDrive,
+  Info,
+  Mic,
+  Music2,
+  Palette,
+  Plug,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
+import type {
+  DeviceLists,
+  HardwareSettings,
+  MetronomeSettings,
+  TrackState,
+  TransportStatus,
+} from '../types/studio';
+import type { StudioAudioEngine } from '../audio/StudioAudioEngine';
+import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
+import { MidiLivePanel } from './MidiLivePanel';
+import { StorageManagerPanel } from './StorageManagerPanel';
+import { SignalTracePanel } from './SignalTracePanel';
+import { SignalDiagnostics } from './SignalDiagnostics';
+import { OriginPanel } from './OriginPanel';
+import { SystemCenter } from './SystemCenter';
+import { PluginBrowserDrawer } from './PluginBrowserDrawer';
+import { getVst3Catalog, type VstCatalogResponse } from '../utils/vstHostClient';
+import { StudioGuideContent } from './StudioGuideModal';
+
+export type SystemSectionId =
+  | 'audio'
+  | 'midi'
+  | 'video'
+  | 'plugins'
+  | 'storage'
+  | 'performance'
+  | 'diagnostics'
+  | 'appearance'
+  | 'updates'
+  | 'version';
+
+interface SystemWorkspaceProps {
+  initialSection?: SystemSectionId;
+  devices: DeviceLists;
+  settings: HardwareSettings;
+  supportsOutputRouting: boolean;
+  permissionError: string | null;
+  onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
+  onRequestPermissions: () => void;
+  onRefreshDevices: () => void;
+  theme: string;
+  onChangeTheme: (theme: string) => void;
+  startWorkspace: 'home' | 'record';
+  onChangeStartWorkspace: (ws: 'home' | 'record') => void;
+  sidebarExpanded: boolean;
+  onChangeSidebarExpanded: (v: boolean) => void;
+  onResetAllLayouts: () => void;
+  engine: StudioAudioEngine;
+  tracks: TrackState[];
+  status: TransportStatus;
+  metronome: MetronomeSettings;
+  liveStream: MediaStream | null;
+  onOpenHardwareModal?: () => void;
+  onBackupNow?: () => void;
+}
+
+const SECTIONS: { id: SystemSectionId; label: string; icon: typeof Mic }[] = [
+  { id: 'audio', label: 'Audio y hardware', icon: Mic },
+  { id: 'midi', label: 'Dispositivos MIDI', icon: Music2 },
+  { id: 'video', label: 'Cámaras y video', icon: Camera },
+  { id: 'plugins', label: 'Plugins VST3 / VSTi', icon: Plug },
+  { id: 'storage', label: 'Almacenamiento', icon: HardDrive },
+  { id: 'performance', label: 'Rendimiento', icon: Cpu },
+  { id: 'diagnostics', label: 'Diagnóstico', icon: Activity },
+  { id: 'appearance', label: 'Apariencia', icon: Palette },
+  { id: 'updates', label: 'Actualizaciones', icon: ShieldCheck },
+  { id: 'version', label: 'Información de versión', icon: Info },
+];
+
+export function SystemWorkspace({
+  initialSection = 'audio',
+  devices,
+  settings,
+  supportsOutputRouting,
+  permissionError,
+  onUpdateSettings,
+  onRequestPermissions,
+  onRefreshDevices,
+  theme,
+  onChangeTheme,
+  startWorkspace,
+  onChangeStartWorkspace,
+  sidebarExpanded,
+  onChangeSidebarExpanded,
+  onResetAllLayouts,
+  engine,
+  tracks,
+  status,
+  metronome,
+  liveStream,
+  onOpenHardwareModal,
+  onBackupNow,
+}: SystemWorkspaceProps) {
+  const [section, setSection] = useState<SystemSectionId>(initialSection);
+  const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
+  const [backendStatus, setBackendStatus] = useState<{ version?: string; commit?: string; pid?: number } | null>(null);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
+
+  useEffect(() => {
+    void getVst3Catalog().then(setCatalog).catch(() => {});
+    fetch('/api/desktop/status', { headers: { 'x-jmc-studio': '1' } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d) setBackendStatus(d); })
+      .catch(() => {});
+  }, []);
+
+  const isIdle = status === 'stopped' || status === 'paused';
+
+  return (
+    <section
+      data-testid="atlas-system-workspace"
+      aria-label="Centro de Sistema ATLAS"
+      className="atlas-system-workspace"
+    >
+      <nav className="atlas-system-nav" aria-label="Secciones de Sistema">
+        <div className="atlas-system-nav-title">SYSTEM CENTER</div>
+        {SECTIONS.map((s) => {
+          const Icon = s.icon;
+          const active = section === s.id;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              data-testid={`system-nav-${s.id}`}
+              aria-pressed={active}
+              onClick={() => setSection(s.id)}
+              className="atlas-system-nav-btn"
+            >
+              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{s.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="atlas-system-content">
+        {section === 'audio' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Audio y Hardware</h2>
+                <p>Configura interfaces WASAPI/ASIO, canales físicos multicanal y compensación de latencia real.</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={onRefreshDevices} className="atlas-btn-secondary">
+                  <RefreshCw className="w-3.5 h-3.5" /> Actualizar
+                </button>
+                {onOpenHardwareModal && (
+                  <button type="button" onClick={onOpenHardwareModal} className="atlas-btn-primary">
+                    Calibración y VU rápido
+                  </button>
+                )}
+              </div>
+            </header>
+
+            {permissionError && (
+              <div role="alert" className="atlas-sys-alert">
+                {permissionError}
+              </div>
+            )}
+
+            <div className="atlas-sys-card">
+              <h3>Interfaz de captura y salida WebAudio</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <label className="atlas-field">
+                  <span>Entrada de audio (micrófono / interfaz)</span>
+                  <select
+                    aria-label="Sistema: entrada de audio"
+                    value={settings.audioInputDeviceId}
+                    onChange={(e) => onUpdateSettings({ audioInputDeviceId: e.target.value })}
+                  >
+                    <option value="">Predeterminado del sistema</option>
+                    {devices.audioInputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Entrada ${d.deviceId.slice(0, 6)}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="atlas-field">
+                  <span>Salida de audio (audífonos / monitores)</span>
+                  <select
+                    aria-label="Sistema: salida de audio"
+                    value={settings.audioOutputDeviceId}
+                    disabled={!supportsOutputRouting}
+                    onChange={(e) => onUpdateSettings({ audioOutputDeviceId: e.target.value })}
+                  >
+                    <option value="">Predeterminado del sistema</option>
+                    {devices.audioOutputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Salida ${d.deviceId.slice(0, 6)}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="atlas-field">
+                  <span>Compensación de latencia de grabación (ms)</span>
+                  <input
+                    type="number"
+                    min={-500}
+                    max={500}
+                    step={1}
+                    value={settings.recordingLatencyCompMs}
+                    onChange={(e) => onUpdateSettings({ recordingLatencyCompMs: Number(e.target.value) || 0 })}
+                  />
+                </label>
+
+                <label className="atlas-field flex items-center justify-between pt-4">
+                  <span>Modo Musical (desactiva AEC / AGC / supresión de ruido)</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.musicMode}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        musicMode: e.target.checked,
+                        echoCancellation: !e.target.checked,
+                        noiseSuppression: !e.target.checked,
+                        autoGainControl: !e.target.checked,
+                      })
+                    }
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="atlas-sys-card">
+              <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
+            </div>
+          </div>
+        )}
+
+        {section === 'midi' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Dispositivos MIDI</h2>
+                <p>Controladores físicos WebMIDI / WinMM, monitoreo continuo y trazado de eventos en vivo.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card">
+              <MidiLivePanel />
+            </div>
+          </div>
+        )}
+
+        {section === 'video' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Cámaras y Video</h2>
+                <p>Dispositivos de captura de video detectados por el sistema y permisos de acceso.</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={onRequestPermissions} className="atlas-btn-primary">
+                  Solicitar permisos
+                </button>
+                <button type="button" onClick={onRefreshDevices} className="atlas-btn-secondary">
+                  <RefreshCw className="w-3.5 h-3.5" /> Re-escanear
+                </button>
+              </div>
+            </header>
+            <div className="atlas-sys-card">
+              <label className="atlas-field max-w-md mb-3">
+                <span>Cámara predeterminada</span>
+                <select
+                  aria-label="Sistema: cámara predeterminada"
+                  value={settings.videoDeviceId}
+                  onChange={(e) => onUpdateSettings({ videoDeviceId: e.target.value })}
+                >
+                  <option value="">Predeterminada del sistema</option>
+                  {devices.cameras.map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label || `Cámara ${d.deviceId.slice(0, 6)}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="text-xs text-[#A7B2C2]">
+                Cámaras detectadas: <strong className="font-mono text-[#EDF1F7]">{devices.cameras.length}</strong>
+                {devices.cameras.length === 0 && (
+                  <span className="ml-2 text-[#788596]">(N/D hasta otorgar permisos o conectar cámara)</span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {section === 'plugins' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Administrador de Plugins VST3 / VSTi</h2>
+                <p>Rutas de escaneo multiunidad, caché incremental, reescaneo completo aislado y diagnóstico de módulos.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card atlas-sys-plugins-host">
+              <PluginBrowserDrawer
+                open={true}
+                catalog={catalog}
+                targetLabel="Catálogo Global del Sistema"
+                embedded={true}
+                onCatalogUpdated={setCatalog}
+                onInsertDsp={() => {}}
+                onInsertVst={() => {}}
+                onClose={() => {}}
+              />
+            </div>
+          </div>
+        )}
+
+        {section === 'storage' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Almacenamiento y Ubicaciones</h2>
+                <p>Rutas de biblioteca, caché, stems, grabaciones y base de datos local SQLite WAL.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card">
+              <StorageManagerPanel />
+            </div>
+          </div>
+        )}
+
+        {section === 'performance' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Rendimiento y Hardware Real</h2>
+                <p>Lectura directa del backend nativo. Cuando un dato no está disponible se muestra N/D sin estimaciones ficticias.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card space-y-3">
+              <div className="flex flex-wrap gap-3">
+                <SystemCenter idle={isIdle} />
+                <OriginPanel />
+              </div>
+              <dl className="atlas-kv-grid">
+                <div>
+                  <dt>Hilos lógicos (navegador)</dt>
+                  <dd>{typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 'N/D'}</dd>
+                </div>
+                <div>
+                  <dt>Memoria aproximada (deviceMemory)</dt>
+                  <dd>
+                    {typeof navigator !== 'undefined' && 'deviceMemory' in navigator
+                      ? `${(navigator as Navigator & { deviceMemory?: number }).deviceMemory} GiB`
+                      : 'N/D (consultar System Center)'}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Frecuencia de muestreo AudioContext</dt>
+                  <dd>{engine.readDiagnostics().sampleRate ? `${engine.readDiagnostics().sampleRate} Hz` : 'N/D'}</dd>
+                </div>
+                <div>
+                  <dt>Carga CPU / DSP en vivo</dt>
+                  <dd>N/D (no instrumentada en tiempo real)</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        )}
+
+        {section === 'diagnostics' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Diagnóstico de Cadena de Señal</h2>
+                <p>Trazado en vivo de 5 etapas (SIGNAL TRACE), prueba segura -18 dBFS y diagnóstico audiovisual.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card">
+              <SignalTracePanel />
+            </div>
+            <div className="atlas-sys-card">
+              <SignalDiagnostics
+                engine={engine}
+                tracks={tracks}
+                status={status}
+                metronome={metronome}
+                compensation={settings.recordingLatencyCompMs}
+                stream={liveStream}
+              />
+            </div>
+            <div className="atlas-sys-card">
+              <StudioGuideContent />
+            </div>
+          </div>
+        )}
+
+        {section === 'appearance' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Apariencia y Distribución de Escritorio</h2>
+                <p>Todos los temas aplican tokens centralizados sin alterar la estructura del workspace.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="atlas-field">
+                <span>Tema visual (Design System)</span>
+                <select aria-label="Tema visual en Sistema" value={theme} onChange={(e) => onChangeTheme(e.target.value)}>
+                  <option value="atlas">ATLAS Precision Graphite (Predeterminado)</option>
+                  <option value="graphite">Origin Graphite</option>
+                  <option value="warm">Amber</option>
+                  <option value="violet">Violet</option>
+                  <option value="ocean">Ocean</option>
+                  <option value="forest">Forest</option>
+                  <option value="rose">Rose</option>
+                  <option value="obsidian">Obsidian</option>
+                  <option value="midnight">Midnight</option>
+                  <option value="copper">Copper</option>
+                  <option value="aurora">Aurora</option>
+                  <option value="slate">Slate</option>
+                  <option value="sand">Sandstone</option>
+                </select>
+              </label>
+
+              <label className="atlas-field">
+                <span>Espacio al iniciar la aplicación</span>
+                <select
+                  aria-label="Espacio inicial en Sistema"
+                  value={startWorkspace}
+                  onChange={(e) => onChangeStartWorkspace(e.target.value === 'home' ? 'home' : 'record')}
+                >
+                  <option value="home">Inicio</option>
+                  <option value="record">Grabación</option>
+                </select>
+              </label>
+
+              <label className="atlas-field flex items-center justify-between">
+                <span>Barra lateral expandida por defecto (184 px)</span>
+                <input
+                  type="checkbox"
+                  checked={sidebarExpanded}
+                  onChange={(e) => onChangeSidebarExpanded(e.target.checked)}
+                />
+              </label>
+
+              <div className="flex items-end">
+                <button type="button" onClick={onResetAllLayouts} className="atlas-btn-secondary">
+                  Restablecer distribución de todos los espacios
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {section === 'updates' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Actualizaciones y Respaldos</h2>
+                <p>Las actualizaciones se distribuyen mediante instalador convencional Setup.exe con respaldo SHA-256 automático.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card space-y-3">
+              <p className="text-xs text-[#A7B2C2]">
+                ATLAS conserva tus proyectos, grabaciones, configuración de almacenamiento y rutas de plugins entre versiones sin instalar perfiles aislados.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {onBackupNow && (
+                  <button type="button" onClick={onBackupNow} className="atlas-btn-primary">
+                    Crear respaldo de proyectos ahora
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {section === 'version' && (
+          <div className="atlas-sys-stack">
+            <header className="atlas-sys-header">
+              <div>
+                <h2>Información de Versión</h2>
+                <p>Trazabilidad exacta de compilación y arquitectura activa.</p>
+              </div>
+            </header>
+            <div className="atlas-sys-card">
+              <dl className="atlas-kv-grid">
+                <div>
+                  <dt>Aplicación</dt>
+                  <dd>JMC Studio · ATLAS Native Engine</dd>
+                </div>
+                <div>
+                  <dt>Versión</dt>
+                  <dd>{backendStatus?.version || '3.5.0'}</dd>
+                </div>
+                <div>
+                  <dt>Edición UI</dt>
+                  <dd>ATLAS Precision Workspace &amp; SIGNAL Console</dd>
+                </div>
+                <div>
+                  <dt>Commit compilado</dt>
+                  <dd>{backendStatus?.commit || import.meta.env.VITE_JMC_COMMIT || 'local'}</dd>
+                </div>
+                <div>
+                  <dt>PID del servidor local</dt>
+                  <dd>{backendStatus?.pid ?? 'N/D'}</dd>
+                </div>
+                <div>
+                  <dt>Aislamiento Electron</dt>
+                  <dd>contextIsolation: true · sandbox: true · nodeIntegration: false</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

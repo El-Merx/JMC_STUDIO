@@ -1,11 +1,10 @@
 /**
- * JMC STUDIO · ATLAS 3.4.0 — WORKSPACE RECOVERY
- * WorkspaceLayoutManager: per-workspace layout policies, persistence, responsive safety,
- * and one-click reset. Guarantees each workspace gives maximum visual priority to its
- * primary tool and never duplicates native contextual inspectors.
+ * JMC STUDIO · ATLAS 3.5.0 — ATLAS Precision Workspace Layout Manager.
+ * Manages per-workspace contextual dock policies, collapsible desktop sidebar
+ * (56px / 184px), responsive safety guards, and clean persistence.
  */
 
-export type WorkspaceId = 'home' | 'record' | 'mix' | 'edit' | 'smart' | 'export';
+export type WorkspaceId = 'home' | 'record' | 'mix' | 'edit' | 'smart' | 'export' | 'system';
 
 export interface WorkspacePanelState {
   browser: boolean;
@@ -22,7 +21,8 @@ export interface WorkspaceLayoutPolicy {
   allowDock: boolean;
 }
 
-export const WORKSPACE_LAYOUT_STORAGE_KEY = 'jmc.atlas.workspaceLayouts.v340';
+export const WORKSPACE_LAYOUT_STORAGE_KEY = 'jmc.atlas.workspaceLayouts.v350';
+export const SIDEBAR_STORAGE_KEY = 'jmc.atlas.sidebarExpanded.v350';
 
 export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolicy> = {
   home: {
@@ -38,16 +38,16 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
     label: 'Grabación',
     defaults: { browser: false, inspector: false, dock: false },
     allowBrowser: true,
-    allowInspector: false, // Grabación already owns its native INSPECTOR DE TOMA
+    allowInspector: false, // Grabación owns its dedicated INSPECTOR DE TOMA
     allowDock: true,
   },
   mix: {
     id: 'mix',
     label: 'Mezcla',
     defaults: { browser: false, inspector: false, dock: false },
-    allowBrowser: false,   // Mezcla owns PluginBrowserDrawer + full Console
-    allowInspector: false, // Mezcla owns its integrated contextual Mix Inspector
-    allowDock: false,
+    allowBrowser: false,   // SIGNAL CONSOLE owns the shared contextual Right Dock (Inspector / Plugins)
+    allowInspector: false,
+    allowDock: true,
   },
   edit: {
     id: 'edit',
@@ -73,6 +73,14 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
     allowInspector: false,
     allowDock: false,
   },
+  system: {
+    id: 'system',
+    label: 'Sistema',
+    defaults: { browser: false, inspector: false, dock: false },
+    allowBrowser: false,
+    allowInspector: false,
+    allowDock: false,
+  },
 };
 
 export type WorkspaceLayoutMap = Record<WorkspaceId, WorkspacePanelState>;
@@ -85,6 +93,7 @@ export function createDefaultWorkspaceLayouts(): WorkspaceLayoutMap {
     edit: { ...WORKSPACE_LAYOUT_POLICIES.edit.defaults },
     smart: { ...WORKSPACE_LAYOUT_POLICIES.smart.defaults },
     export: { ...WORKSPACE_LAYOUT_POLICIES.export.defaults },
+    system: { ...WORKSPACE_LAYOUT_POLICIES.system.defaults },
   };
 }
 
@@ -92,7 +101,7 @@ export function sanitizeWorkspacePanelState(
   workspace: WorkspaceId,
   candidate?: Partial<WorkspacePanelState> | null
 ): WorkspacePanelState {
-  const policy = WORKSPACE_LAYOUT_POLICIES[workspace];
+  const policy = WORKSPACE_LAYOUT_POLICIES[workspace] ?? WORKSPACE_LAYOUT_POLICIES.home;
   return {
     browser: policy.allowBrowser ? Boolean(candidate?.browser ?? policy.defaults.browser) : false,
     inspector: policy.allowInspector ? Boolean(candidate?.inspector ?? policy.defaults.inspector) : false,
@@ -128,9 +137,30 @@ export function saveWorkspaceLayouts(layouts: WorkspaceLayoutMap): void {
   }
 }
 
+export function loadSidebarExpanded(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return window.innerWidth >= 1440;
+  } catch {
+    return false;
+  }
+}
+
+export function saveSidebarExpanded(expanded: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(expanded));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 /**
- * Responsive viewport safety guard: prevents side panels from crushing the primary
- * stage on compact screens (e.g. 1024px or split-window desktop views).
+ * Responsive viewport safety guard: prevents contextual side panels from crushing the
+ * primary stage on compact desktop windows (1024px-1366px or Windows 125%-150% DPI scaling).
  */
 export function resolveEffectivePanelState(
   workspace: WorkspaceId,

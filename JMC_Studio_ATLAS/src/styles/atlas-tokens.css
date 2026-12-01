@@ -1,0 +1,89 @@
+/**
+ * JMC STUDIO · ATLAS 3.5.0 — ATLAS Precision Workspace Design System Tokens.
+ * Centralized semantic tokens for dark industrial desktop precision.
+ * All alternate themes override these tokens without altering workspace structure.
+ */
+
+:root {
+  /* Core Precision Surfaces */
+  --atlas-canvas: #101319;
+  --atlas-surface: #161A21;
+  --atlas-panel: #1C212A;
+  --atlas-elevated: #242B35;
+  --atlas-hover: #2B3440;
+  --atlas-border: #303742;
+
+  /* Brand & Semantic Accents */
+  --atlas-accent: #52D9C7;
+  --atlas-accent-hover: #74E6D6;
+  --atlas-text-primary: #EDF1F7;
+  --atlas-text-secondary: #A7B2C2;
+  --atlas-text-muted: #788596;
+  --atlas-record: #EF535F;
+  --atlas-monitor: #70A5F5;
+  --atlas-success: #63C68C;
+  --atlas-warning: #E9B75B;
+  --atlas-midi: #AB91E8;
+
+  /* Typography */
+  --atlas-font-ui: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --atlas-font-mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
+
+  /* Spacing Scale (px) */
+  --atlas-space-1: 4px;
+  --atlas-space-2: 8px;
+  --atlas-space-3: 12px;
+  --atlas-space-4: 16px;
+  --atlas-space-6: 24px;
+  --atlas-space-8: 32px;
+
+  /* Radii Scale */
+  --atlas-radius-sm: 4px;
+  --atlas-radius-md: 6px;
+  --atlas-radius-lg: 8px;
+  --atlas-radius-dialog: 12px;
+
+  /* Persistent Desktop Shell Metrics */
+  --atlas-titlebar-h: 36px;
+  --atlas-transport-h: 52px;
+  --atlas-sidebar-collapsed: 56px;
+  --atlas-sidebar-expanded: 184px;
+  --atlas-statusbar-h: 28px;
+  --atlas-rightdock-w: 296px;
+
+  /* SIGNAL CONSOLE Channel Metrics */
+  --signal-strip-standard: 96px;
+  --signal-strip-compact: 76px;
+  --signal-strip-master: 116px;
+}
+
+/* Default ATLAS Precision Workspace Theme Mapping */
+.jmc-app.jmc-workspace-layout[data-theme="atlas"] {
+  --jmc-bg: var(--atlas-canvas);
+  --jmc-stage-color: var(--atlas-surface);
+  --jmc-panel: var(--atlas-panel);
+  --jmc-tile: var(--atlas-panel);
+  --jmc-surface: var(--atlas-elevated);
+  --jmc-border: var(--atlas-border);
+  --jmc-accent: var(--atlas-accent);
+  --jmc-accent-hover: var(--atlas-accent-hover);
+  --jmc-text: var(--atlas-text-primary);
+  --jmc-muted: var(--atlas-text-secondary);
+  --wx-border: var(--atlas-border);
+  --wx-surface: var(--atlas-panel);
+  --wx-rail-color: var(--atlas-surface);
+  --signal-command: var(--atlas-accent);
+  --signal-audio: var(--atlas-accent);
+  --signal-visual: var(--atlas-midi);
+  --signal-rec: var(--atlas-record);
+  --studio-accent: var(--atlas-accent);
+  --font-display: var(--atlas-font-ui);
+  --font-sans: var(--atlas-font-ui);
+  --font-mono: var(--atlas-font-mono);
+}
+
+body:has(.jmc-app[data-theme="atlas"]) {
+  background: var(--atlas-canvas);
+  color: var(--atlas-text-primary);
+  font-family: var(--atlas-font-ui);
+}

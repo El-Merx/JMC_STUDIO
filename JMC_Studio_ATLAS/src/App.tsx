@@ -23,10 +23,15 @@ import { MidiPianoRollModal } from './components/MidiPianoRollModal';
 import { AtlasBrowserDock } from './components/AtlasBrowserDock';
 import { AtlasSmartInspector } from './components/AtlasSmartInspector';
 import { AtlasBottomDock, type BottomDockTab } from './components/AtlasBottomDock';
+import { AtlasStatusBar } from './components/AtlasStatusBar';
+import { SystemWorkspace, type SystemSectionId } from './components/SystemWorkspace';
 import {
   WORKSPACE_LAYOUT_POLICIES,
+  createDefaultWorkspaceLayouts,
+  loadSidebarExpanded,
   loadWorkspaceLayouts,
   resolveEffectivePanelState,
+  saveSidebarExpanded,
   saveWorkspaceLayouts,
   type WorkspaceId,
   type WorkspaceLayoutMap,
@@ -37,7 +42,20 @@ import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
-import { AlertCircle, X, Video, SlidersHorizontal, AudioLines, Palette } from 'lucide-react';
+import {
+  AlertCircle,
+  AudioLines,
+  Download,
+  Home,
+  Palette,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Video,
+  X,
+} from 'lucide-react';
 import { studioAudioEngine } from './audio/StudioAudioEngine';
 import { midiLiveService } from './audio/midiLiveService';
 import { ExportModal } from './components/ExportModal';
@@ -177,7 +195,10 @@ export default function App() {
 
   // Mixer starts collapsed so the multitrack video grid commands 75-80%+ of the viewport
   const [mixerOpen, setMixerOpen] = useState<boolean>(false);
-  const [workspace, setWorkspace] = useState<'home' | 'record' | 'mix' | 'edit' | 'smart' | 'export'>(()=>{try{return localStorage.getItem('jmc-start-workspace-v2')==='record'?'record':'home';}catch{return 'home';}});
+  const [workspace, setWorkspace] = useState<WorkspaceId>(()=>{try{return localStorage.getItem('jmc-start-workspace-v2')==='record'?'record':'home';}catch{return 'home';}});
+  const [systemSection, setSystemSection] = useState<SystemSectionId>('audio');
+  const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() => loadSidebarExpanded());
+  useEffect(() => { saveSidebarExpanded(sidebarExpanded); }, [sidebarExpanded]);
   const [startWorkspace,setStartWorkspace]=useState<'record'|'home'>(()=>{try{return localStorage.getItem('jmc-start-workspace-v2')==='record'?'record':'home';}catch{return 'home';}});
   useEffect(()=>{try{localStorage.setItem('jmc-start-workspace-v2',startWorkspace);}catch{}},[startWorkspace]);
   const [editorVisited,setEditorVisited]=useState(false);
@@ -206,13 +227,17 @@ export default function App() {
     try { const v=localStorage.getItem('jmc-theme'); return v==='atlas'||v==='graphite'||v==='warm'||v==='violet'||v==='ocean'||v==='forest'||v==='rose'||v==='obsidian'||v==='midnight'||v==='copper'||v==='aurora'||v==='neon'||v==='slate'||v==='ruby'||v==='lavender'||v==='sand'?v:'atlas'; } catch { return 'atlas'; }
   });
   useEffect(() => { try { localStorage.setItem('jmc-theme', theme); } catch {} }, [theme]);
-  const switchWorkspace = (mode: typeof workspace) => {
+  const switchWorkspace = (mode: WorkspaceId) => {
     if(smartBusyRef.current||statusRef.current==='exporting')return;
-    if((mode==='home'||mode==='smart'||mode==='export')&&['recording','counting_in'].includes(statusRef.current))return;
+    if((mode==='home'||mode==='smart'||mode==='export'||mode==='system')&&['recording','counting_in'].includes(statusRef.current))return;
     if(mode!=='edit'&&document.fullscreenElement===stageRef.current&&stageRef.current)void document.exitFullscreen().catch(()=>{});
     setWorkspace(mode); setMixerOpen(mode === 'mix');
     setReferenceOpen(mode==='smart');setExportModalOpen(mode==='export');
     if(mode==='edit')setEditorVisited(true);
+  };
+  const openSystemSection = (sec: SystemSectionId) => {
+    setSystemSection(sec);
+    switchWorkspace('system');
   };
   const toggleMixerView = () => switchWorkspace(mixerOpen ? 'record' : 'mix');
   const [referenceOpen,setReferenceOpen]=useState(false);
@@ -235,24 +260,26 @@ export default function App() {
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
-  const activeWorkspacePolicy = WORKSPACE_LAYOUT_POLICIES[workspace as WorkspaceId];
+  const activeWorkspacePolicy = WORKSPACE_LAYOUT_POLICIES[workspace];
   const activePanels = useMemo<WorkspacePanelState>(
-    () => resolveEffectivePanelState(workspace as WorkspaceId, workspaceLayouts[workspace as WorkspaceId], viewportWidth),
+    () => resolveEffectivePanelState(workspace, workspaceLayouts[workspace], viewportWidth),
     [workspace, workspaceLayouts, viewportWidth]
   );
   const toggleWorkspacePanel = useCallback((panel: keyof WorkspacePanelState) => {
     setWorkspaceLayouts((prev) => {
-      const ws = workspace as WorkspaceId;
-      const cur = prev[ws];
-      return { ...prev, [ws]: { ...cur, [panel]: !cur[panel] } };
+      const cur = prev[workspace];
+      return { ...prev, [workspace]: { ...cur, [panel]: !cur[panel] } };
     });
   }, [workspace]);
   const resetActiveWorkspaceLayout = useCallback(() => {
-    setWorkspaceLayouts((prev) => {
-      const ws = workspace as WorkspaceId;
-      return { ...prev, [ws]: { ...WORKSPACE_LAYOUT_POLICIES[ws].defaults } };
-    });
+    setWorkspaceLayouts((prev) => ({
+      ...prev,
+      [workspace]: { ...WORKSPACE_LAYOUT_POLICIES[workspace].defaults },
+    }));
   }, [workspace]);
+  const resetAllWorkspaceLayouts = useCallback(() => {
+    setWorkspaceLayouts(createDefaultWorkspaceLayouts());
+  }, []);
   const [inputClipping, setInputClipping] = useState<boolean>(false);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
 
@@ -2181,10 +2208,27 @@ export default function App() {
     };
   }, [clearScheduledTimers]);
 
+  const audioDiag = studioAudioEngine.readDiagnostics();
+  const realAudioLatencyMs =
+    audioDiag.baseLatencyMs !== null || audioDiag.outputLatencyMs !== null
+      ? (audioDiag.baseLatencyMs ?? 0) + (audioDiag.outputLatencyMs ?? 0)
+      : null;
+
   return (
-    <div className="jmc-app jmc-workspace-layout" data-theme={theme} data-workspace={workspace} data-focus={workspace!=='edit'&&focusMode} data-editor-mode={editMode} data-image-inspector={imageInspector} data-monitor-scope={fullPreview?'composition':monitorScope} data-record-inspector={recordInspector} data-transport={status}>
-      <div className="jmc-global-chrome" inert={smartBusy||status==='exporting'}>
-      {/* Global DAW Top Bar */}
+    <div
+      className="jmc-app jmc-workspace-layout atlas-precision-shell"
+      data-theme={theme}
+      data-workspace={workspace}
+      data-sidebar={sidebarExpanded ? 'expanded' : 'collapsed'}
+      data-focus={workspace !== 'edit' && focusMode}
+      data-editor-mode={editMode}
+      data-image-inspector={imageInspector}
+      data-monitor-scope={fullPreview ? 'composition' : monitorScope}
+      data-record-inspector={recordInspector}
+      data-transport={status}
+    >
+      <div className="jmc-global-chrome" inert={smartBusy || status === 'exporting'}>
+      {/* Band 1 (36px Title Bar) + Band 2 (52px Global Transport) */}
       <TopTransportBar
         status={status}
         currentTimeSec={currentTimeSec}
@@ -2198,12 +2242,14 @@ export default function App() {
         savedProjectsCount={savedProjects.length}
         toolbarOpen={toolbarOpen}
         mixerOpen={mixerOpen}
+        projectName={currentProjectName}
+        versionLabel="3.5.0"
         onRewindToStart={handleRewindToStart}
         onPlayPause={() => void handlePlayPause()}
-        onStop={()=>{if(statusRef.current==='recording'||statusRef.current==='counting_in')void stopRecordingTake();else stopAll();}}
-        onRecordToggle={() => {if(referenceOpen||exportModalOpen)switchWorkspace('record');void handleRecordToggle();}}
+        onStop={() => { if (statusRef.current === 'recording' || statusRef.current === 'counting_in') void stopRecordingTake(); else stopAll(); }}
+        onRecordToggle={() => { if (referenceOpen || exportModalOpen) switchWorkspace('record'); void handleRecordToggle(); }}
         onToggleLoop={() => setLoopEnabled((v) => !v)}
-        onToggleToolbar={() => {if(workspace!=='record'){switchWorkspace('record');setToolbarOpen(true);}else setToolbarOpen(v=>!v);}}
+        onToggleToolbar={() => { if (workspace !== 'record') { switchWorkspace('record'); setToolbarOpen(true); } else setToolbarOpen((v) => !v); }}
         onToggleMixer={toggleMixerView}
         onUpdateMetronome={updateMetronomeFromControl}
         onOpenProjects={() => {
@@ -2215,44 +2261,139 @@ export default function App() {
         onOpenExport={() => switchWorkspace('export')}
       />
 
-      <nav className="jmc-workspaces" aria-label="Espacios de trabajo">
-        <div className="jmc-workspace-tabs">
-          <button type="button" aria-pressed={workspace==='home'} disabled={status==='recording'||status==='counting_in'||status==='exporting'||smartBusy} onClick={()=>switchWorkspace('home')}>⌂ Inicio</button>
-          {([{id:'record',label:'Grabación',Icon:Video},{id:'mix',label:'Mezcla',Icon:SlidersHorizontal},{id:'edit',label:'Edición',Icon:AudioLines}] as const).map(({id,label,Icon})=><button key={id} type="button" aria-pressed={workspace===id} onClick={()=>switchWorkspace(id)}><Icon size={16} aria-hidden="true"/>{label}</button>)}
-          {(['smart','export'] as const).map((id,i)=><button key={id} type="button" aria-pressed={workspace===id} disabled={status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>switchWorkspace(id)}><AudioLines size={16} aria-hidden="true"/>{i===0?'Smart Session':'Exportación'}</button>)}
+      {/* Compact Collapsible Left Navigation Sidebar (56px collapsed / 184px expanded) */}
+      <nav
+        className="jmc-workspaces atlas-sidebar"
+        data-testid="atlas-sidebar"
+        data-expanded={sidebarExpanded}
+        aria-label="Espacios de trabajo"
+      >
+        <div className="jmc-workspace-tabs atlas-sidebar-nav">
+          {(
+            [
+              { id: 'home' as WorkspaceId, label: 'Inicio', Icon: Home, lockedDuringRec: true },
+              { id: 'record' as WorkspaceId, label: 'Grabación', Icon: Video, lockedDuringRec: false },
+              { id: 'mix' as WorkspaceId, label: 'Mezcla', Icon: SlidersHorizontal, lockedDuringRec: false },
+              { id: 'edit' as WorkspaceId, label: 'Edición', Icon: AudioLines, lockedDuringRec: false },
+              { id: 'smart' as WorkspaceId, label: 'Smart Session', Icon: Sparkles, lockedDuringRec: true },
+              { id: 'export' as WorkspaceId, label: 'Exportación', Icon: Download, lockedDuringRec: true },
+              { id: 'system' as WorkspaceId, label: 'Sistema', Icon: Settings, lockedDuringRec: true },
+            ] as const
+          ).map(({ id, label, Icon, lockedDuringRec }) => {
+            const disabled =
+              status === 'exporting' ||
+              smartBusy ||
+              (lockedDuringRec && (status === 'recording' || status === 'counting_in'));
+            return (
+              <button
+                key={id}
+                type="button"
+                data-testid={`nav-ws-${id}`}
+                aria-pressed={workspace === id}
+                disabled={disabled}
+                title={label}
+                onClick={() => switchWorkspace(id)}
+                className="atlas-sidebar-item"
+              >
+                <Icon size={18} aria-hidden="true" className="shrink-0" />
+                <span className="atlas-sidebar-label">{label}</span>
+              </button>
+            );
+          })}
         </div>
+
+        {/* Per-Workspace Contextual Panel Toggles */}
         {(activeWorkspacePolicy.allowBrowser || activeWorkspacePolicy.allowDock || activeWorkspacePolicy.allowInspector) && (
-          <div className="atlas-rail-panels" aria-label="Paneles del espacio de trabajo">
-            <div className="atlas-rail-panels-head">
-              <span>Paneles</span>
-              <button type="button" data-testid="reset-atlas-layout" onClick={resetActiveWorkspaceLayout} title="Restaurar distribución predeterminada del espacio actual" className="px-1 rounded text-[10px] text-zinc-400 hover:text-white">↺</button>
-            </div>
-            <div className="atlas-rail-panels-grid">
-              {activeWorkspacePolicy.allowBrowser && (
-                <button type="button" data-testid="toggle-atlas-browser" aria-pressed={activePanels.browser} onClick={() => toggleWorkspacePanel('browser')} title="Mostrar/ocultar JMC Browser izquierdo">◧ Browser</button>
-              )}
-              {activeWorkspacePolicy.allowDock && (
-                <button type="button" data-testid="toggle-atlas-dock" aria-pressed={activePanels.dock} onClick={() => toggleWorkspacePanel('dock')} title="Mostrar/ocultar Dock Inferior (SIGNAL TRACE / MIDI)">◫ Trace</button>
-              )}
-              {activeWorkspacePolicy.allowInspector && (
-                <button type="button" data-testid="toggle-atlas-inspector" aria-pressed={activePanels.inspector} onClick={() => toggleWorkspacePanel('inspector')} title="Mostrar/ocultar Smart Inspector derecho">◨ Inspector</button>
-              )}
-            </div>
+          <div className="atlas-sidebar-panels" aria-label="Paneles del espacio de trabajo">
+            {sidebarExpanded && (
+              <div className="atlas-sidebar-section-head">
+                <span>PANELES</span>
+                <button
+                  type="button"
+                  data-testid="reset-atlas-layout"
+                  onClick={resetActiveWorkspaceLayout}
+                  title="Restaurar distribución del espacio actual"
+                >
+                  ↺
+                </button>
+              </div>
+            )}
+            {activeWorkspacePolicy.allowBrowser && (
+              <button
+                type="button"
+                data-testid="toggle-atlas-browser"
+                aria-pressed={activePanels.browser}
+                onClick={() => toggleWorkspacePanel('browser')}
+                title="Mostrar/ocultar JMC Browser"
+                className="atlas-sidebar-panel-btn"
+              >
+                <span aria-hidden="true">◧</span>
+                <span className="atlas-sidebar-label">Browser</span>
+              </button>
+            )}
+            {activeWorkspacePolicy.allowDock && (
+              <button
+                type="button"
+                data-testid="toggle-atlas-dock"
+                aria-pressed={activePanels.dock}
+                onClick={() => toggleWorkspacePanel('dock')}
+                title="Mostrar/ocultar Dock SIGNAL TRACE / MIDI"
+                className="atlas-sidebar-panel-btn"
+              >
+                <span aria-hidden="true">◫</span>
+                <span className="atlas-sidebar-label">Trace</span>
+              </button>
+            )}
+            {activeWorkspacePolicy.allowInspector && (
+              <button
+                type="button"
+                data-testid="toggle-atlas-inspector"
+                aria-pressed={activePanels.inspector}
+                onClick={() => toggleWorkspacePanel('inspector')}
+                title="Mostrar/ocultar Smart Inspector derecho"
+                className="atlas-sidebar-panel-btn"
+              >
+                <span aria-hidden="true">◨</span>
+                <span className="atlas-sidebar-label">Inspector</span>
+              </button>
+            )}
+            {!sidebarExpanded && (
+              <button
+                type="button"
+                data-testid="reset-atlas-layout"
+                onClick={resetActiveWorkspaceLayout}
+                title="Restaurar distribución del espacio actual"
+                className="atlas-sidebar-panel-btn"
+              >
+                <span aria-hidden="true">↺</span>
+              </button>
+            )}
           </div>
         )}
-        <div className="jmc-session-label" title={currentProjectName}><span className="jmc-status-dot"/>{currentProjectName}<span className="jmc-track-count">{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</span></div>
-        <details className="reset-preferences"><summary>Configuración</summary><div className="reset-preferences-panel"><span className="jmc-rec-position" title="La siguiente toma empieza en el cursor; Inicio/0 vuelve al comienzo">{status==='recording'||status==='counting_in'?'Toma desde':'REC desde'} <b>{formatTimecode(status==='recording'||status==='counting_in'?recordFromRef.current:currentTimeSec)}</b></span><label className="jmc-theme-picker"><Palette size={15} aria-hidden="true"/><span>Tema</span><select aria-label="Tema visual" value={theme} onChange={e=>setTheme(e.target.value as typeof theme)}><option value="atlas">ATLAS Graphite Violet</option><option value="graphite">Graphite</option><option value="warm">Amber</option><option value="violet">Violet</option><option value="ocean">Ocean</option><option value="forest">Forest</option><option value="rose">Rose</option><option value="obsidian">Obsidian</option><option value="midnight">Midnight</option><option value="copper">Copper</option><option value="aurora">Aurora</option><option value="neon">Neon</option><option value="slate">Slate</option><option value="ruby">Ruby</option><option value="lavender">Lavender</option><option value="sand">Sandstone</option></select></label>
-        <label className="atlas-start-pref">Al iniciar<select value={startWorkspace} onChange={e=>setStartWorkspace(e.target.value==='home'?'home':'record')}><option value="home">Inicio</option><option value="record">Grabación</option></select></label>
-        <SignalDiagnostics engine={studioAudioEngine} tracks={tracks} status={status} metronome={metronome} compensation={hardware.settings.recordingLatencyCompMs} stream={hardware.liveStream}/>
-        <OriginPanel/>
-        <SystemCenter idle={status==='stopped'||status==='paused'}/>
-        <PianoRollButton disabled={status==='recording'||status==='counting_in'||status==='exporting'||smartBusy}/>
-        
-        <button type="button" className="jmc-focus-toggle" aria-pressed={audioOnlyPreview} disabled={status!=='stopped'&&status!=='paused'} title="Diagnóstico: escucha la mezcla sin decodificar las tomas de video durante reproducción. No afecta grabación/exportación." onClick={()=>{audioOnlyPreviewRef.current=!audioOnlyPreview;setAudioOnlyPreview(!audioOnlyPreview);}}>{audioOnlyPreview?'Escucha: solo audio':'Escucha: audio + video'}</button><button hidden={workspace==='edit'} className="jmc-focus-toggle" type="button" aria-pressed={focusMode} title="Alt + F" onClick={()=>setFocusMode(v=>!v)}>{focusMode?'Salir de enfoque':'Enfoque'}</button></div></details>
+
+        {/* Sidebar Collapse / Expand Toggle (56px <-> 184px) */}
+        <div className="atlas-sidebar-footer">
+          <button
+            type="button"
+            data-testid="toggle-atlas-sidebar"
+            aria-expanded={sidebarExpanded}
+            aria-label={sidebarExpanded ? 'Contraer barra lateral (56 px)' : 'Expandir barra lateral (184 px)'}
+            title={sidebarExpanded ? 'Contraer navegación (56 px)' : 'Expandir navegación (184 px)'}
+            onClick={() => setSidebarExpanded((v) => !v)}
+            className="atlas-sidebar-collapse-btn"
+          >
+            {sidebarExpanded ? <PanelLeftClose size={16} aria-hidden="true" /> : <PanelLeftOpen size={16} aria-hidden="true" />}
+            <span className="atlas-sidebar-label">Contraer</span>
+          </button>
+        </div>
       </nav>
 
-      <RecoveryPanel session={recoverySession} tracks={tracks} status={status} busy={projectsBusy} onRestore={record=>handleLoadProject(record.id,record)}/>
+      {/* Keep RecoveryPanel mounted silently for autosave & beforeunload protection */}
+      <div className="atlas-recovery-keeper" aria-hidden="false">
+        <RecoveryPanel session={recoverySession} tracks={tracks} status={status} busy={projectsBusy} onRestore={(record) => handleLoadProject(record.id, record)} />
       </div>
+      </div>
+
       <div className="atlas-shell-body" data-testid="atlas-workspace-shell">
       <AtlasBrowserDock
         open={activePanels.browser}
@@ -2277,7 +2418,7 @@ export default function App() {
             {
               id: nextId,
               name,
-              accentColor: '#c084fc',
+              accentColor: '#AB91E8',
               mirrored: false,
               fitMode: 'cover',
               zoom: 1,
@@ -2308,10 +2449,41 @@ export default function App() {
       <div className="atlas-shell-main" data-testid="atlas-shell-main">
       <div className="jmc-workarea" data-testid="atlas-workarea">
       {workspace==='home'&&<section className="atlas-home" aria-labelledby="atlas-home-title">
-        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="84" height="84"/><div><small>ATLAS · WORKSPACE RECOVERY / 3.4.0 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Estación audiovisual modular: MIDI nativo multipista, VSTi en tiempo real, mezcla profesional y video.</p></div></header>
-        <div className="atlas-home-actions"><button onClick={()=>switchWorkspace('record')}><Video size={24}/><strong>Continuar en Grabación</strong><span>Conserva la sesión actual</span></button><button disabled={projectsBusy||status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>setProjectsModalOpen(true)}><strong>Biblioteca de proyectos</strong><span>Abrir, guardar o crear sesiones</span></button><button onClick={()=>switchWorkspace('smart')}><AudioLines size={24}/><strong>Smart Session</strong><span>Importar canción, MIDI o stems</span></button><button onClick={()=>switchWorkspace('mix')}><SlidersHorizontal size={24}/><strong>Mezcla</strong><span>Consola y efectos</span></button></div>
-        <div className="atlas-home-panels"><section><h2>Sesiones recientes</h2>{savedProjects.length===0?<p>No hay sesiones guardadas.</p>:<ul>{[...savedProjects].sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,5).map(p=><li key={p.id}><strong>{p.name}</strong><small>{p.recordedCount}/{p.template} tomas · {p.aspectRatio} · {p.bpm} BPM · {new Date(p.updatedAt).toLocaleDateString('es-CO')}</small></li>)}</ul>}<button disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>Gestionar sesiones</button></section><section><h2>Sesión actual</h2><strong>{currentProjectName}</strong><p>{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</p><p>Tempo: {metronome.bpm} BPM · {aspectRatio}</p><button onClick={()=>setHardwareModalOpen(true)}>Dispositivos</button></section></div>
+        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="76" height="76"/><div><small>ATLAS · PRECISION WORKSPACE / 3.5.0 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Estación audiovisual de precisión: SIGNAL Console, MIDI nativo multipista, VSTi en tiempo real, edición y exportación.</p></div></header>
+        <div className="atlas-home-actions"><button onClick={()=>switchWorkspace('record')}><Video size={22}/><strong>Continuar en Grabación</strong><span>Conserva la sesión actual</span></button><button disabled={projectsBusy||status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>setProjectsModalOpen(true)}><strong>Biblioteca de proyectos</strong><span>Abrir, guardar o crear sesiones</span></button><button onClick={()=>switchWorkspace('smart')}><Sparkles size={22}/><strong>Smart Session</strong><span>Importar canción, MIDI o stems</span></button><button onClick={()=>switchWorkspace('mix')}><SlidersHorizontal size={22}/><strong>SIGNAL Console</strong><span>Mezcla, insertos VST3 y VSTi</span></button></div>
+        <div className="atlas-home-panels"><section><h2>Sesiones recientes</h2>{savedProjects.length===0?<p>No hay sesiones guardadas.</p>:<ul>{[...savedProjects].sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,5).map(p=><li key={p.id}><strong>{p.name}</strong><small>{p.recordedCount}/{p.template} tomas · {p.aspectRatio} · {p.bpm} BPM · {new Date(p.updatedAt).toLocaleDateString('es-CO')}</small></li>)}</ul>}<button disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>Gestionar sesiones</button></section><section><h2>Sesión actual</h2><strong>{currentProjectName}</strong><p>{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</p><p>Tempo: {metronome.bpm} BPM · {aspectRatio}</p><div className="flex flex-wrap gap-2"><button onClick={()=>setHardwareModalOpen(true)}>Dispositivos</button><button onClick={()=>openSystemSection('audio')}>System Center</button></div></section></div>
       </section>}
+
+      {workspace==='system'&&(
+        <SystemWorkspace
+          initialSection={systemSection}
+          devices={hardware.devices}
+          settings={hardware.settings}
+          supportsOutputRouting={hardware.supportsOutputRouting}
+          permissionError={hardware.permissionError}
+          onUpdateSettings={hardware.updateSettings}
+          onRequestPermissions={() => void hardware.startLiveStream()}
+          onRefreshDevices={() => void hardware.refreshDevices()}
+          theme={theme}
+          onChangeTheme={(next) => setTheme(next as typeof theme)}
+          startWorkspace={startWorkspace}
+          onChangeStartWorkspace={setStartWorkspace}
+          sidebarExpanded={sidebarExpanded}
+          onChangeSidebarExpanded={setSidebarExpanded}
+          onResetAllLayouts={resetAllWorkspaceLayouts}
+          engine={studioAudioEngine}
+          tracks={tracks}
+          status={status}
+          metronome={metronome}
+          liveStream={hardware.liveStream}
+          onOpenHardwareModal={() => setHardwareModalOpen(true)}
+          onBackupNow={() => {
+            setProjectsStatusMsg(null);
+            void refreshSavedProjects();
+            setProjectsModalOpen(true);
+          }}
+        />
+      )}
 
       {referenceOpen && <ReferencePanel guide={guide} rhythmGuide={rhythmGuide} backing={tracks.filter(t=>t.audioOnly)} onAnalyze={analyzeRhythm} onScale={setTempoScale} onClear={clearBacking} free={cameraTracks.filter(t=>!t.blob).length} time={currentTimeSec} bpm={metronome.bpm}
         onImport={addSessionAudio}
@@ -2842,9 +3014,32 @@ export default function App() {
             }),
           }).catch(() => {});
         }}
-        buildLabel={`ATLAS 3.4.0 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
+        buildLabel={`ATLAS 3.5.0 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
       />
       </div>
+
+      {/* 28px Bottom Desktop Status Bar (Section 3 & 11) */}
+      <AtlasStatusBar
+        projectName={currentProjectName}
+        recordedTakes={cameraTracks.filter((t) => t.videoUrl).length}
+        totalCameraSlots={cameraTracks.length}
+        guideCount={activeTracks.filter((t) => t.audioOnly).length}
+        transportStatus={status}
+        latencyCompMs={hardware.settings.recordingLatencyCompMs}
+        audioLatencyMs={realAudioLatencyMs}
+        audioLatencySource={audioDiag.outputLatencyMs !== null ? 'AudioContext real' : 'AudioContext base'}
+        sampleRateHz={audioDiag.sampleRate}
+        dockOpen={activePanels.dock}
+        canToggleDock={activeWorkspacePolicy.allowDock}
+        onToggleDock={() => toggleWorkspacePanel('dock')}
+        onOpenStorage={() => openSystemSection('storage')}
+        onBackupNow={() => {
+          setProjectsStatusMsg(null);
+          void refreshSavedProjects();
+          setProjectsModalOpen(true);
+        }}
+        recoveryText="Autoguardado"
+      />
     </div>
   );
 }

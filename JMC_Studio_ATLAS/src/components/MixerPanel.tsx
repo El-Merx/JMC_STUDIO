@@ -1,3 +1,11 @@
+/**
+ * JMC STUDIO · ATLAS 3.5.0 — SIGNAL CONSOLE (Section 4 & 5).
+ * Vertical aligned studio console with strict channel strip order:
+ * Identificador -> Input -> Inserts (distinct VSTi + FX) -> Sends -> Pan ->
+ * Arm/Monitor -> Mute/Solo -> Fader + Medidor -> Output -> Nombre.
+ * Exact strip metrics: Standard 96px, Compact 76px, Master 116px anchored right.
+ * Shared Contextual Right Dock (Plugins / Inspector) — never duplicates the console.
+ */
 import { useState, useRef, useEffect } from 'react';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
 import { PluginBrowserDrawer } from './PluginBrowserDrawer';
@@ -25,16 +33,11 @@ import type {
   VstPluginSlot,
 } from '../types/studio';
 import {
-  clamp,
   computeEffectiveAudible,
   formatFaderDb,
-  formatMsOffset,
   formatPanLabel,
 } from '../utils/audioMath';
-import { RotaryControl } from './RotaryControl';
 import { VuMeter } from './VuMeter';
-
-const CHANNEL_WIDTH=148;
 
 interface MixerPanelProps {
   locked?: boolean;
@@ -52,19 +55,25 @@ interface MixerPanelProps {
 }
 
 const ROOM_OPTIONS: { value: ReverbRoomType; label: string }[] = [
-  { value: 'small_room', label: 'Small Room' },
+  { value: 'small_room', label: 'Small' },
   { value: 'hall', label: 'Hall' },
   { value: 'plate', label: 'Plate' },
 ];
 
-function LegacyMixerPanel({
+type ConsoleDensity = 'standard' | 'compact';
+type RightDockMode = 'closed' | 'browser' | 'inspector';
+
+function SignalConsoleStrips({
   tracks,
   armedTrackId,
   master,
   metronome,
   locked,
+  density,
   catalog,
+  targetScope,
   selectedInsertId,
+  onSelectScope,
   onSelectInsert,
   onFocusBrowser,
   onUpdateTrackMix,
@@ -74,24 +83,65 @@ function LegacyMixerPanel({
   onUpdateMetronome,
   onOpenPianoRoll,
 }: MixerPanelProps & {
+  density: ConsoleDensity;
   catalog: VstCatalogResponse | null;
+  targetScope: string;
   selectedInsertId: string | null;
+  onSelectScope: (scopeKey: string) => void;
   onSelectInsert: (scopeKey: string, item: ChannelInsertItem) => void;
-  onFocusBrowser: (scopeKey: string) => void;
+  onFocusBrowser: (scopeKey: string, slotLabel?: string) => void;
 }) {
-  const channelScroll=useRef<HTMLDivElement>(null);const [scroll,setScroll]=useState({left:0,max:0});
-  useEffect(()=>{const el=channelScroll.current;if(!el)return;const read=()=>setScroll({left:el.scrollLeft,max:Math.max(0,el.scrollWidth-el.clientWidth)});const observer=new ResizeObserver(read);observer.observe(el);for(const c of el.children)observer.observe(c);el.addEventListener('scroll',read,{passive:true});read();return()=>{observer.disconnect();el.removeEventListener('scroll',read);};},[tracks.length]);
-  const scrollTo=(left:number)=>{if(channelScroll.current)channelScroll.current.scrollLeft=left;};
+  const channelScroll = useRef<HTMLDivElement>(null);
+  const [scroll, setScroll] = useState({ left: 0, max: 0 });
+  const stepWidth = density === 'compact' ? 76 : 96;
+  const buses = master.buses ?? [];
+
+  useEffect(() => {
+    const el = channelScroll.current;
+    if (!el) return;
+    const read = () => setScroll({ left: el.scrollLeft, max: Math.max(0, el.scrollWidth - el.clientWidth) });
+    const observer = new ResizeObserver(read);
+    observer.observe(el);
+    for (const c of el.children) observer.observe(c);
+    el.addEventListener('scroll', read, { passive: true });
+    read();
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', read);
+    };
+  }, [tracks.length, buses.length, density]);
+
+  const scrollTo = (left: number) => {
+    if (channelScroll.current) channelScroll.current.scrollLeft = left;
+  };
   const scannedVst = catalog?.plugins ?? [];
+
+  function updateBus(busId: string, patch: Partial<MixBusConfig>) {
+    onUpdateMaster({
+      buses: buses.map((b) => (b.id === busId ? { ...b, ...patch } : b)),
+    });
+  }
+
   return (
     <section
       aria-label="Consola mezcladora multipista"
-      className="studio-mixer-shell w-full studio-mixer-chassis border-t-2 border-[#2A2F3A] select-none shrink-0"
+      className="studio-mixer-shell signal-console-shell w-full select-none"
     >
-      <div className="beta-mixer-nav"><button type="button" aria-label="Canales anteriores" disabled={scroll.left<=0} onClick={()=>scrollTo(scroll.left-CHANNEL_WIDTH)}>‹</button><input aria-label="Desplazar canales horizontalmente" type="range" min={0} max={Math.max(1,scroll.max)} step="any" value={scroll.left} disabled={!scroll.max} onChange={e=>scrollTo(+e.target.value)}/><button type="button" aria-label="Canales siguientes" disabled={scroll.left>=scroll.max-1} onClick={()=>scrollTo(scroll.left+CHANNEL_WIDTH)}>›</button><small>Canales · Shift + rueda</small></div><div className="p2-mixer-body">
-        {/* Individual Track Channel Strips (1..N active grid slots) */}
-        <div ref={channelScroll} className="p2-channel-scroll flex items-stretch divide-x divide-[#20242D]" onWheel={e=>{if(e.shiftKey&&Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.currentTarget.scrollLeft+=e.deltaY;}}}>
+      <div className="p2-mixer-body signal-console-body">
+        {/* Scrollable Vertical Channel Strips (Audio, Instrument VSTi, Backing REF, Buses) */}
+        <div
+          ref={channelScroll}
+          className="p2-channel-scroll signal-channel-scroll flex items-stretch"
+          onWheel={(e) => {
+            if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              e.preventDefault();
+              e.currentTarget.scrollLeft += e.deltaY;
+            }
+          }}
+        >
           {tracks.map((track, idx) => {
+            const scopeKey = `track:${track.id}`;
+            const isSelected = targetScope === scopeKey;
             const isAudible = computeEffectiveAudible(idx, tracks);
             const hasTake = Boolean(track.videoUrl);
             const isArmed = track.id === armedTrackId;
@@ -100,341 +150,333 @@ function LegacyMixerPanel({
               const next = monMode === 'off' ? 'auto' : monMode === 'auto' ? 'on' : 'off';
               onUpdateTrackMix(track.id, { monitorMode: next, inputMonitorEnabled: next !== 'off' });
             };
+            const typeBadge = track.isInstrumentTrack ? 'VSTi' : track.audioOnly ? 'REF' : String(idx + 1).padStart(2, '0');
 
             return (
               <div
                 key={track.id}
-                data-testid={`mixer-strip-${idx}`} data-signal-kind={track.audioOnly?'audio':'visual'}
-                className={`jmc-channel relative flex flex-col min-w-[176px] flex-1 px-2.5 pt-2 pb-2 transition-colors ${
-                  isArmed
-                    ? 'bg-gradient-to-b from-[#191C24] to-[#111319]'
-                    : 'bg-gradient-to-b from-[#13151B] to-[#0C0E12]'
-                }`}
+                data-testid={`mixer-strip-${idx}`}
+                data-signal-kind={track.isInstrumentTrack ? 'midi' : track.audioOnly ? 'audio' : 'visual'}
+                data-selected={isSelected}
+                onClick={() => onSelectScope(scopeKey)}
+                className="jmc-channel signal-strip"
               >
-
-                {/* Bold per-track color stripe */}
+                {/* 1. IDENTIFICADOR */}
                 <div
                   aria-hidden="true"
-                  className="absolute top-0 inset-x-0 h-[3px]"
-                  style={{
-                    backgroundColor: track.accentColor,
-                    opacity: isArmed || hasTake ? 1 : 0.38,
-                  }}
+                  className="signal-strip-stripe"
+                  style={{ backgroundColor: track.accentColor, opacity: isArmed || hasTake || track.isInstrumentTrack ? 1 : 0.45 }}
                 />
-
-                {/* Strip Header */}
-                <div className="flex items-center justify-between gap-1 mb-1 pb-1 border-b border-[#222630]">
+                <div className="signal-strip-id">
+                  <span
+                    className="font-mono text-[10px] font-bold"
+                    style={{ color: track.isInstrumentTrack ? '#AB91E8' : isArmed ? '#52D9C7' : '#A7B2C2' }}
+                  >
+                    {typeBadge}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => onSelectArm(track.id)}
-                    disabled={Boolean(track.audioOnly)}
-                    title={`Seleccionar pista ${idx + 1}: ${track.name}`}
-                    className="flex items-center gap-1.5 min-w-0 text-left group"
+                    onClick={(e) => { e.stopPropagation(); onResetTrackMix(track.id); }}
+                    aria-label={`Restablecer mezcla de ${track.name}`}
+                    title="Restablecer canal"
+                    className="text-[#788596] hover:text-[#52D9C7]"
                   >
-                    <span
-                      className="font-mono-tabular text-[10px] font-bold"
-                      style={{ color: isArmed ? track.accentColor : '#71717A' }}
-                    >
-                      {track.isInstrumentTrack ? 'VSTi' : track.audioOnly ? 'REF' : String(idx + 1).padStart(2, '0')}
-                    </span>
-                    <span className="font-display text-[11px] font-bold uppercase tracking-wide text-[#F4F4F5] truncate max-w-[110px] group-hover:text-jmc-accent">
-                      {track.name}
-                    </span>
+                    <RotateCcw className="w-2.5 h-2.5" />
                   </button>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {!track.audioOnly && (
-                      <button
-                        type="button"
-                        onClick={() => onSelectArm(track.id)}
-                        aria-pressed={isArmed}
-                        aria-label={`Armar grabación ${track.name}`}
-                        title="Armar pista para grabación (R)"
-                        className={`px-1 h-4 text-[9px] font-bold rounded-sm border ${
-                          isArmed ? 'bg-[#DC2626] text-white border-[#EF4444]' : 'bg-[#161921] text-[#9CA3AF] border-[#292E3A]'
-                        }`}
-                      >
-                        R
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={cycleMonitor}
-                      aria-pressed={monMode !== 'off'}
-                      aria-label={`Monitor de entrada ${track.name}`}
-                      title={`Monitoreo de entrada: ${monMode.toUpperCase()} (Off → Auto → On · independiente de Mute)`}
-                      className={`px-1 h-4 text-[9px] font-bold rounded-sm border ${
-                        monMode === 'on'
-                          ? 'bg-[#0284C7] text-white border-[#38BDF8]'
-                          : monMode === 'auto'
-                          ? 'bg-[#0E4A6E] text-[#BAE6FD] border-[#0284C7]'
-                          : 'bg-[#161921] text-[#71717A] border-[#292E3A]'
-                      }`}
-                    >
-                      {monMode === 'on' ? 'MON' : monMode === 'auto' ? 'AUTO' : '🎧'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onResetTrackMix(track.id)}
-                      aria-label={`Restablecer mezcla de ${track.name}`}
-                      title="Restablecer canal"
-                      className="p-0.5 text-[#71717A] hover:text-jmc-accent rounded-sm"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                    </button>
-                  </div>
                 </div>
 
-                {/* Native MIDI / Instrument Piano Roll Launcher */}
-                {(track.isInstrumentTrack || track.midiClip) && onOpenPianoRoll && (
-                  <button
-                    type="button"
-                    data-testid={`open-piano-roll-${track.id}`}
-                    onClick={() => onOpenPianoRoll(track.id)}
-                    className="mb-1 w-full px-1.5 py-0.5 rounded bg-[#2B1638] hover:bg-[#3B1E4D] border border-[#C084FC]/45 text-[#F3E8FF] text-[9px] font-semibold flex items-center justify-between gap-1"
-                    title="Abrir editor MIDI Piano Roll (notas, velocidad, CC y cuantización)"
-                  >
-                    <span>🎹 Piano Roll</span>
-                    <span className="font-mono text-[#D8B4FE]">{track.midiClip?.notes.length ?? 0}n</span>
-                  </button>
-                )}
-
-                {/* Direct Per-Channel Ordered Insert Rack (JMC DSP + VST3/VSTi) */}
-                <ChannelInsertRack
-                  scopeKey={`track:${track.id}`}
-                  scopeLabel={track.name}
-                  mix={track.mix}
-                  scannedVst={scannedVst}
-                  locked={locked}
-                  selectedInsertId={selectedInsertId}
-                  onSelectInsert={onSelectInsert}
-                  onFocusBrowser={onFocusBrowser}
-                  onChange={(patch) => onUpdateTrackMix(track.id, patch)}
-                />
-
-                {/* Latency / Sync Offset (-500 ms to +500 ms) */}
-                <details className="jmc-advanced mb-2">
-                  <summary>Ajuste de sincronía <span>{formatMsOffset(track.mix.syncOffsetMs)}</span></summary>
-                  <div className="jmc-advanced-body">
-                  <div className="flex items-center justify-between text-[10px] mb-0.5">
-                    <span className="text-[#9CA3AF]">Latencia</span>
+                {/* 2. INPUT */}
+                <div className="signal-strip-input">
+                  {track.isInstrumentTrack || track.midiClip ? (
                     <button
                       type="button"
-                      onClick={() => onUpdateTrackMix(track.id, { syncOffsetMs: 0 })}
-                      title="Restablecer latencia a 0 ms"
-                      className={`font-mono-tabular font-semibold hover:underline ${
-                        track.mix.syncOffsetMs !== 0 ? 'text-jmc-accent' : 'text-[#D4D4D8]'
-                      }`}
+                      data-testid={`open-piano-roll-${track.id}`}
+                      onClick={(e) => { e.stopPropagation(); onOpenPianoRoll?.(track.id); }}
+                      title="Abrir editor MIDI Piano Roll"
+                      className="w-full px-1 py-0.5 rounded bg-[#2A203E] hover:bg-[#362950] border border-[#AB91E8]/50 text-[#EDF1F7] text-[9px] font-mono truncate"
                     >
-                      {formatMsOffset(track.mix.syncOffsetMs)}
+                      🎹 {track.midiClip?.notes.length ?? 0}n
                     </button>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-pressed={track.mix.stereoInput === true}
+                      title="Entrada Mono / Estéreo"
+                      onClick={(e) => { e.stopPropagation(); onUpdateTrackMix(track.id, { stereoInput: !track.mix.stereoInput }); }}
+                      className="w-full px-1 py-0.5 rounded bg-[#101319] hover:bg-[#242B35] border border-[#303742] text-[9px] font-mono text-[#A7B2C2]"
+                    >
+                      {track.mix.stereoInput ? 'IN: ST' : 'IN: MONO'}
+                    </button>
+                  )}
+                </div>
+
+                {/* 3. INSERTS (distinct VSTi slot + FX inserts) */}
+                <div className="signal-strip-inserts" onClick={(e) => e.stopPropagation()}>
+                  <ChannelInsertRack
+                    scopeKey={scopeKey}
+                    scopeLabel={track.name}
+                    isInstrumentTrack={Boolean(track.isInstrumentTrack)}
+                    mix={track.mix}
+                    scannedVst={scannedVst}
+                    locked={locked}
+                    selectedInsertId={selectedInsertId}
+                    onSelectInsert={onSelectInsert}
+                    onFocusBrowser={onFocusBrowser}
+                    onChange={(patch) => onUpdateTrackMix(track.id, patch)}
+                  />
+                </div>
+
+                {/* 4. SENDS */}
+                <div className="signal-strip-send" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
+                    <span>SND</span>
+                    <span className="text-[#A7B2C2]">{track.mix.reverbSend}%</span>
                   </div>
                   <input
                     type="range"
-                    min={-500}
-                    max={500}
-                    step={1}
-                    value={track.mix.syncOffsetMs}
-                    onChange={(e) =>
-                      onUpdateTrackMix(track.id, {
-                        syncOffsetMs: Number(e.target.value),
-                      })
-                    }
-                    aria-label={`Latencia en milisegundos de ${track.name}`}
-                    className="studio-slider w-full mb-1"
+                    min={0}
+                    max={100}
+                    value={track.mix.reverbSend}
+                    aria-label={`Envío Reverb ${track.name}`}
+                    onChange={(e) => onUpdateTrackMix(track.id, { reverbSend: Number(e.target.value) })}
+                    className="studio-slider w-full"
                   />
-                  <div className="grid grid-cols-4 gap-0.5">
-                    {([-10, -1, 1, 10] as const).map((delta) => (
-                      <button
-                        key={delta}
-                        type="button"
-                        onClick={() =>
-                          onUpdateTrackMix(track.id, {
-                            syncOffsetMs: clamp(track.mix.syncOffsetMs + delta, -500, 500),
-                          })
-                        }
-                        aria-label={`Ajustar latencia ${delta > 0 ? `+${delta}` : delta} ms en ${track.name}`}
-                        className="h-4 text-[9px] font-mono-tabular rounded-sm bg-[#161921] hover:bg-[#262B37] text-[#D4D4D8] border border-[#292E3A] transition-colors"
-                      >
-                        {delta > 0 ? `+${delta}` : delta}
-                      </button>
-                    ))}
-                  </div>
-                  </div>
-                </details>
-
-                <details className="reset-channel-eq"><summary>EQ / Reverb</summary><div className="jmc-knob-grid">
-                  {([{key:'eqHigh',label:'Agudos',val:track.mix.eqHigh},{key:'eqMid',label:'Medios',val:track.mix.eqMid},{key:'eqLow',label:'Graves',val:track.mix.eqLow}] as const).map(band=><RotaryControl key={band.key} label={band.label} value={band.val} min={-12} max={12} step={0.5} reset={0} display={`${band.val>0?'+':''}${band.val} dB`} onChange={v=>onUpdateTrackMix(track.id,{[band.key]:v})}/>)}
-                  <RotaryControl label="Reverb" value={track.mix.reverbSend} min={0} max={100} reset={15} display={`${track.mix.reverbSend}%`} onChange={v=>onUpdateTrackMix(track.id,{reverbSend:v})}/></div></details><div className="jmc-knob-grid reset-pan-grid">
-                  <RotaryControl label="Paneo" value={track.mix.pan} min={-1} max={1} step={0.05} reset={0} display={formatPanLabel(track.mix.pan)} onChange={v=>onUpdateTrackMix(track.id,{pan:v})}/>
-                  <div className="jmc-knob-control"><span className="jmc-knob-label">Entrada</span><button type="button" className="jmc-mode-button" aria-pressed={track.mix.stereoInput===true} title="Cambiar entre mono centrado y estéreo original" onClick={()=>onUpdateTrackMix(track.id,{stereoInput:!track.mix.stereoInput})}>{track.mix.stereoInput?'ST':'MONO'}</button><small>{track.mix.stereoInput?'Estéreo':'Centrado'}</small></div>
                 </div>
 
-                {/* M/S + Gate/Comp 2x2 Hardware Switch Matrix + Vertical Fader + VU */}
-                <div className="flex items-end justify-between gap-1.5 pt-0.5 mt-auto">
-                  <div className="flex flex-col gap-1">
-                    <div className="grid grid-cols-2 gap-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateTrackMix(track.id, { muted: !track.mix.muted })
-                        }
-                        aria-label={`Silenciar pista ${idx + 1} (${track.name})`}
-                        aria-pressed={track.mix.muted}
-                        title="Mute (silenciar pista)"
-                        className={`w-9 h-8 rounded-sm text-[10px] font-bold transition-colors border ${
-                          track.mix.muted
-                            ? 'bg-[#EF4444] text-white border-[#F87171] shadow-[0_0_8px_rgba(239,68,68,0.5)]'
-                            : 'bg-[#171A22] text-[#A1A1AA] hover:text-white border-[#2B303C]'
-                        }`}
-                      >
-                        M
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateTrackMix(track.id, {
-                            gateEnabled: !track.mix.gateEnabled,
-                          })
-                        }
-                        aria-label={`Noise Gate y filtro pasa-altos de ${track.name}`}
-                        aria-pressed={track.mix.gateEnabled}
-                        title="Noise Gate + filtro pasa-altos (configurable en Native FX)"
-                        className={`w-9 h-8 rounded-sm text-[10px] font-bold transition-colors border ${
-                          track.mix.gateEnabled
-                            ? 'bg-[#84CC16] text-[#090A0C] border-[#A3E635] shadow-[0_0_8px_rgba(132,204,22,0.45)]'
-                            : 'bg-[#171A22] text-[#A1A1AA] hover:text-white border-[#2B303C]'
-                        }`}
-                      >
-                        G
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateTrackMix(track.id, { solo: !track.mix.solo })
-                        }
-                        aria-label={`Solo pista ${idx + 1} (${track.name})`}
-                        aria-pressed={track.mix.solo}
-                        title="Solo (escuchar únicamente esta pista)"
-                        className={`w-9 h-8 rounded-sm text-[10px] font-bold transition-colors border ${
-                          track.mix.solo
-                            ? 'bg-jmc-accent text-[#090A0C] border-jmc-accent-hover shadow-[0_0_8px_rgba(250,204,21,0.45)]'
-                            : 'bg-[#171A22] text-[#A1A1AA] hover:text-white border-[#2B303C]'
-                        }`}
-                      >
-                        S
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateTrackMix(track.id, {
-                            compEnabled: !track.mix.compEnabled,
-                          })
-                        }
-                        aria-label={`Compresor de canal de ${track.name}`}
-                        aria-pressed={track.mix.compEnabled}
-                        title="Compresor de canal (empareja dinámica de voz o instrumento)"
-                        className={`w-9 h-8 rounded-sm text-[10px] font-bold transition-colors border ${
-                          track.mix.compEnabled
-                            ? 'bg-[#38BDF8] text-[#090A0C] border-[#7DD3FC] shadow-[0_0_8px_rgba(56,189,248,0.45)]'
-                            : 'bg-[#171A22] text-[#A1A1AA] hover:text-white border-[#2B303C]'
-                        }`}
-                      >
-                        C
-                      </button>
-                    </div>
-                    <span
-                      className={`font-mono-tabular text-[10px] ${
-                        isAudible ? 'text-[#D4D4D8]' : 'text-[#525A68]'
-                      }`}
-                    >
-                      {formatFaderDb(track.mix.volume)}
-                    </span>
+                {/* 5. PAN */}
+                <div className="signal-strip-pan" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
+                    <span>PAN</span>
+                    <span className="text-[#EDF1F7]">{formatPanLabel(track.mix.pan)}</span>
                   </div>
+                  <input
+                    type="range"
+                    min={-1}
+                    max={1}
+                    step={0.05}
+                    value={track.mix.pan}
+                    onDoubleClick={() => onUpdateTrackMix(track.id, { pan: 0 })}
+                    aria-label={`Paneo ${track.name}`}
+                    onChange={(e) => onUpdateTrackMix(track.id, { pan: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
 
-                  <div className="flex items-center gap-1">
-                    <div
-                      aria-hidden="true"
-                      className="hidden sm:flex flex-col justify-between h-[128px] text-[8px] font-mono-tabular text-[#525A68] leading-none py-0.5"
-                    >
-                      <span>+6</span>
-                      <span>0</span>
-                      <span>-∞</span>
-                    </div>
+                {/* 6. ARM / MONITOR (independent) */}
+                <div className="signal-strip-btnrow" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    disabled={Boolean(track.audioOnly)}
+                    onClick={() => onSelectArm(track.id)}
+                    aria-pressed={isArmed}
+                    aria-label={`Armar grabación ${track.name}`}
+                    title="Record Arm (independiente de Monitor)"
+                    className={`signal-mini-btn ${isArmed ? 'is-rec' : ''}`}
+                  >
+                    R
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cycleMonitor}
+                    aria-pressed={monMode !== 'off'}
+                    aria-label={`Monitor de entrada ${track.name}`}
+                    title={`Monitor: ${monMode.toUpperCase()} (Off → Auto → On)`}
+                    className={`signal-mini-btn ${monMode === 'on' ? 'is-mon' : monMode === 'auto' ? 'is-mon-auto' : ''}`}
+                  >
+                    {monMode === 'on' ? 'IN' : monMode === 'auto' ? 'AU' : 'I'}
+                  </button>
+                </div>
+
+                {/* 7. MUTE / SOLO */}
+                <div className="signal-strip-btnrow" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateTrackMix(track.id, { muted: !track.mix.muted })}
+                    aria-label={`Silenciar pista ${idx + 1} (${track.name})`}
+                    aria-pressed={track.mix.muted}
+                    title="Mute"
+                    className={`signal-mini-btn ${track.mix.muted ? 'is-mute' : ''}`}
+                  >
+                    M
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateTrackMix(track.id, { solo: !track.mix.solo })}
+                    aria-label={`Solo pista ${idx + 1} (${track.name})`}
+                    aria-pressed={track.mix.solo}
+                    title="Solo"
+                    className={`signal-mini-btn ${track.mix.solo ? 'is-solo' : ''}`}
+                  >
+                    S
+                  </button>
+                </div>
+
+                {/* 8 & 9. FADER + MEDIDOR */}
+                <div className="signal-strip-fader-zone" onClick={(e) => e.stopPropagation()}>
+                  <span className={`font-mono text-[9px] text-center ${isAudible ? 'text-[#EDF1F7]' : 'text-[#788596]'}`}>
+                    {formatFaderDb(track.mix.volume)}
+                  </span>
+                  <div className="signal-fader-pair">
                     <input
                       type="range"
                       min={0}
                       max={100}
                       value={track.mix.volume}
                       onDoubleClick={() => onUpdateTrackMix(track.id, { volume: 80 })}
-                      onChange={(e) =>
-                        onUpdateTrackMix(track.id, {
-                          volume: Number(e.target.value),
-                        })
-                      }
+                      onChange={(e) => onUpdateTrackMix(track.id, { volume: Number(e.target.value) })}
                       aria-label={`Volumen de ${track.name}`}
-                      className="studio-fader h-[130px] w-8"
+                      className="studio-fader"
                     />
                     <VuMeter
                       mode="track"
                       trackId={track.id}
                       orientation="vertical"
-                      width={10}
-                      height={130}
+                      width={8}
+                      height={124}
                     />
                   </div>
+                </div>
+
+                {/* 10. OUTPUT */}
+                <div className="signal-strip-output" onClick={(e) => e.stopPropagation()}>
+                  <select
+                    aria-label={`Salida de ${track.name}`}
+                    value={track.mix.busId || 'master'}
+                    disabled={locked}
+                    onChange={(e) => onUpdateTrackMix(track.id, { busId: e.target.value })}
+                    className="w-full px-1 py-0.5 rounded bg-[#101319] border border-[#303742] text-[8px] font-mono text-[#A7B2C2]"
+                  >
+                    <option value="master">OUT: MST</option>
+                    {buses.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* 11. NOMBRE */}
+                <div className="signal-strip-name" title={track.name}>
+                  {track.name}
                 </div>
               </div>
             );
           })}
+
+          {/* Group / FX Buses */}
+          {buses.map((bus) => (
+            <div
+              key={bus.id}
+              data-testid={`mixer-bus-${bus.id}`}
+              data-signal-kind="bus"
+              className="jmc-channel signal-strip signal-strip-bus"
+            >
+              <div aria-hidden="true" className="signal-strip-stripe" style={{ backgroundColor: bus.color || '#70A5F5' }} />
+              <div className="signal-strip-id">
+                <span className="font-mono text-[10px] font-bold text-[#70A5F5]">BUS</span>
+                <span className="font-mono text-[8px] text-[#788596] uppercase">{bus.kind}</span>
+              </div>
+              <div className="signal-strip-input">
+                <span className="block w-full px-1 py-0.5 rounded bg-[#101319] border border-[#303742] text-[8px] font-mono text-[#788596] text-center">
+                  SUM BUS
+                </span>
+              </div>
+              <div className="signal-strip-pan">
+                <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
+                  <span>PAN</span>
+                  <span className="text-[#EDF1F7]">{formatPanLabel(bus.pan)}</span>
+                </div>
+                <input
+                  type="range"
+                  min={-1}
+                  max={1}
+                  step={0.05}
+                  value={bus.pan}
+                  aria-label={`Paneo ${bus.name}`}
+                  onChange={(e) => updateBus(bus.id, { pan: Number(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </div>
+              <div className="signal-strip-btnrow">
+                <button
+                  type="button"
+                  aria-pressed={bus.muted}
+                  onClick={() => updateBus(bus.id, { muted: !bus.muted })}
+                  className={`signal-mini-btn ${bus.muted ? 'is-mute' : ''}`}
+                >
+                  M
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={bus.solo}
+                  onClick={() => updateBus(bus.id, { solo: !bus.solo })}
+                  className={`signal-mini-btn ${bus.solo ? 'is-solo' : ''}`}
+                >
+                  S
+                </button>
+              </div>
+              <div className="signal-strip-fader-zone">
+                <span className="font-mono text-[9px] text-center text-[#EDF1F7]">{formatFaderDb(bus.volume)}</span>
+                <div className="signal-fader-pair">
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={bus.volume}
+                    aria-label={`Volumen ${bus.name}`}
+                    onChange={(e) => updateBus(bus.id, { volume: Number(e.target.value) })}
+                    className="studio-fader"
+                  />
+                </div>
+              </div>
+              <div className="signal-strip-output">
+                <span className="block w-full px-1 py-0.5 rounded bg-[#101319] border border-[#303742] text-[8px] font-mono text-[#A7B2C2] text-center">
+                  OUT: MST
+                </span>
+              </div>
+              <div className="signal-strip-name" title={bus.name}>{bus.name}</div>
+            </div>
+          ))}
         </div>
 
-        {/* Dedicated Master Channel Strip with 2-Tone Ska Top Rail */}
+        {/* MASTER STRIP — 116px Anchored Right */}
         <div
           data-testid="mixer-master-strip"
-          className="relative flex flex-col w-[216px] shrink-0 px-3 pt-2 pb-1.5 bg-gradient-to-b from-[#171A22] to-[#0E1015] border-l border-[#303642]"
+          data-selected={targetScope === 'master'}
+          onClick={() => onSelectScope('master')}
+          className="signal-master-strip"
         >
-          <div
-            aria-hidden="true"
-            className="jmc-divider absolute top-0 inset-x-0 h-[4px]"
-          />
+          <div aria-hidden="true" className="signal-strip-stripe" style={{ backgroundColor: '#52D9C7' }} />
 
-          <div className="flex items-center justify-between mb-1 pb-1 border-b border-[#272C37] mt-0.5">
-            <span className="font-display text-xs font-bold uppercase tracking-widest text-jmc-accent">
-              MASTER
-            </span>
-            <span className="font-mono-tabular text-[10px] text-[#8C95A6]">
-              Bus Estéreo
-            </span>
+          <div className="signal-strip-id">
+            <span className="font-mono text-[10px] font-bold tracking-wider text-[#52D9C7]">MASTER</span>
+            <span className="font-mono text-[8px] text-[#788596]">ST</span>
           </div>
 
-          <ChannelInsertRack
-            scopeKey="master"
-            scopeLabel="Master"
-            mix={master}
-            scannedVst={scannedVst}
-            locked={locked}
-            selectedInsertId={selectedInsertId}
-            onSelectInsert={onSelectInsert}
-            onFocusBrowser={onFocusBrowser}
-            onChange={(patch) =>
-              onUpdateMaster({
-                inserts: patch.inserts,
-                dspChain: patch.dspChain,
-                vstInserts: patch.vstInserts,
-              })
-            }
-          />
+          <div className="signal-strip-inserts" onClick={(e) => e.stopPropagation()}>
+            <ChannelInsertRack
+              scopeKey="master"
+              scopeLabel="Master"
+              mix={master}
+              scannedVst={scannedVst}
+              locked={locked}
+              selectedInsertId={selectedInsertId}
+              onSelectInsert={onSelectInsert}
+              onFocusBrowser={onFocusBrowser}
+              onChange={(patch) =>
+                onUpdateMaster({
+                  inserts: patch.inserts,
+                  dspChain: patch.dspChain,
+                  vstInserts: patch.vstInserts,
+                })
+              }
+            />
+          </div>
 
-          {/* Shared Reverb Room Type */}
-          <div className="mb-1.5">
-            <span className="block text-[10px] text-[#9CA3AF] mb-1">
-              Sala de Reverb (IR)
-            </span>
-            <div
-              role="group"
-              aria-label="Tamaño de sala de reverb"
-              className="grid grid-cols-3 gap-1"
-            >
+          {/* Reverb IR compact selector */}
+          <div className="px-1" onClick={(e) => e.stopPropagation()}>
+            <span className="block text-[8px] font-mono text-[#788596] mb-0.5">IR REVERB</span>
+            <div role="group" aria-label="Tamaño de sala de reverb" className="grid grid-cols-3 gap-0.5">
               {ROOM_OPTIONS.map((room) => {
                 const active = master.reverbRoom === room.value;
                 return (
@@ -443,128 +485,143 @@ function LegacyMixerPanel({
                     type="button"
                     onClick={() => onUpdateMaster({ reverbRoom: room.value })}
                     aria-pressed={active}
-                    className={`py-1 px-1 text-[10px] font-semibold rounded-sm border transition-colors whitespace-nowrap ${
+                    className={`py-0.5 text-[8px] font-semibold rounded border ${
                       active
-                        ? 'bg-jmc-accent text-[#090A0C] border-jmc-accent'
-                        : 'bg-[#0C0E12] text-[#A1A1AA] hover:text-white border-[#282D38]'
+                        ? 'bg-[#52D9C7] text-[#101319] border-[#52D9C7]'
+                        : 'bg-[#101319] text-[#A7B2C2] border-[#303742]'
                     }`}
                   >
-                    {room.value === 'small_room' ? 'Small' : room.label}
+                    {room.label}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Master Soft Compressor Toggle */}
-          <div className="mb-1.5 pb-1 border-b border-[#222630]">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <span className="block text-[11px] font-semibold text-[#F4F4F5]">
-                  Compresor Master
-                </span>
-                <span className="block text-[10px] text-[#8C95A6]">
-                  Limitador suave
-                </span>
+          {/* Soft Limiter + Click Vol */}
+          <div className="px-1 space-y-1" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={master.compressorEnabled}
+              aria-label="Activar compresor suave en el canal Master"
+              onClick={() => onUpdateMaster({ compressorEnabled: !master.compressorEnabled })}
+              className={`w-full py-0.5 px-1 rounded text-[8px] font-mono font-bold border flex items-center justify-between ${
+                master.compressorEnabled
+                  ? 'bg-[#1A2F26] border-[#63C68C] text-[#63C68C]'
+                  : 'bg-[#101319] border-[#303742] text-[#788596]'
+              }`}
+            >
+              <span>LIMIT</span>
+              <span>{master.compressorEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+            <div>
+              <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
+                <span>CLIC</span>
+                <span className="text-[#EDF1F7]">{metronome.volume}%</span>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={master.compressorEnabled}
-                aria-label="Activar compresor suave en el canal Master"
-                onClick={() =>
-                  onUpdateMaster({ compressorEnabled: !master.compressorEnabled })
-                }
-                className={`relative w-9 h-5 rounded-sm transition-colors shrink-0 border ${
-                  master.compressorEnabled
-                    ? 'bg-[#84CC16] border-[#A3E635]'
-                    : 'bg-[#232730] border-[#343A47]'
-                }`}
-              >
-                <span
-                  className={`block w-3.5 h-3.5 rounded-sm bg-[#090A0C] transition-transform ${
-                    master.compressorEnabled ? 'translate-x-4.5' : 'translate-x-0.5'
-                  }`}
-                />
-              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={metronome.volume}
+                onChange={(e) => onUpdateMetronome({ volume: Number(e.target.value) })}
+                aria-label="Volumen del clic del metrónomo en mezclador"
+                className="studio-slider w-full"
+              />
             </div>
           </div>
 
-          {/* Metronome Click Level */}
-          <div className="mb-1.5">
-            <div className="flex items-center justify-between text-[10px] leading-none mb-0.5">
-              <span className="text-[#9CA3AF]">Volumen del Clic</span>
-              <span className="font-mono-tabular text-[#F4F4F5]">
-                {metronome.volume}%
-              </span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={metronome.volume}
-              onChange={(e) =>
-                onUpdateMetronome({ volume: Number(e.target.value) })
-              }
-              aria-label="Volumen del clic del metrónomo en mezclador"
-              className="studio-slider w-full block"
-            />
-          </div>
-
-          {/* Master Fader + Stereo VU Meter */}
-          <div className="flex items-end justify-between gap-2 pt-0.5 mt-auto">
-            <div className="flex flex-col">
-              <span className="text-[10px] text-[#9CA3AF]">Ganancia</span>
-              <span className="font-mono-tabular text-xs font-bold text-white">
-                {formatFaderDb(master.volume)}
-              </span>
-              <button
-                type="button"
-                onClick={() => onUpdateMaster({ volume: 80 })}
-                className="mt-1 text-left text-[10px] font-mono-tabular font-semibold text-jmc-accent hover:underline"
-              >
-                0.0 dB
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
+          {/* Master Fader + Stereo VU */}
+          <div className="signal-strip-fader-zone" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => onUpdateMaster({ volume: 80 })}
+              title="Doble clic o clic para restablecer a 0.0 dB"
+              className="font-mono text-[9px] font-bold text-[#52D9C7] hover:underline"
+            >
+              {formatFaderDb(master.volume)}
+            </button>
+            <div className="signal-fader-pair">
               <input
                 type="range"
                 min={0}
                 max={100}
                 value={master.volume}
                 onDoubleClick={() => onUpdateMaster({ volume: 80 })}
-                onChange={(e) =>
-                  onUpdateMaster({ volume: Number(e.target.value) })
-                }
+                onChange={(e) => onUpdateMaster({ volume: Number(e.target.value) })}
                 aria-label="Volumen Master"
-                className="studio-fader h-[130px] w-8"
+                className="studio-fader"
               />
               <VuMeter
                 mode="master"
                 orientation="vertical"
                 stereo
-                width={22}
-                height={130}
+                width={18}
+                height={124}
               />
             </div>
           </div>
+
+          <div className="signal-strip-name text-[#52D9C7]">MASTER</div>
         </div>
+      </div>
+
+      {/* Bottom Horizontal Console Scrollbar (Section 4) */}
+      <div className="beta-mixer-nav signal-console-scrollbar">
+        <button
+          type="button"
+          aria-label="Canales anteriores"
+          disabled={scroll.left <= 0}
+          onClick={() => scrollTo(scroll.left - stepWidth)}
+        >
+          ‹
+        </button>
+        <input
+          aria-label="Desplazar canales horizontalmente"
+          type="range"
+          min={0}
+          max={Math.max(1, scroll.max)}
+          step="any"
+          value={scroll.left}
+          disabled={!scroll.max}
+          onChange={(e) => scrollTo(+e.target.value)}
+        />
+        <button
+          type="button"
+          aria-label="Canales siguientes"
+          disabled={scroll.left >= scroll.max - 1}
+          onClick={() => scrollTo(scroll.left + stepWidth)}
+        >
+          ›
+        </button>
+        <small>Shift + rueda</small>
       </div>
     </section>
   );
 }
 
 export function MixerPanel(props: MixerPanelProps) {
-  const [inspect, setInspect] = useState(false);
-  const [browserOpen, setBrowserOpen] = useState(true);
+  const [density, setDensity] = useState<ConsoleDensity>(() => {
+    try {
+      return localStorage.getItem('jmc.atlas.consoleDensity.v350') === 'compact' ? 'compact' : 'standard';
+    } catch {
+      return 'standard';
+    }
+  });
+  const [rightDock, setRightDock] = useState<RightDockMode>('browser');
   const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
   const [targetScope, setTargetScope] = useState<string>(`track:${props.armedTrackId}`);
+  const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
   const [selectedInsert, setSelectedInsert] = useState<{ scopeKey: string; id: string } | null>(null);
   const [vstLiveInfo, setVstLiveInfo] = useState<HostedVstInstance | null>(null);
   const [midiPorts, setMidiPorts] = useState<{ id: string; name: string; connected: boolean }[]>([]);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    try { localStorage.setItem('jmc.atlas.consoleDensity.v350', density); } catch {}
+  }, [density]);
 
   const targetTrackId = targetScope.startsWith('track:') ? Number(targetScope.slice(6)) : null;
   const channel =
@@ -618,7 +675,7 @@ export function MixerPanel(props: MixerPanelProps) {
     const item: ChannelInsertItem = { id: slot.id, kind: 'dsp', dsp: slot };
     commitTargetInserts(targetScope, [...prev, item]);
     setSelectedInsert({ scopeKey: targetScope, id: item.id });
-    setInspect(true);
+    setRightDock('inspector');
     setStatusMsg(`${SIGNAL_DSP_CATALOG[type]?.label || type} insertado en ${targetLabel}.`);
   }
 
@@ -651,8 +708,7 @@ export function MixerPanel(props: MixerPanelProps) {
       commitTargetInserts(targetScope, [...prev, item]);
       setSelectedInsert({ scopeKey: targetScope, id: item.id });
       setVstLiveInfo(i);
-      setInspect(true);
-      if (typeof window !== 'undefined' && window.innerWidth < 1400) setBrowserOpen(false);
+      setRightDock('inspector');
       setStatusMsg(`${i.name} insertado en ${targetLabel}.`);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error insertando plugin VST3.');
@@ -662,14 +718,13 @@ export function MixerPanel(props: MixerPanelProps) {
   function handleSelectInsert(scopeKey: string, item: ChannelInsertItem) {
     setTargetScope(scopeKey);
     setSelectedInsert({ scopeKey, id: item.id });
-    setInspect(true);
-    if (typeof window !== 'undefined' && window.innerWidth < 1400) setBrowserOpen(false);
+    setRightDock('inspector');
   }
 
-  function handleFocusBrowser(scopeKey: string) {
+  function handleFocusBrowser(scopeKey: string, slotLabel?: string) {
     setTargetScope(scopeKey);
-    setBrowserOpen(true);
-    if (typeof window !== 'undefined' && window.innerWidth < 1400) setInspect(false);
+    setTargetSlotLabel(slotLabel || 'Inserto');
+    setRightDock('browser');
   }
 
   function updateDspParam(slotId: string, paramKey: string, val: number) {
@@ -725,7 +780,7 @@ export function MixerPanel(props: MixerPanelProps) {
       id: `bus-${Date.now()}-${idx}`,
       name: `Bus ${idx}`,
       kind: 'group',
-      color: '#38bdf8',
+      color: '#70A5F5',
       volume: 80,
       pan: 0,
       muted: false,
@@ -741,9 +796,12 @@ export function MixerPanel(props: MixerPanelProps) {
   const buses = props.master.buses ?? [];
 
   return (
-    <div className="jmc-pro-mixer" data-channel-width="fixed">
+    <div className="jmc-pro-mixer signal-console-root" data-console-density={density} data-testid="signal-console">
       <nav className="jmc-fx-nav" aria-label="Herramientas de consola">
-        <span>SIGNAL MIXER · Consola Unificada ({targetLabel})</span>
+        <span className="font-mono text-[11px] text-[#A7B2C2]">
+          <strong className="text-[#52D9C7]">SIGNAL CONSOLE</strong> · Destino: {targetLabel}
+        </span>
+
         {props.onCreateInstrumentTrack && (
           <button
             type="button"
@@ -762,272 +820,294 @@ export function MixerPanel(props: MixerPanelProps) {
         >
           + Bus ({buses.length})
         </button>
-        <button type="button" aria-pressed={browserOpen} onClick={() => setBrowserOpen((v) => !v)}>
-          {browserOpen ? 'Ocultar navegador' : 'Navegador Plugins'}
+
+        <button
+          type="button"
+          data-testid="toggle-console-density"
+          aria-pressed={density === 'compact'}
+          onClick={() => setDensity((d) => (d === 'standard' ? 'compact' : 'standard'))}
+          title="Alternar ancho de canales: Estándar (96 px) / Compacto (76 px)"
+        >
+          {density === 'compact' ? 'Ancho: 76px' : 'Ancho: 96px'}
         </button>
-        <button type="button" aria-pressed={inspect} onClick={() => setInspect((v) => !v)}>
-          {inspect ? 'Ocultar inspector' : 'Inspector'}
+
+        <button
+          type="button"
+          aria-pressed={rightDock === 'browser'}
+          onClick={() => setRightDock((m) => (m === 'browser' ? 'closed' : 'browser'))}
+        >
+          {rightDock === 'browser' ? 'Ocultar Plugins' : 'Plugins'}
+        </button>
+        <button
+          type="button"
+          aria-pressed={rightDock === 'inspector'}
+          onClick={() => setRightDock((m) => (m === 'inspector' ? 'closed' : 'inspector'))}
+        >
+          {rightDock === 'inspector' ? 'Ocultar Inspector' : 'Inspector'}
         </button>
       </nav>
 
       {errorMsg && (
-        <div role="alert" className="px-3 py-1 text-[11px] bg-[#2D1215] text-[#FCA5A5] border-b border-[#7F1D1D]">
+        <div role="alert" className="px-3 py-1 text-[11px] bg-[#2D1418] text-[#EF535F] border border-[#EF535F]/40 rounded">
           {errorMsg}
         </div>
       )}
       {!errorMsg && statusMsg && (
-        <div role="status" className="px-3 py-1 text-[11px] bg-[#0D1F2D] text-[#7DD3FC] border-b border-[#1E3A5F]">
+        <div role="status" className="px-3 py-1 text-[11px] bg-[#132629] text-[#52D9C7] border border-[#52D9C7]/35 rounded">
           {statusMsg}
         </div>
       )}
 
       <div className="jmc-console-view flex items-stretch">
-        <div className="flex-1 min-w-0">
-          <LegacyMixerPanel
+        <div className="flex-1 min-w-0 flex flex-col">
+          <SignalConsoleStrips
             {...props}
+            density={density}
             catalog={catalog}
+            targetScope={targetScope}
             selectedInsertId={activeInsert?.id ?? null}
+            onSelectScope={(s) => setTargetScope(s)}
             onSelectInsert={handleSelectInsert}
             onFocusBrowser={handleFocusBrowser}
           />
         </div>
 
-        <PluginBrowserDrawer
-          open={browserOpen}
-          catalog={catalog}
-          targetLabel={targetLabel}
-          locked={props.locked}
-          onCatalogUpdated={setCatalog}
-          onInsertDsp={handleBrowserInsertDsp}
-          onInsertVst={(p, idx) => void handleBrowserInsertVst(p, idx)}
-          onClose={() => setBrowserOpen(false)}
-        />
-
-        {inspect && (
-          <aside className="atlas-mix-inspector" aria-label="Inspector contextual de canal e insertos">
-            <header>
-              <strong>Inspector · {targetLabel}</strong>
-              <button type="button" aria-label="Cerrar inspector" onClick={() => setInspect(false)}>
+        {/* Shared Contextual Right Dock (Plugins | Inspector) — Section 3 & 4 */}
+        {rightDock !== 'closed' && (
+          <div className="atlas-console-rightdock" data-testid="console-right-dock">
+            <div className="atlas-rightdock-tabs" role="tablist" aria-label="Panel contextual derecho">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightDock === 'browser'}
+                onClick={() => setRightDock('browser')}
+              >
+                Plugins
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightDock === 'inspector'}
+                onClick={() => setRightDock('inspector')}
+              >
+                Inspector
+              </button>
+              <button
+                type="button"
+                aria-label="Cerrar panel contextual derecho"
+                onClick={() => setRightDock('closed')}
+                className="atlas-rightdock-close"
+              >
                 ×
               </button>
-            </header>
+            </div>
 
-            <select
-              aria-label="Destino a inspeccionar"
-              value={targetScope}
-              onChange={(e) => {
-                setTargetScope(e.target.value);
-                setSelectedInsert(null);
-              }}
-            >
-              {props.tracks.map((t) => (
-                <option key={t.id} value={`track:${t.id}`}>
-                  {t.name}
-                </option>
-              ))}
-              <option value="master">MASTER</option>
-            </select>
-
-            {activeInsert && activeInsert.kind === 'dsp' && (
-              <section aria-label="Parámetros del inserto JMC DSP">
-                <h3>JMC DSP · {SIGNAL_DSP_CATALOG[activeInsert.dsp.type]?.label || activeInsert.dsp.type}</h3>
-                {Object.entries(activeInsert.dsp.params).map(([pk, pv]) => (
-                  <label key={pk}>
-                    <span>
-                      {pk}
-                      <output>{Number(pv).toFixed(2)}</output>
-                    </span>
-                    <input
-                      type="range"
-                      aria-label={`${pk} · ${activeInsert.dsp.type}`}
-                      min={pk.toLowerCase().includes('freq') ? 20 : pk.toLowerCase().includes('gain') || pk.toLowerCase().includes('thresh') ? -36 : 0}
-                      max={pk.toLowerCase().includes('freq') ? 20000 : pk.toLowerCase().includes('gain') ? 24 : pk.toLowerCase().includes('ratio') ? 20 : 100}
-                      step={pk.toLowerCase().includes('freq') ? 10 : 0.5}
-                      value={Number(pv)}
-                      disabled={props.locked}
-                      onChange={(e) => updateDspParam(activeInsert.id, pk, Number(e.target.value))}
-                    />
-                  </label>
-                ))}
-              </section>
+            {rightDock === 'browser' && (
+              <PluginBrowserDrawer
+                open={true}
+                catalog={catalog}
+                targetLabel={targetLabel}
+                targetSlotLabel={targetSlotLabel}
+                locked={props.locked}
+                onCatalogUpdated={setCatalog}
+                onInsertDsp={handleBrowserInsertDsp}
+                onInsertVst={(p, idx) => void handleBrowserInsertVst(p, idx)}
+                onClose={() => setRightDock('closed')}
+              />
             )}
 
-            {activeInsert && activeInsert.kind === 'vst3' && (
-              <section aria-label="Editor y parámetros VST3">
-                <h3>VST3 · {activeInsert.vst.pluginName}</h3>
-                <div className="flex gap-1 mb-2">
-                  <button
-                    type="button"
-                    disabled={props.locked}
-                    onClick={() => void openSelectedVstGui(activeInsert.vst)}
-                  >
-                    Abrir interfaz original (UI)
-                  </button>
-                </div>
-                <small style={{ display: 'block', opacity: 0.75, marginBottom: '6px' }}>
-                  Latencia PDC: {activeInsert.vst.latencySamples || 0} muestras · Controles genéricos (respaldo sincronizado):
-                </small>
-                {(vstLiveInfo?.parameters ?? []).slice(0, 12).map((p) => {
-                  const val = activeInsert.vst.parameters?.[String(p.id)] ?? p.plain;
-                  return (
-                    <label key={p.id}>
-                      <span>
-                        {p.title}
-                        <output>
-                          {Number(val).toFixed(2)} {p.units}
-                        </output>
-                      </span>
-                      <input
-                        type="range"
-                        aria-label={`${p.title} · ${activeInsert.vst.pluginName}`}
-                        min={p.units === 'dB' ? -48 : p.units === 'Hz' ? 20 : 0}
-                        max={p.units === 'dB' ? 24 : p.units === 'Hz' ? 20000 : p.units === '%' ? 100 : p.units === 'ms' ? 2000 : 1}
-                        step={p.stepCount === 1 ? 1 : p.units === 'Hz' ? 10 : 0.1}
-                        value={Number(val)}
-                        disabled={props.locked}
-                        onChange={(e) => void updateVstParam(activeInsert.vst.instanceId, String(p.id), Number(e.target.value))}
-                      />
-                    </label>
-                  );
-                })}
-              </section>
-            )}
+            {rightDock === 'inspector' && (
+              <aside className="atlas-mix-inspector" aria-label="Inspector contextual de canal e insertos">
+                <header>
+                  <strong>Inspector · {targetLabel}</strong>
+                </header>
 
-            {!isMasterTarget && channel && (
-              <>
-                <div className="atlas-mix-identity" style={{ borderLeftColor: channel.accentColor }}>
-                  <strong>{channel.name}</strong>
-                  <small>
-                    {channel.isInstrumentTrack
-                      ? 'Pista Instrumento VSTi / MIDI'
-                      : channel.audioOnly
-                      ? 'Audio / acompañamiento'
-                      : channel.videoUrl
-                      ? 'Toma disponible'
-                      : 'Sin toma'}
-                  </small>
-                </div>
-
-                <section aria-label="Ruteo y MIDI del canal">
-                  <h3>Ruteo, Bus y MIDI</h3>
-                  <label>
-                    <span>Salida (Bus)</span>
-                    <select
-                      aria-label={`Bus de salida · ${channel.name}`}
-                      value={channel.mix.busId || 'master'}
-                      disabled={props.locked}
-                      onChange={(e) => props.onUpdateTrackMix(channel.id, { busId: e.target.value })}
-                    >
-                      <option value="master">MASTER</option>
-                      {buses.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label>
-                    <span>Entrada MIDI</span>
-                    <select
-                      aria-label={`Controlador MIDI · ${channel.name}`}
-                      value={channel.mix.midiInputDeviceId || 'all'}
-                      disabled={props.locked}
-                      onChange={(e) => props.onUpdateTrackMix(channel.id, { midiInputDeviceId: e.target.value })}
-                    >
-                      <option value="none">Ninguna</option>
-                      <option value="all">Todas las entradas activas</option>
-                      {midiPorts.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} {p.connected ? '' : '(desconectado)'}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label>
-                    <span>Canal MIDI</span>
-                    <select
-                      aria-label={`Canal MIDI · ${channel.name}`}
-                      value={channel.mix.midiInputChannel ?? 0}
-                      disabled={props.locked}
-                      onChange={(e) => props.onUpdateTrackMix(channel.id, { midiInputChannel: Number(e.target.value) })}
-                    >
-                      <option value={0}>Omni (1–16)</option>
-                      {Array.from({ length: 16 }, (_, i) => i + 1).map((ch) => (
-                        <option key={ch} value={ch}>
-                          Canal {ch}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </section>
-
-                <section aria-label="Dinámica y EQ del canal">
-                  <h3>EQ, Gate y Compresión</h3>
-                  {(
-                    [
-                      { key: 'eqLow', label: 'Graves' },
-                      { key: 'eqMid', label: 'Medios' },
-                      { key: 'eqHigh', label: 'Agudos' },
-                    ] as const
-                  ).map(({ key, label }) => (
-                    <label key={key}>
-                      <span>
-                        {label}
-                        <output>{channel.mix[key]} dB</output>
-                      </span>
-                      <input
-                        type="range"
-                        aria-label={`${label} · ${channel.name}`}
-                        min={-12}
-                        max={12}
-                        step={0.5}
-                        value={channel.mix[key]}
-                        disabled={props.locked}
-                        onChange={(e) => props.onUpdateTrackMix(channel.id, { [key]: Number(e.target.value) })}
-                      />
-                    </label>
+                <select
+                  aria-label="Destino a inspeccionar"
+                  value={targetScope}
+                  onChange={(e) => {
+                    setTargetScope(e.target.value);
+                    setSelectedInsert(null);
+                  }}
+                >
+                  {props.tracks.map((t) => (
+                    <option key={t.id} value={`track:${t.id}`}>
+                      {t.name}
+                    </option>
                   ))}
-                  <label>
-                    <span>
-                      Reverb
-                      <output>{channel.mix.reverbSend}%</output>
-                    </span>
-                    <input
-                      type="range"
-                      aria-label={`Reverb · ${channel.name}`}
-                      min={0}
-                      max={100}
-                      value={channel.mix.reverbSend}
-                      disabled={props.locked}
-                      onChange={(e) => props.onUpdateTrackMix(channel.id, { reverbSend: Number(e.target.value) })}
-                    />
-                  </label>
-                  <label className="flex items-center justify-between gap-2">
-                    <span>Noise Gate + HPF 85 Hz</span>
-                    <input
-                      type="checkbox"
-                      aria-label={`Noise Gate · ${channel.name}`}
-                      checked={Boolean(channel.mix.gateEnabled)}
-                      disabled={props.locked}
-                      onChange={(e) => props.onUpdateTrackMix(channel.id, { gateEnabled: e.target.checked })}
-                    />
-                  </label>
-                  <label className="flex items-center justify-between gap-2">
-                    <span>Compresor de canal</span>
-                    <input
-                      type="checkbox"
-                      aria-label={`Compresor · ${channel.name}`}
-                      checked={Boolean(channel.mix.compEnabled)}
-                      disabled={props.locked}
-                      onChange={(e) => props.onUpdateTrackMix(channel.id, { compEnabled: e.target.checked })}
-                    />
-                  </label>
-                </section>
-              </>
+                  <option value="master">MASTER</option>
+                </select>
+
+                {activeInsert && activeInsert.kind === 'dsp' && (
+                  <section aria-label="Parámetros del inserto JMC DSP">
+                    <h3>JMC DSP · {SIGNAL_DSP_CATALOG[activeInsert.dsp.type]?.label || activeInsert.dsp.type}</h3>
+                    {Object.entries(activeInsert.dsp.params).map(([pk, pv]) => (
+                      <label key={pk}>
+                        <span>
+                          {pk}
+                          <output>{Number(pv).toFixed(2)}</output>
+                        </span>
+                        <input
+                          type="range"
+                          aria-label={`${pk} · ${activeInsert.dsp.type}`}
+                          min={pk.toLowerCase().includes('freq') ? 20 : pk.toLowerCase().includes('gain') || pk.toLowerCase().includes('thresh') ? -36 : 0}
+                          max={pk.toLowerCase().includes('freq') ? 20000 : pk.toLowerCase().includes('gain') ? 24 : pk.toLowerCase().includes('ratio') ? 20 : 100}
+                          step={pk.toLowerCase().includes('freq') ? 10 : 0.5}
+                          value={Number(pv)}
+                          disabled={props.locked}
+                          onChange={(e) => updateDspParam(activeInsert.id, pk, Number(e.target.value))}
+                        />
+                      </label>
+                    ))}
+                  </section>
+                )}
+
+                {activeInsert && activeInsert.kind === 'vst3' && (
+                  <section aria-label="Editor y parámetros VST3">
+                    <h3>VST3 · {activeInsert.vst.pluginName}</h3>
+                    <div className="flex gap-1 mb-2">
+                      <button
+                        type="button"
+                        disabled={props.locked}
+                        onClick={() => void openSelectedVstGui(activeInsert.vst)}
+                      >
+                        Abrir interfaz original (UI)
+                      </button>
+                    </div>
+                    <small style={{ display: 'block', opacity: 0.75, marginBottom: '6px' }}>
+                      Latencia PDC: {activeInsert.vst.latencySamples || 0} muestras
+                    </small>
+                    {(vstLiveInfo?.parameters ?? []).slice(0, 12).map((p) => {
+                      const val = activeInsert.vst.parameters?.[String(p.id)] ?? p.plain;
+                      return (
+                        <label key={p.id}>
+                          <span>
+                            {p.title}
+                            <output>
+                              {Number(val).toFixed(2)} {p.units}
+                            </output>
+                          </span>
+                          <input
+                            type="range"
+                            aria-label={`${p.title} · ${activeInsert.vst.pluginName}`}
+                            min={p.units === 'dB' ? -48 : p.units === 'Hz' ? 20 : 0}
+                            max={p.units === 'dB' ? 24 : p.units === 'Hz' ? 20000 : p.units === '%' ? 100 : p.units === 'ms' ? 2000 : 1}
+                            step={p.stepCount === 1 ? 1 : p.units === 'Hz' ? 10 : 0.1}
+                            value={Number(val)}
+                            disabled={props.locked}
+                            onChange={(e) => void updateVstParam(activeInsert.vst.instanceId, String(p.id), Number(e.target.value))}
+                          />
+                        </label>
+                      );
+                    })}
+                  </section>
+                )}
+
+                {!isMasterTarget && channel && (
+                  <>
+                    <div className="atlas-mix-identity" style={{ borderLeftColor: channel.accentColor }}>
+                      <strong>{channel.name}</strong>
+                      <small>
+                        {channel.isInstrumentTrack
+                          ? 'Pista Instrumento VSTi / MIDI'
+                          : channel.audioOnly
+                          ? 'Audio / acompañamiento'
+                          : channel.videoUrl
+                          ? 'Toma disponible'
+                          : 'Canal de grabación'}
+                      </small>
+                    </div>
+
+                    <section aria-label="Ruteo y MIDI del canal">
+                      <h3>Ruteo, Bus y MIDI</h3>
+                      <label>
+                        <span>Entrada MIDI</span>
+                        <select
+                          aria-label={`Controlador MIDI · ${channel.name}`}
+                          value={channel.mix.midiInputDeviceId || 'all'}
+                          disabled={props.locked}
+                          onChange={(e) => props.onUpdateTrackMix(channel.id, { midiInputDeviceId: e.target.value })}
+                        >
+                          <option value="none">Ninguna</option>
+                          <option value="all">Todas las entradas activas</option>
+                          {midiPorts.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} {p.connected ? '' : '(desconectado)'}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label>
+                        <span>Canal MIDI</span>
+                        <select
+                          aria-label={`Canal MIDI · ${channel.name}`}
+                          value={channel.mix.midiInputChannel ?? 0}
+                          disabled={props.locked}
+                          onChange={(e) => props.onUpdateTrackMix(channel.id, { midiInputChannel: Number(e.target.value) })}
+                        >
+                          <option value={0}>Omni (1–16)</option>
+                          {Array.from({ length: 16 }, (_, i) => i + 1).map((ch) => (
+                            <option key={ch} value={ch}>
+                              Canal {ch}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </section>
+
+                    <section aria-label="Dinámica y EQ del canal">
+                      <h3>EQ, Gate y Compresión</h3>
+                      {(
+                        [
+                          { key: 'eqLow', label: 'Graves' },
+                          { key: 'eqMid', label: 'Medios' },
+                          { key: 'eqHigh', label: 'Agudos' },
+                        ] as const
+                      ).map(({ key, label }) => (
+                        <label key={key}>
+                          <span>
+                            {label}
+                            <output>{channel.mix[key]} dB</output>
+                          </span>
+                          <input
+                            type="range"
+                            aria-label={`${label} · ${channel.name}`}
+                            min={-12}
+                            max={12}
+                            step={0.5}
+                            value={channel.mix[key]}
+                            disabled={props.locked}
+                            onChange={(e) => props.onUpdateTrackMix(channel.id, { [key]: Number(e.target.value) })}
+                          />
+                        </label>
+                      ))}
+                      <label className="flex items-center justify-between gap-2">
+                        <span>Noise Gate + HPF 85 Hz</span>
+                        <input
+                          type="checkbox"
+                          aria-label={`Noise Gate · ${channel.name}`}
+                          checked={Boolean(channel.mix.gateEnabled)}
+                          disabled={props.locked}
+                          onChange={(e) => props.onUpdateTrackMix(channel.id, { gateEnabled: e.target.checked })}
+                        />
+                      </label>
+                      <label className="flex items-center justify-between gap-2">
+                        <span>Compresor de canal</span>
+                        <input
+                          type="checkbox"
+                          aria-label={`Compresor · ${channel.name}`}
+                          checked={Boolean(channel.mix.compEnabled)}
+                          disabled={props.locked}
+                          onChange={(e) => props.onUpdateTrackMix(channel.id, { compEnabled: e.target.checked })}
+                        />
+                      </label>
+                    </section>
+                  </>
+                )}
+              </aside>
             )}
-          </aside>
+          </div>
         )}
       </div>
     </div>

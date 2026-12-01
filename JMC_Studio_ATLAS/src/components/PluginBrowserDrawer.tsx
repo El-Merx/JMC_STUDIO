@@ -21,6 +21,8 @@ interface PluginBrowserDrawerProps {
   open: boolean;
   catalog: VstCatalogResponse | null;
   targetLabel: string;
+  targetSlotLabel?: string;
+  embedded?: boolean;
   locked?: boolean;
   onCatalogUpdated: (cat: VstCatalogResponse) => void;
   onInsertDsp: (type: SignalDspProcessorType) => void;
@@ -29,18 +31,32 @@ interface PluginBrowserDrawerProps {
 }
 
 const DSP_LIST = Object.values(SIGNAL_DSP_CATALOG);
+const RECENTS_KEY = 'jmc.atlas.pluginRecents.v350';
+
+function loadRecents(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENTS_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
 
 export function PluginBrowserDrawer({
   open,
   catalog,
   targetLabel,
+  targetSlotLabel,
+  embedded = false,
   locked,
   onCatalogUpdated,
   onInsertDsp,
   onInsertVst,
   onClose,
 }: PluginBrowserDrawerProps) {
-  const [tab, setTab] = useState<'all' | 'fx' | 'vsti' | 'dsp' | 'fav' | 'diag'>('all');
+  const [tab, setTab] = useState<'all' | 'fx' | 'vsti' | 'dsp' | 'fav' | 'recent' | 'diag'>('all');
+  const [vendorFilter, setVendorFilter] = useState<string>('all');
+  const [recents, setRecents] = useState<string[]>(loadRecents);
   const [search, setSearch] = useState('');
   const [newFolder, setNewFolder] = useState('');
   const [busy, setBusy] = useState(false);
@@ -48,6 +64,14 @@ export function PluginBrowserDrawer({
   const [err, setErr] = useState('');
 
   if (!open) return null;
+
+  const pushRecent = (key: string) => {
+    setRecents((prev) => {
+      const next = [key, ...prev.filter((k) => k !== key)].slice(0, 16);
+      try { localStorage.setItem(RECENTS_KEY, JSON.stringify(next)); } catch {}
+      return next;
+    });
+  };
 
   const favorites = new Set(catalog?.favorites ?? []);
   const entries = catalog?.catalog ?? [];
@@ -120,34 +144,49 @@ export function PluginBrowserDrawer({
       uid: `${c.cid || c.name}::x64`,
     }))
   );
+  const vendors = Array.from(new Set(usableClasses.map((c) => (c.vendor || 'Sin fabricante').trim()))).sort();
   const filteredVst = usableClasses.filter((c) => {
     if (tab === 'fx' && c.instrument) return false;
     if (tab === 'vsti' && !c.instrument) return false;
     if (tab === 'dsp' || tab === 'diag') return false;
     if (tab === 'fav' && !favorites.has(c.uid)) return false;
+    if (tab === 'recent' && !recents.includes(c.uid)) return false;
+    if (vendorFilter !== 'all' && (c.vendor || 'Sin fabricante').trim() !== vendorFilter) return false;
     return !q || c.name.toLowerCase().includes(q) || (c.vendor || '').toLowerCase().includes(q);
   });
   const filteredDsp =
-    tab === 'all' || tab === 'dsp' || tab === 'fx'
-      ? DSP_LIST.filter((d) => !q || d.label.toLowerCase().includes(q) || d.category.toLowerCase().includes(q))
+    tab === 'all' || tab === 'dsp' || tab === 'fx' || tab === 'recent'
+      ? DSP_LIST.filter((d) => {
+          if (tab === 'recent' && !recents.includes(`dsp:${d.type}`)) return false;
+          if (vendorFilter !== 'all' && vendorFilter !== 'JMC DSP') return false;
+          return !q || d.label.toLowerCase().includes(q) || d.category.toLowerCase().includes(q);
+        })
       : [];
   const diagEntries = entries.filter((e) => e.status !== 'usable');
 
   return (
     <aside
       aria-label="Navegador de plugins y catálogo VST3"
-      className="w-[310px] shrink-0 border-l border-[#2A2F3A] bg-[#0F1117] p-2.5 flex flex-col gap-2 text-[11px] text-[#E4E4E7] overflow-y-auto max-h-[560px]"
+      className={
+        embedded
+          ? 'w-full bg-[#161A21] p-3 flex flex-col gap-2.5 text-[11px] text-[#EDF1F7]'
+          : 'atlas-plugin-browser flex-1 min-h-0 bg-[#161A21] p-2.5 flex flex-col gap-2 text-[11px] text-[#EDF1F7] overflow-y-auto'
+      }
     >
-      <header className="flex items-center justify-between border-b border-[#222630] pb-1.5">
-        <div>
-          <strong className="font-display text-xs uppercase text-white">Navegador de Plugins</strong>
-          <div className="text-[10px] text-[#9CA3AF]">Destino: {targetLabel}</div>
+      <header className="flex items-center justify-between border-b border-[#303742] pb-1.5">
+        <div className="min-w-0">
+          <strong className="font-display text-xs uppercase tracking-wider text-[#EDF1F7]">Navegador de Plugins</strong>
+          <div className="text-[10px] text-[#52D9C7] font-mono truncate">
+            Destino: {targetLabel}{targetSlotLabel ? ` · ${targetSlotLabel}` : ''}
+          </div>
         </div>
-        <button type="button" onClick={onClose} aria-label="Cerrar navegador de plugins" className="px-1.5 py-0.5 rounded bg-[#1B1F29] hover:text-white">×</button>
+        {!embedded && (
+          <button type="button" onClick={onClose} aria-label="Cerrar navegador de plugins" className="px-1.5 py-0.5 rounded bg-[#242B35] hover:bg-[#2B3440] text-[#A7B2C2] hover:text-white">×</button>
+        )}
       </header>
 
       {/* Folder & Scan controls */}
-      <div className="space-y-1.5 p-1.5 rounded bg-[#0A0C10] border border-[#222630]">
+      <div className="space-y-1.5 p-2 rounded bg-[#101319] border border-[#303742]">
         <div className="flex gap-1">
           <input
             type="text"
@@ -156,60 +195,75 @@ export function PluginBrowserDrawer({
             value={newFolder}
             disabled={busy}
             onChange={(e) => setNewFolder(e.target.value)}
-            className="flex-1 min-w-0 px-1.5 py-1 rounded bg-[#14171F] border border-[#2E3442] text-[10px] text-white"
+            className="flex-1 min-w-0 px-1.5 py-1 rounded bg-[#1C212A] border border-[#303742] text-[10px] text-[#EDF1F7]"
           />
-          <button type="button" disabled={busy || !newFolder.trim()} onClick={() => void handleAddFolder()} className="px-2 py-1 rounded bg-[#1E222B] hover:bg-jmc-accent hover:text-black font-bold">
+          <button type="button" disabled={busy || !newFolder.trim()} onClick={() => void handleAddFolder()} className="px-2 py-1 rounded bg-[#242B35] hover:bg-[#52D9C7] hover:text-[#101319] font-bold">
             + Ruta
           </button>
         </div>
         <div className="flex flex-wrap gap-1">
-          <button type="button" disabled={busy} onClick={() => void handleScan(false)} className="px-2 py-0.5 rounded bg-jmc-accent text-black font-bold">
+          <button type="button" disabled={busy} onClick={() => void handleScan(false)} className="px-2 py-0.5 rounded bg-[#52D9C7] text-[#101319] font-bold">
             {busy ? 'Escaneando…' : 'Escanear'}
           </button>
-          <button type="button" disabled={busy} onClick={() => void handleScan(true)} className="px-2 py-0.5 rounded bg-[#1E222B] border border-[#303540]">
+          <button type="button" disabled={busy} onClick={() => void handleScan(true)} className="px-2 py-0.5 rounded bg-[#242B35] border border-[#303742]">
             Completo
           </button>
           {busy && (
-            <button type="button" onClick={() => void cancelVst3Scan()} className="px-2 py-0.5 rounded bg-[#3B181C] text-[#FCA5A5]">
+            <button type="button" onClick={() => void cancelVst3Scan()} className="px-2 py-0.5 rounded bg-[#3B181C] text-[#EF535F]">
               Cancelar
             </button>
           )}
-          <button type="button" onClick={() => void handleExportReport()} className="px-2 py-0.5 rounded bg-[#1E222B] border border-[#303540]">
+          <button type="button" onClick={() => void handleExportReport()} className="px-2 py-0.5 rounded bg-[#242B35] border border-[#303742]">
             Informe JSON
           </button>
         </div>
         {(catalog?.customRoots ?? []).length > 0 && (
-          <div className="space-y-0.5 pt-1 border-t border-[#222630]">
+          <div className="space-y-0.5 pt-1 border-t border-[#303742]">
             {(catalog?.customRoots ?? []).map((r) => (
-              <div key={r} className="flex items-center justify-between gap-1 text-[9px] text-[#9CA3AF]">
-                <span className="truncate" title={r}>{r}</span>
-                <button type="button" disabled={busy} onClick={() => void handleRemoveFolder(r)} className="text-[#F87171]">Quitar</button>
+              <div key={r} className="flex items-center justify-between gap-1 text-[9px] text-[#A7B2C2]">
+                <span className="truncate font-mono" title={r}>{r}</span>
+                <button type="button" disabled={busy} onClick={() => void handleRemoveFolder(r)} className="text-[#EF535F]">Quitar</button>
               </div>
             ))}
           </div>
         )}
         {summary && (
-          <div className="text-[9px] text-[#9CA3AF] flex flex-wrap gap-2 pt-0.5">
+          <div className="text-[9px] font-mono text-[#A7B2C2] flex flex-wrap gap-2 pt-0.5">
             <span>Módulos: <b>{summary.foundModules}</b></span>
-            <span className="text-[#84CC16]">OK: <b>{summary.usableModules}</b> ({summary.usableClasses} clases)</span>
-            {summary.rejectedModules > 0 && <span className="text-[#F87171]">Rech: <b>{summary.rejectedModules}</b></span>}
-            {summary.unsupportedModules > 0 && <span className="text-[#FBBF24]">VST2/DLL: <b>{summary.unsupportedModules}</b></span>}
+            <span className="text-[#63C68C]">OK: <b>{summary.usableModules}</b> ({summary.usableClasses} clases)</span>
+            {summary.rejectedModules > 0 && <span className="text-[#EF535F]">Rech: <b>{summary.rejectedModules}</b></span>}
+            {summary.unsupportedModules > 0 && <span className="text-[#E9B75B]">VST2/DLL: <b>{summary.unsupportedModules}</b></span>}
           </div>
         )}
       </div>
 
-      {msg && <p role="status" className="text-[10px] text-[#38BDF8]">{msg}</p>}
-      {err && <p role="alert" className="text-[10px] text-[#F87171]">{err}</p>}
+      {msg && <p role="status" className="text-[10px] text-[#52D9C7]">{msg}</p>}
+      {err && <p role="alert" className="text-[10px] text-[#EF535F]">{err}</p>}
 
-      {/* Category tabs + search */}
-      <input
-        type="text"
-        aria-label="Filtrar catálogo de plugins"
-        placeholder="Buscar por nombre o fabricante…"
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        className="w-full px-2 py-1 rounded bg-[#0A0C10] border border-[#2B303B] text-[11px] text-white"
-      />
+      {/* Search + Vendor Filter */}
+      <div className="flex gap-1">
+        <input
+          type="text"
+          aria-label="Filtrar catálogo de plugins"
+          placeholder="Buscar por nombre o fabricante…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="flex-1 min-w-0 px-2 py-1 rounded bg-[#101319] border border-[#303742] text-[11px] text-[#EDF1F7]"
+        />
+        <select
+          aria-label="Filtrar por fabricante"
+          value={vendorFilter}
+          onChange={(e) => setVendorFilter(e.target.value)}
+          className="w-24 px-1 py-1 rounded bg-[#101319] border border-[#303742] text-[10px] text-[#A7B2C2]"
+        >
+          <option value="all">Fabricante</option>
+          <option value="JMC DSP">JMC DSP</option>
+          {vendors.map((v) => (
+            <option key={v} value={v}>{v}</option>
+          ))}
+        </select>
+      </div>
+
       <div className="flex flex-wrap gap-1">
         {([
           ['all', 'Todos'],
@@ -217,6 +271,7 @@ export function PluginBrowserDrawer({
           ['vsti', 'VSTi'],
           ['dsp', 'JMC DSP'],
           ['fav', '★'],
+          ['recent', 'Recientes'],
           ['diag', `Diagnóstico (${diagEntries.length})`],
         ] as const).map(([id, label]) => (
           <button
@@ -225,7 +280,7 @@ export function PluginBrowserDrawer({
             aria-pressed={tab === id}
             onClick={() => setTab(id)}
             className={`px-1.5 py-0.5 rounded text-[10px] border ${
-              tab === id ? 'bg-jmc-accent text-black font-bold border-jmc-accent' : 'bg-[#161922] border-[#2B303B]'
+              tab === id ? 'bg-[#52D9C7] text-[#101319] font-bold border-[#52D9C7]' : 'bg-[#1C212A] border-[#303742] text-[#A7B2C2]'
             }`}
           >
             {label}
@@ -237,7 +292,7 @@ export function PluginBrowserDrawer({
       <div className="space-y-1 flex-1 overflow-y-auto">
         {tab === 'diag' ? (
           diagEntries.length === 0 ? (
-            <p className="text-[10px] text-[#9CA3AF]">Sin módulos rechazados ni formatos incompatibles.</p>
+            <p className="text-[10px] text-[#A7B2C2]">Sin módulos rechazados ni formatos incompatibles.</p>
           ) : (
             diagEntries.map((m) => (
               <div key={m.path} className="p-1.5 rounded bg-[#14161D] border border-[#2E2528] space-y-0.5">
@@ -280,31 +335,41 @@ export function PluginBrowserDrawer({
                   >
                     ★
                   </button>
-                  <button
-                    type="button"
-                    disabled={locked}
-                    onClick={() => onInsertVst(v.path, v.index)}
-                    className="px-1.5 py-0.5 rounded bg-[#7C3AED] hover:bg-[#8B5CF6] text-white text-[10px] font-bold"
-                  >
-                    +
-                  </button>
+                  {!embedded && (
+                    <button
+                      type="button"
+                      disabled={locked}
+                      onClick={() => {
+                        pushRecent(v.uid);
+                        onInsertVst(v.path, v.index);
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-[#AB91E8] hover:bg-[#C0A8F5] text-[#101319] text-[10px] font-bold"
+                    >
+                      +
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
             {filteredDsp.map((d) => (
-              <div key={d.type} className="flex items-center justify-between gap-1 px-1.5 py-1 rounded bg-[#101A22] border border-[#1E3A4C]">
+              <div key={d.type} className="flex items-center justify-between gap-1 px-1.5 py-1 rounded bg-[#161A21] border border-[#303742]">
                 <div className="min-w-0">
-                  <div className="font-semibold truncate text-[#E0F2FE]">{d.label}</div>
-                  <div className="text-[9px] text-[#9CA3AF]">{d.category} · JMC DSP</div>
+                  <div className="font-semibold truncate text-[#EDF1F7]">{d.label}</div>
+                  <div className="text-[9px] text-[#A7B2C2]">{d.category} · JMC DSP</div>
                 </div>
-                <button
-                  type="button"
-                  disabled={locked}
-                  onClick={() => onInsertDsp(d.type)}
-                  className="px-1.5 py-0.5 rounded bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-[10px] font-bold"
-                >
-                  +
-                </button>
+                {!embedded && (
+                  <button
+                    type="button"
+                    disabled={locked}
+                    onClick={() => {
+                      pushRecent(`dsp:${d.type}`);
+                      onInsertDsp(d.type);
+                    }}
+                    className="px-1.5 py-0.5 rounded bg-[#52D9C7] hover:bg-[#74E6D6] text-[#101319] text-[10px] font-bold"
+                  >
+                    +
+                  </button>
+                )}
               </div>
             ))}
           </>

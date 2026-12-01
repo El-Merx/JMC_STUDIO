@@ -55,16 +55,18 @@ export function splitInsertsToLegacy(items: ChannelInsertItem[]): {
 interface ChannelInsertRackProps {
   scopeKey: string; // e.g. 'track:0', 'bus:b1', 'master'
   scopeLabel: string;
+  isInstrumentTrack?: boolean;
   mix: {
     inserts?: ChannelInsertItem[];
     dspChain?: SignalDspSlot[];
     vstInserts?: VstPluginSlot[];
+    vstiInstrument?: VstPluginSlot | null;
   };
   scannedVst: ScannedVstPlugin[];
   locked?: boolean;
   selectedInsertId?: string | null;
   onSelectInsert?: (scopeKey: string, item: ChannelInsertItem) => void;
-  onFocusBrowser?: (scopeKey: string) => void;
+  onFocusBrowser?: (scopeKey: string, slotLabel?: string) => void;
   onChange: (patch: Partial<ChannelMixSettings>) => void;
 }
 
@@ -73,6 +75,7 @@ const DSP_LIST = Object.values(SIGNAL_DSP_CATALOG);
 export function ChannelInsertRack({
   scopeKey,
   scopeLabel,
+  isInstrumentTrack = false,
   mix,
   scannedVst,
   locked,
@@ -214,13 +217,36 @@ export function ChannelInsertRack({
       .map((c) => ({ path: p.path, ...c }))
   );
 
+  const foundVsti = items.find(
+    (it): it is Extract<ChannelInsertItem, { kind: 'vst3' }> => it.kind === 'vst3' && Boolean(it.vst.isInstrument)
+  );
+  const vstiSlot = mix.vstiInstrument ?? foundVsti?.vst ?? null;
+
   return (
     <div
-      className="jmc-channel-inserts mb-1.5 rounded bg-[#0A0C10] border border-[#222630] p-1"
+      className="jmc-channel-inserts rounded bg-[#101319] border border-[#303742] p-1"
       aria-label={`Insertos de ${scopeLabel}`}
     >
-      <div className="flex items-center justify-between mb-1">
-        <span className="text-[9px] font-display uppercase tracking-wider text-[#9CA3AF]">
+      {isInstrumentTrack && (
+        <div className="mb-1 pb-1 border-b border-[#303742]">
+          <button
+            type="button"
+            disabled={locked || busy}
+            onClick={() => onFocusBrowser?.(scopeKey, 'Instrumento VSTi')}
+            title={vstiSlot ? `Instrumento VSTi: ${vstiSlot.pluginName} · Clic para cambiar` : 'Asignar instrumento virtual VSTi'}
+            className={`w-full px-1 py-0.5 rounded text-[9px] font-semibold truncate border text-left flex items-center justify-between gap-1 ${
+              vstiSlot
+                ? 'bg-[#2A203E] border-[#AB91E8]/70 text-[#EDF1F7]'
+                : 'bg-[#161A21] border-dashed border-[#AB91E8]/50 text-[#AB91E8]'
+            }`}
+          >
+            <span className="truncate">{vstiSlot ? `🎹 ${vstiSlot.pluginName}` : '+ VSTi'}</span>
+          </button>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between mb-1 gap-0.5">
+        <span className="text-[8px] font-mono uppercase tracking-wider text-[#A7B2C2] truncate">
           Insertos ({items.length})
         </span>
         <button
@@ -229,20 +255,20 @@ export function ChannelInsertRack({
           aria-label={`Añadir inserto en ${scopeLabel}`}
           title="Añadir efecto JMC DSP o VST3 / VSTi en este canal"
           onClick={() => {
-            if (onFocusBrowser) onFocusBrowser(scopeKey);
+            if (onFocusBrowser) onFocusBrowser(scopeKey, `Inserto ${items.length + 1}`);
             else setPickerOpen((v) => !v);
           }}
-          className="px-1.5 h-4 text-[10px] font-bold rounded bg-[#1E222B] hover:bg-jmc-accent hover:text-[#090A0C] text-[#E4E4E7] border border-[#303540]"
+          className="px-1 h-4 text-[10px] font-bold rounded bg-[#242B35] hover:bg-[#52D9C7] hover:text-[#101319] text-[#EDF1F7] border border-[#303742] shrink-0"
         >
           +
         </button>
       </div>
 
-      {err && <p role="alert" className="text-[9px] text-[#F87171] mb-1 leading-tight break-words" title={err}>{err}</p>}
-      {!err && notice && <p role="status" className="text-[9px] text-[#38BDF8] mb-1 truncate" title={notice}>{notice}</p>}
+      {err && <p role="alert" className="text-[8px] text-[#EF535F] mb-1 leading-tight break-words" title={err}>{err}</p>}
+      {!err && notice && <p role="status" className="text-[8px] text-[#52D9C7] mb-1 truncate" title={notice}>{notice}</p>}
 
       {items.length > 0 && (
-        <ul className="space-y-0.5 mb-1 max-h-[108px] overflow-y-auto pr-0.5">
+        <ul className="space-y-0.5 mb-0.5 max-h-[84px] overflow-y-auto">
           {items.map((it, idx) => {
             const active = it.kind === 'dsp' ? it.dsp.enabled : it.vst.enabled && !it.vst.bypassed;
             const label = it.kind === 'dsp' ? SIGNAL_DSP_CATALOG[it.dsp.type]?.label || it.dsp.type : it.vst.pluginName;
@@ -252,16 +278,16 @@ export function ChannelInsertRack({
             return (
               <li
                 key={it.id}
-                className={`flex items-center justify-between gap-0.5 px-1 py-0.5 rounded text-[9px] border ${
-                  selected ? 'ring-1 ring-jmc-accent ' : ''
+                className={`flex items-center justify-between gap-0.5 px-1 py-0.5 rounded text-[8px] border ${
+                  selected ? 'ring-1 ring-[#52D9C7] ' : ''
                 }${
                   active
                     ? isInst
-                      ? 'bg-[#2B1638] border-[#C084FC]/60 text-[#F3E8FF]'
+                      ? 'bg-[#2A203E] border-[#AB91E8]/60 text-[#EDF1F7]'
                       : it.kind === 'vst3'
-                      ? 'bg-[#1D162C] border-[#7C3AED]/50 text-[#EDE9FE]'
-                      : 'bg-[#111E26] border-[#0EA5E9]/45 text-[#E0F2FE]'
-                    : 'bg-[#14161B] border-[#262932] text-[#71717A] line-through'
+                      ? 'bg-[#201D33] border-[#AB91E8]/45 text-[#EDF1F7]'
+                      : 'bg-[#16272B] border-[#52D9C7]/45 text-[#EDF1F7]'
+                    : 'bg-[#161A21] border-[#303742] text-[#788596] line-through'
                 }`}
               >
                 <button
@@ -276,7 +302,7 @@ export function ChannelInsertRack({
                   }
                   className="truncate text-left flex-1 min-w-0"
                 >
-                  {isInst ? '🎹 ' : ''}{label}
+                  {label}
                 </button>
                 <div className="flex items-center gap-0.5 shrink-0">
                   <button
@@ -286,8 +312,8 @@ export function ChannelInsertRack({
                     aria-label={`Bypass ${label}`}
                     title={active ? `Desactivar (Bypass) ${label}` : `Activar ${label}`}
                     onClick={() => void toggleBypass(idx)}
-                    className={`px-0.5 text-[8px] font-bold rounded ${
-                      active ? 'text-[#84CC16] hover:text-white' : 'text-[#F59E0B] bg-[#292110]'
+                    className={`text-[8px] font-bold ${
+                      active ? 'text-[#63C68C] hover:text-white' : 'text-[#E9B75B]'
                     }`}
                   >
                     B
@@ -299,14 +325,14 @@ export function ChannelInsertRack({
                       aria-label={`Abrir editor nativo ${label}`}
                       title="Abrir/enfocar interfaz original del fabricante (IPlugView)"
                       onClick={() => void handleOpenGui(it)}
-                      className="px-0.5 text-[8px] text-[#C4B5FD] hover:text-white"
+                      className="text-[8px] text-[#AB91E8] hover:text-white"
                     >
                       {isGuiBusy ? '…' : 'UI'}
                     </button>
                   )}
-                  <button type="button" disabled={locked || idx === 0} onClick={() => moveItem(idx, -1)} title="Subir orden" className="text-[8px] opacity-75 hover:opacity-100">▲</button>
-                  <button type="button" disabled={locked || idx === items.length - 1} onClick={() => moveItem(idx, 1)} title="Bajar orden" className="text-[8px] opacity-75 hover:opacity-100">▼</button>
-                  <button type="button" disabled={locked} onClick={() => void removeItem(idx)} title="Quitar inserto" className="text-[9px] text-[#F87171] hover:text-white">×</button>
+                  <button type="button" disabled={locked || idx === 0} onClick={() => moveItem(idx, -1)} title="Subir orden" className="text-[7px] opacity-70 hover:opacity-100">▲</button>
+                  <button type="button" disabled={locked || idx === items.length - 1} onClick={() => moveItem(idx, 1)} title="Bajar orden" className="text-[7px] opacity-70 hover:opacity-100">▼</button>
+                  <button type="button" disabled={locked} onClick={() => void removeItem(idx)} title="Quitar inserto" className="text-[8px] text-[#EF535F] hover:text-white">×</button>
                 </div>
               </li>
             );

@@ -128,8 +128,13 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
  });
  const apply=(section:boolean)=>{const t=Number(start),v=Number(tempo);if(!tempoTrack||start.trim()===''||!Number.isFinite(t)||t<0||t>=tempoTrack.durationSec||!Number.isFinite(v)||v<40||v>240){setMessage('Usa un punto dentro de la canción y un BPM entre 40 y 240.');return;}onGrid(t,v,section);setMessage('Cuadrícula actualizada en esta sesión.');};
  return <section className="jmc-reference jmc-smart-workspace" aria-labelledby="ref-heading" aria-busy={busy}>
-  <header><div><small>JMC STUDIO · WORKSPACE</small><h2 id="ref-heading">Smart Session</h2></div><button type="button" disabled={busy} onClick={onClose} aria-label="Volver a grabación">Volver a grabación</button></header>
-  <div className="atlas-smart-steps" aria-label="Etapas de Smart Session"><div data-current={!tempoTrack&&!backing.length&&!busy}><b>01</b><span>Importar<small>Canción, MIDI o stems</small></span></div><div data-current={busy}><b>02</b><span>Procesar<small>{busy?'Proceso activo':'Tempo y estructura'}</small></span></div><div data-current={!busy&&(!!tempoTrack||backing.length>0)}><b>03</b><span>Preparar<small>Canales independientes</small></span></div></div>
+  <header><div><small>JMC STUDIO · ATLAS PRECISION WORKSPACE</small><h2 id="ref-heading">Smart Session</h2></div><button type="button" disabled={busy} onClick={onClose} aria-label="Volver a grabación">Volver a grabación</button></header>
+  <div className="atlas-smart-steps atlas-smart-steps-4" data-testid="smart-session-steps" aria-label="Etapas de Smart Session">
+   <div data-current={!parsedMidi&&!tempoTrack&&!backing.length&&!busy}><b>01</b><span>Importar<small>Canción, MIDI o stems</small></span></div>
+   <div data-current={busy}><b>02</b><span>Analizar<small>{busy?'Proceso activo':'BPM, pulsos y estructura'}</small></span></div>
+   <div data-current={!busy&&(Boolean(parsedMidi)||Boolean(tempoTrack&&backing.length===0))}><b>03</b><span>Revisar<small>Mapa de tempo y pistas</small></span></div>
+   <div data-current={!busy&&!parsedMidi&&backing.length>0}><b>04</b><span>Integrar<small>Pistas independientes</small></span></div>
+  </div>
   <p>El acompañamiento vive en el mezclador; no ocupa cámaras. Cámaras libres en la cuadrícula: {free}. Canales de acompañamiento: {backing.length}.</p>
   {musicCancelable&&<button type="button" onClick={()=>void cancelCurrentMusicRequest().then(()=>setMessage('Cancelando cálculo musical…')).catch(e=>setMessage(String(e.message||e)))}>Cancelar cálculo MIDI / tempo</button>}
   {cancelUrl&&<button type="button" onClick={()=>void request(cancelUrl,{method:"DELETE"}).then(()=>setMessage("Cancelando…")).catch(e=>setMessage(String(e.message||e)))}>Cancelar separación</button>}
