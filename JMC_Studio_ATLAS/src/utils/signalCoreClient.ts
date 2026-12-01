@@ -56,6 +56,15 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const getSignalDevices = () => jsonFetch<SignalDevicesResponse>('/api/signal/devices');
+export interface NativeWorkspaceStatus {
+  state: 'closed'|'opening'|'active'|'closing';
+  enabled: boolean;
+  profile: {backend:string;sampleRate:number;blockFrames:number;inputChannels:number;outputChannels:number;inputLatencyFrames:number;outputLatencyFrames:number}|null;
+  owner: {kind:string;id:string;since:number}|null;
+  recording: boolean;
+  lastError: string;
+}
+export const getNativeWorkspaceStatus = () => jsonFetch<NativeWorkspaceStatus>('/api/live/native-workspace');
 
 /** UI channels are 1-based; SIGNAL CORE and WAV channel IDs are 0-based. */
 export function toNativeChannelIndices(channels: readonly number[]): number[] {
