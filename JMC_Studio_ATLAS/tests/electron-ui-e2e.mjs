@@ -165,7 +165,7 @@ try {
     mobile: false,
   });
 
-  // 1. Verify Home screen + ATLAS 3.5.0 Precision Shell (36px Title Bar, 52px Transport, 56px/184px Sidebar, 28px Status Bar)
+  // 1. Verify Home screen + ATLAS 3.5.2 Flagship Glass Shell (Unified 56px Topbar, 7-workspace pill nav, full-width workspace, 28px Status Bar)
   const homeInfo = await waitUntil(
     cdp,
     `(() => {
@@ -174,13 +174,12 @@ try {
       const home = document.querySelector('.atlas-home');
       const titleBar = document.querySelector('[data-testid="atlas-title-bar"]');
       const transport = document.querySelector('[data-testid="atlas-transport-bar"]');
-      const sidebar = document.querySelector('[data-testid="atlas-sidebar"]');
+      const topNav = document.querySelector('[data-testid="atlas-top-nav"]');
       const statusBar = document.querySelector('[data-testid="atlas-status-bar"]');
-      if (!h1 || !shell || !home || !titleBar || !transport || !sidebar || !statusBar) return null;
+      if (!h1 || !shell || !home || !titleBar || !transport || !topNav || !statusBar) return null;
       const rect = home.getBoundingClientRect();
       const tbr = titleBar.getBoundingClientRect();
       const trr = transport.getBoundingClientRect();
-      const sbr = sidebar.getBoundingClientRect();
       const sr = shell.getBoundingClientRect();
       const str = statusBar.getBoundingClientRect();
       return {
@@ -190,7 +189,8 @@ try {
         viewportH: window.innerHeight,
         titleBarH: Math.round(tbr.height),
         transportH: Math.round(trr.height),
-        sidebarW: Math.round(sbr.width),
+        topNavCount: topNav.querySelectorAll('button').length,
+        hasPermanentSidebar: Boolean(document.querySelector('[data-testid="atlas-sidebar"]')),
         statusBarH: Math.round(str.height),
         shellLeft: Math.round(sr.left),
         shellRight: Math.round(sr.right),
@@ -200,41 +200,30 @@ try {
         dockOpen: Boolean(document.querySelector('[data-testid="atlas-bottom-dock"]')),
       };
     })()`,
-    'Home screen & ATLAS 3.5.0 Precision Shell'
+    'Home screen & ATLAS 3.5.2 Flagship Glass Unified Shell'
   );
   if (
     homeInfo.browserOpen ||
     homeInfo.inspectorOpen ||
     homeInfo.dockOpen ||
+    homeInfo.hasPermanentSidebar ||
+    homeInfo.topNavCount !== 7 ||
     homeInfo.homeHeight < 300 ||
-    Math.abs(homeInfo.titleBarH - 36) > 2 ||
-    Math.abs(homeInfo.transportH - 52) > 2 ||
+    homeInfo.titleBarH < 48 ||
+    homeInfo.titleBarH > 110 ||
     Math.abs(homeInfo.statusBarH - 28) > 2 ||
-    (Math.abs(homeInfo.sidebarW - 56) > 2 && Math.abs(homeInfo.sidebarW - 184) > 2) ||
-    Math.abs(homeInfo.shellLeft - homeInfo.sidebarW) > 2
+    homeInfo.shellLeft > 2
   ) {
-    throw new Error('3.5.2 Precision Shell geometry regression detected: ' + JSON.stringify(homeInfo));
+    throw new Error('3.5.2 Flagship Glass Shell geometry regression detected: ' + JSON.stringify(homeInfo));
   }
-  recordStep('home_render_precision_351', homeInfo);
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  recordStep('home_render_flagship_352', homeInfo);
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
-  // Test collapsible sidebar toggle (56px <-> 184px)
-  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-sidebar"]')?.click(); true;`);
-  const sidebarToggledW = await waitUntil(
-    cdp,
-    `(() => {
-      const w = Math.round(document.querySelector('[data-testid="atlas-sidebar"]').getBoundingClientRect().width);
-      return w !== ${homeInfo.sidebarW} ? w : null;
-    })()`,
-    'Sidebar width toggle 56px <-> 184px'
-  );
-  if (Math.abs(sidebarToggledW - 184) > 2 && Math.abs(sidebarToggledW - 56) > 2) {
-    throw new Error('Unexpected sidebar toggled width: ' + sidebarToggledW);
-  }
-  if (sidebarToggledW === 184) {
-    fs.writeFileSync(path.join(evidenceDir, 'e2e-351-home-expanded-sidebar.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
-    await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-sidebar"]')?.click(); true;`);
-  }
+  // Verify Flagship Glass theme cycle (Obsidian Mint -> AI Violet -> Studio Gold -> Obsidian Mint)
+  await cdp.eval(`document.querySelector('[data-testid="cycle-flagship-theme"]')?.click(); true;`);
+  const cycledTheme = await waitUntil(cdp, `document.querySelector('.jmc-app')?.getAttribute('data-theme') === 'flagship-violet' ? 'flagship-violet' : null`, 'Flagship AI Violet theme switch');
+  await cdp.eval(`document.querySelector('[data-testid="cycle-flagship-theme"]')?.click(); document.querySelector('[data-testid="cycle-flagship-theme"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('.jmc-app')?.getAttribute('data-theme') === 'atlas'`, 'Return to Obsidian Mint default theme');
 
   // 1b. Open Bottom Dock -> SIGNAL TRACE via 28px Status Bar toggle, verify live WebSocket PCM sink (RT-01 + S01/S03 metrics)
   await cdp.eval(`document.querySelector('[data-testid="status-toggle-trace"]')?.click(); true;`);
@@ -271,24 +260,38 @@ try {
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
   const recordGeo = await waitUntil(cdp, `(() => {
     const st = document.querySelector('.jmc-stage');
-    if (!st) return null;
+    const dock = document.querySelector('[data-testid="record-input-dock"]');
+    if (!st || !dock) return null;
     const r = st.getBoundingClientRect();
     const shell = document.querySelector('[data-record-inspector]');
     return {
       width: Math.round(r.width),
       height: Math.round(r.height),
+      inputDockVisible: true,
       dupInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
       recordInspectorAttr: shell?.getAttribute('data-record-inspector'),
     };
-  })()`, 'Grabación stage geometry');
+  })()`, 'Grabación stage + input dock geometry');
   if (recordGeo.width < 600 || recordGeo.height < 280 || recordGeo.dupInspector || recordGeo.recordInspectorAttr !== 'false') {
     throw new Error('Grabación layout or S11 default inspector regression: ' + JSON.stringify(recordGeo));
   }
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('.jmc-editor-workspace'))`, 'Edición workspace');
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-edit-clean.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-audio.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  // Capture Edición Video & Sincronización views for Gate G4
+  await cdp.eval(`([...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'Video'))?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('.jmc-app')?.getAttribute('data-editor-mode') === 'video'`, 'Edición Video mode');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-video.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  await cdp.eval(`([...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'Sincronización'))?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="sync-summary-panel"]'))`, 'Edición Sync mode');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-sync.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+
+  await cdp.eval(`([...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'Audio'))?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('.jmc-app')?.getAttribute('data-editor-mode') === 'audio'`, 'Return to Edición Audio mode');
 
   // Open Browser + Inspector in Edición and prove mathematically they sit HORIZONTALLY side-by-side (never stacked vertically!)
   await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]')?.click(); document.querySelector('[data-testid="toggle-atlas-inspector"]')?.click(); true;`);
@@ -316,23 +319,22 @@ try {
   ) {
     throw new Error('Horizontal side-by-side dock invariant violated: ' + JSON.stringify(editDockGeo));
   }
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-edit-docks.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await cdp.eval(`document.querySelector('[data-testid="reset-atlas-layout"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-browser-dock"]') && !document.querySelector('[data-testid="atlas-smart-inspector"]')`, 'Reset layout restores clean Edición');
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-smart"]')?.click(); true;`);
   const smartStepsCount = await waitUntil(cdp, `document.querySelectorAll('[data-testid="smart-session-steps"] > div').length === 4 ? 4 : null`, 'Smart Session 4-stage header');
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-smart.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-smart.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-export"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('.jmc-export-workspace'))`, 'Exportación workspace');
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-export.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-export.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-system"]')?.click(); true;`);
   const systemSectionsCount = await waitUntil(cdp, `document.querySelectorAll('[data-testid="atlas-system-workspace"] [data-testid^="system-nav-"]').length === 10 ? 10 : null`, 'System Center 10 unified sections');
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-system.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-system.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
-  recordStep('workspace_precision_geometry_350', { sidebarToggledW, recordGeo, editDockGeo, smartStepsCount, systemSectionsCount });
+  recordStep('workspace_flagship_geometry_352', { cycledTheme, recordGeo, editDockGeo, smartStepsCount, systemSectionsCount });
 
   // Return to Home before opening HardwareModal
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-home"]')?.click(); true;`);
@@ -464,9 +466,10 @@ try {
   await cdp.eval(`(() => {
     document.querySelector('[data-testid="piano-roll-add-note"]')?.click();
     document.querySelector('[data-testid="piano-roll-quantize"]')?.click();
-    document.querySelector('button[aria-label="Cerrar Piano Roll"]')?.click();
     return true;
   })()`);
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-piano-roll.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`document.querySelector('button[aria-label="Cerrar Piano Roll"]')?.click(); true;`);
   recordStep('midi_piano_roll_ui', { opened: true, addedNote: true, quantized: true });
 
   // S09: With ONLY MIDI notes (0 camera takes, 0 WAVs), Play button MUST be enabled AND Edición must show a visible MIDI clip (NOT 'Sin toma')!
@@ -557,7 +560,13 @@ try {
   const inspectorAfterDsp = await cdp.eval(`Boolean(document.querySelector('.atlas-mix-inspector'))`);
   if (inspectorAfterDsp) throw new Error('S11 violated: Inspector auto-opened after inserting DSP effect!');
 
-  // Verify explicit Inspector toggle works on demand and closes cleanly
+  // Verify explicit Inspector toggle works on demand, horizontal DSP rack opens with both inserts, and closes cleanly
+  await cdp.eval(`document.querySelector('[data-testid="toggle-dsp-rack"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-dsp-rack"]'))`, 'Ableton-style horizontal DSP rack opens on explicit user click');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-352-mix-rack-browser.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`document.querySelector('[data-testid="toggle-dsp-rack"]')?.click(); true;`);
+  await waitUntil(cdp, `!document.querySelector('[data-testid="signal-dsp-rack"]')`, 'Horizontal DSP rack closes cleanly');
+
   await cdp.eval(`(() => {
     const nav = document.querySelector('nav.jmc-fx-nav');
     const inspBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Inspector');

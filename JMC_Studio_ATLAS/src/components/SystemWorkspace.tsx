@@ -567,11 +567,37 @@ export function SystemWorkspace({
                 <p>Todos los temas aplican tokens centralizados sin alterar la estructura del workspace.</p>
               </div>
             </header>
+            <div className="atlas-sys-card space-y-3">
+              <span className="text-xs font-semibold text-[var(--muted)]">Variantes Flagship Glass</span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {[
+                  { id: 'atlas', name: 'Obsidian Mint', accent: '#2ee6c5', desc: 'Acento menta profesional (predeterminado)' },
+                  { id: 'flagship-violet', name: 'AI Violet', accent: '#9b7bff', desc: 'Acento violeta de estudio' },
+                  { id: 'flagship-gold', name: 'Studio Gold', accent: '#f5b951', desc: 'Acento dorado cálido de consola' },
+                ].map((v) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    aria-pressed={theme === v.id}
+                    onClick={() => onChangeTheme(v.id)}
+                    className={`flagship-theme-card ${theme === v.id ? 'on' : ''}`}
+                  >
+                    <span className="flagship-theme-swatch" style={{ background: v.accent }} aria-hidden="true" />
+                    <div>
+                      <strong>{v.name}</strong>
+                      <small>{v.desc}</small>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="atlas-sys-card grid grid-cols-1 md:grid-cols-2 gap-4">
               <label className="atlas-field">
                 <span>Tema visual (Design System)</span>
                 <select aria-label="Tema visual en Sistema" value={theme} onChange={(e) => onChangeTheme(e.target.value)}>
-                  <option value="atlas">ATLAS Precision Graphite (Predeterminado)</option>
+                  <option value="atlas">Flagship Glass · Obsidian Mint (Predeterminado)</option>
+                  <option value="flagship-violet">Flagship Glass · AI Violet</option>
+                  <option value="flagship-gold">Flagship Glass · Studio Gold</option>
                   <option value="graphite">Origin Graphite</option>
                   <option value="warm">Amber</option>
                   <option value="violet">Violet</option>

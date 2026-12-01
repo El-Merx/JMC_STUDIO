@@ -63,6 +63,47 @@ const ROOM_OPTIONS: { value: ReverbRoomType; label: string }[] = [
 type ConsoleDensity = 'standard' | 'compact';
 type RightDockMode = 'closed' | 'browser' | 'inspector';
 
+/** Pure visual bipolar pan arc bound to real pan [-1, 1]; no state or timers. */
+function PanKnobVisual({ pan }: { pan: number }) {
+  const clamped = Math.max(-1, Math.min(1, pan || 0));
+  const angle = clamped * 135;
+  const r = 11;
+  const cx = 16;
+  const cy = 16;
+  const rad = ((angle - 90) * Math.PI) / 180;
+  const x1 = cx + r * Math.cos(rad);
+  const y1 = cy + r * Math.sin(rad);
+  const sweep = clamped >= 0 ? 1 : 0;
+  const arc =
+    Math.abs(clamped) < 0.02
+      ? ''
+      : `M ${cx} ${cy - r} A ${r} ${r} 0 0 ${sweep} ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+  return (
+    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" className="shrink-0">
+      <path
+        d="M 8.2 23.8 A 11 11 0 1 1 23.8 23.8"
+        fill="none"
+        stroke="rgba(255,255,255,0.14)"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+      {arc && (
+        <path
+          d={arc}
+          fill="none"
+          stroke="var(--accent, #2ee6c5)"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+        />
+      )}
+      <circle cx="16" cy="16" r="7.5" fill="#161c2a" stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
+      <g transform={`rotate(${angle} 16 16)`}>
+        <line x1="16" y1="9.5" x2="16" y2="13.5" stroke="var(--accent, #2ee6c5)" strokeWidth="2" strokeLinecap="round" />
+      </g>
+    </svg>
+  );
+}
+
 function SignalConsoleStrips({
   tracks,
   armedTrackId,
@@ -245,21 +286,26 @@ function SignalConsoleStrips({
 
                 {/* 5. PAN */}
                 <div className="signal-strip-pan" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
-                    <span>PAN</span>
-                    <span className="text-[#EDF1F7]">{formatPanLabel(track.mix.pan)}</span>
+                  <div className="flex items-center justify-between gap-1 text-[8px] font-mono text-[#788596]">
+                    <PanKnobVisual pan={track.mix.pan} />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <span>PAN</span>
+                        <span className="text-[#EDF1F7]">{formatPanLabel(track.mix.pan)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-1}
+                        max={1}
+                        step={0.05}
+                        value={track.mix.pan}
+                        onDoubleClick={() => onUpdateTrackMix(track.id, { pan: 0 })}
+                        aria-label={`Paneo ${track.name}`}
+                        onChange={(e) => onUpdateTrackMix(track.id, { pan: Number(e.target.value) })}
+                        className="studio-slider w-full"
+                      />
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={-1}
-                    max={1}
-                    step={0.05}
-                    value={track.mix.pan}
-                    onDoubleClick={() => onUpdateTrackMix(track.id, { pan: 0 })}
-                    aria-label={`Paneo ${track.name}`}
-                    onChange={(e) => onUpdateTrackMix(track.id, { pan: Number(e.target.value) })}
-                    className="studio-slider w-full"
-                  />
                 </div>
 
                 {/* 6. ARM / MONITOR (independent) */}
@@ -610,6 +656,7 @@ export function MixerPanel(props: MixerPanelProps) {
     }
   });
   const [rightDock, setRightDock] = useState<RightDockMode>('closed');
+  const [rackOpen, setRackOpen] = useState<boolean>(false);
   const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
   const [targetScope, setTargetScope] = useState<string>(`track:${props.armedTrackId}`);
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
@@ -829,6 +876,16 @@ export function MixerPanel(props: MixerPanelProps) {
           title="Alternar ancho de canales: Estándar (96 px) / Compacto (76 px)"
         >
           {density === 'compact' ? 'Ancho: 76px' : 'Ancho: 96px'}
+        </button>
+
+        <button
+          type="button"
+          data-testid="toggle-dsp-rack"
+          aria-pressed={rackOpen}
+          onClick={() => setRackOpen((v) => !v)}
+          title="Mostrar u ocultar el Rack DSP horizontal de la pista seleccionada"
+        >
+          {rackOpen ? 'Ocultar Rack DSP' : `⚡ Rack DSP (${targetInserts.length})`}
         </button>
 
         <button
@@ -1110,6 +1167,163 @@ export function MixerPanel(props: MixerPanelProps) {
           </div>
         )}
       </div>
+
+      {/* SECTION 06: Collapsible Ableton-Style Horizontal DSP Rack (Real Inserts Only) */}
+      {rackOpen && (
+        <section
+          className="flagship-dsp-rack"
+          data-testid="signal-dsp-rack"
+          aria-label={`Rack DSP horizontal de ${targetLabel}`}
+        >
+          <div className="flagship-dsp-summary">
+            <span className="flagship-label-xs">Cadena DSP</span>
+            <strong style={{ color: isMasterTarget ? '#2ee6c5' : channel?.accentColor || '#2ee6c5' }}>
+              {targetLabel}
+            </strong>
+            <small className="mono">
+              {targetInserts.length} {targetInserts.length === 1 ? 'dispositivo' : 'dispositivos'}
+            </small>
+            {!isMasterTarget && channel?.mix.vstiInstrument && (
+              <button
+                type="button"
+                className="flagship-btn sm on mt-1"
+                disabled={props.locked}
+                onClick={() => channel.mix.vstiInstrument && void openSelectedVstGui(channel.mix.vstiInstrument)}
+                title="Abrir interfaz original del instrumento VSTi"
+              >
+                🎹 {channel.mix.vstiInstrument.pluginName}
+              </button>
+            )}
+          </div>
+
+          {targetInserts.map((item) => {
+            const isDsp = item.kind === 'dsp';
+            const isActive = isDsp ? item.dsp.enabled : !item.vst.bypassed && item.vst.enabled;
+            const title = isDsp
+              ? SIGNAL_DSP_CATALOG[item.dsp.type]?.label || item.dsp.type
+              : item.vst.pluginName;
+            const badge = isDsp ? 'DSP' : item.vst.isInstrument ? 'VSTi' : 'VST3';
+
+            const toggleBypass = () => {
+              if (props.locked) return;
+              const next = targetInserts.map((it) => {
+                if (it.id !== item.id) return it;
+                if (it.kind === 'dsp') return { ...it, dsp: { ...it.dsp, enabled: !it.dsp.enabled } };
+                return { ...it, vst: { ...it.vst, bypassed: !it.vst.bypassed } };
+              });
+              commitTargetInserts(targetScope, next);
+            };
+
+            return (
+              <article
+                key={item.id}
+                data-testid={`dsp-rack-card-${item.id}`}
+                className={`flagship-dsp-device ${isActive ? '' : 'bypassed'} ${activeInsert?.id === item.id ? 'is-selected' : ''}`}
+                onClick={() => handleSelectInsert(targetScope, item)}
+              >
+                <header className="flagship-dsp-device-h">
+                  <button
+                    type="button"
+                    disabled={props.locked}
+                    aria-pressed={isActive}
+                    title={isActive ? 'Desactivar (Bypass)' : 'Activar dispositivo'}
+                    className={`flagship-btn icon sm ${isActive ? 'on' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleBypass();
+                    }}
+                  >
+                    ⏻
+                  </button>
+                  <strong title={title}>{title}</strong>
+                  <span className="flagship-tag-pill mono">{badge}</span>
+                </header>
+
+                {isDsp ? (
+                  <div className="flagship-dsp-params">
+                    {Object.entries(item.dsp.params).slice(0, 4).map(([pk, pv]) => (
+                      <label key={pk} className="flagship-dsp-param" onClick={(e) => e.stopPropagation()}>
+                        <span>
+                          <em>{pk}</em>
+                          <output className="mono">{Number(pv).toFixed(1)}</output>
+                        </span>
+                        <input
+                          type="range"
+                          className="flagship-slider"
+                          aria-label={`${pk} · ${title}`}
+                          min={pk.toLowerCase().includes('freq') ? 20 : pk.toLowerCase().includes('gain') || pk.toLowerCase().includes('thresh') ? -36 : 0}
+                          max={pk.toLowerCase().includes('freq') ? 20000 : pk.toLowerCase().includes('gain') ? 24 : pk.toLowerCase().includes('ratio') ? 20 : 100}
+                          step={pk.toLowerCase().includes('freq') ? 10 : 0.5}
+                          value={Number(pv)}
+                          disabled={props.locked}
+                          onChange={(e) => updateDspParam(item.id, pk, Number(e.target.value))}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flagship-dsp-vst-body" onClick={(e) => e.stopPropagation()}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] mono text-[var(--muted)]">
+                        PDC: {item.vst.latencySamples || 0} smpl
+                      </span>
+                      <button
+                        type="button"
+                        disabled={props.locked}
+                        className="flagship-btn sm on"
+                        onClick={() => void openSelectedVstGui(item.vst)}
+                      >
+                        Abrir GUI nativa
+                      </button>
+                    </div>
+                    {activeInsert?.id === item.id && (vstLiveInfo?.parameters ?? []).length > 0 ? (
+                      <div className="flagship-dsp-params">
+                        {(vstLiveInfo?.parameters ?? []).slice(0, 3).map((p) => {
+                          const val = item.vst.parameters?.[String(p.id)] ?? p.plain;
+                          return (
+                            <label key={p.id} className="flagship-dsp-param">
+                              <span>
+                                <em>{p.title}</em>
+                                <output className="mono">{Number(val).toFixed(1)}{p.units}</output>
+                              </span>
+                              <input
+                                type="range"
+                                className="flagship-slider"
+                                aria-label={`${p.title} · ${item.vst.pluginName}`}
+                                min={p.units === 'dB' ? -48 : p.units === 'Hz' ? 20 : 0}
+                                max={p.units === 'dB' ? 24 : p.units === 'Hz' ? 20000 : p.units === '%' ? 100 : p.units === 'ms' ? 2000 : 1}
+                                step={p.stepCount === 1 ? 1 : p.units === 'Hz' ? 10 : 0.1}
+                                value={Number(val)}
+                                disabled={props.locked}
+                                onChange={(e) => void updateVstParam(item.vst.instanceId, String(p.id), Number(e.target.value))}
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[10px] text-[var(--muted)] m-0">
+                        Haz clic para cargar parámetros o abre la interfaz original VST3.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+
+          <button
+            type="button"
+            disabled={props.locked}
+            className="flagship-dsp-add"
+            data-testid="dsp-rack-add-btn"
+            onClick={() => handleFocusBrowser(targetScope, 'Inserto')}
+          >
+            <span className="text-lg leading-none">+</span>
+            <b>Añadir Efecto / VST</b>
+          </button>
+        </section>
+      )}
     </div>
   );
 }

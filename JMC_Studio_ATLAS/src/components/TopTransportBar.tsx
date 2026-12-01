@@ -1,8 +1,10 @@
 /**
- * JMC STUDIO · ATLAS 3.5.0 — Precision Desktop Chrome (Section 3).
- * Two exact persistent bands:
- *   1. Title Bar (36px): official JMC Studio logo, session identity, quick actions, version badge.
- *   2. Global Transport (52px): single shared DAW transport, monospace LCD timecode, precision metronome & Tap Tempo.
+ * JMC STUDIO · ATLAS 3.5.2 — FLAGSHIP GLASS UNIFIED TOPBAR (Section 02).
+ * Structural realization of Concept06:
+ *   - Unified 56px topbar (brand + segmented 7-workspace pill nav + OLED floating transport + right actions).
+ *   - No permanent left sidebar: 100% horizontal viewport dedicated to the active studio workspace.
+ *   - Compact secondary utility row only when contextual workspace panels or metronome extras need room,
+ *     guaranteeing Play / Stop / REC and all 7 real workspaces stay visible at 1366x768, 1920x1080, and 800x540.
  */
 import type { MidiMeterBeat } from '../utils/tempoAnalysis';
 import { useState, useRef } from 'react';
@@ -16,6 +18,7 @@ import {
   Pause,
   Play,
   Repeat,
+  RotateCcw,
   SkipBack,
   SlidersHorizontal,
   Square,
@@ -28,9 +31,20 @@ import type {
   TimeSignature,
   TransportStatus,
 } from '../types/studio';
+import type { WorkspaceId } from '../utils/workspaceLayout';
 import { computeMetronomeTimings, formatTimecode } from '../utils/audioMath';
 
 interface TopTransportBarProps {
+  workspace: WorkspaceId;
+  smartBusy?: boolean;
+  onSwitchWorkspace: (ws: WorkspaceId) => void;
+  activePanels?: { browser: boolean; dock: boolean; inspector: boolean };
+  panelPolicy?: { allowBrowser: boolean; allowDock: boolean; allowInspector: boolean };
+  onTogglePanel?: (panel: 'browser' | 'dock' | 'inspector') => void;
+  onResetLayout?: () => void;
+  onCycleFlagshipTheme?: () => void;
+  activeThemeName?: string;
+  hardwareLabel?: string;
   status: TransportStatus;
   currentTimeSec: number;
   totalDurationSec: number;
@@ -58,6 +72,16 @@ interface TopTransportBarProps {
   onOpenExport: () => void;
 }
 
+const WORKSPACE_NAV: { id: WorkspaceId; label: string; shortLabel: string; lockedDuringRec: boolean }[] = [
+  { id: 'home', label: 'Inicio', shortLabel: 'Inicio', lockedDuringRec: true },
+  { id: 'record', label: 'Grabación', shortLabel: 'Grabar', lockedDuringRec: false },
+  { id: 'mix', label: 'Mezcla', shortLabel: 'Mezcla', lockedDuringRec: false },
+  { id: 'edit', label: 'Edición', shortLabel: 'Estudio', lockedDuringRec: false },
+  { id: 'smart', label: 'Smart Session', shortLabel: 'Smart', lockedDuringRec: true },
+  { id: 'export', label: 'Exportación', shortLabel: 'Exportar', lockedDuringRec: true },
+  { id: 'system', label: 'Sistema', shortLabel: 'Sistema', lockedDuringRec: true },
+];
+
 const SHORTCUTS: { key: string; desc: string }[] = [
   { key: 'Espacio', desc: 'Reproducir / Pausar' },
   { key: 'Inicio / 0', desc: 'Volver al inicio (00:00.0)' },
@@ -73,6 +97,16 @@ const SHORTCUTS: { key: string; desc: string }[] = [
 ];
 
 export function TopTransportBar({
+  workspace,
+  smartBusy = false,
+  onSwitchWorkspace,
+  activePanels = { browser: false, dock: false, inspector: false },
+  panelPolicy = { allowBrowser: false, allowDock: false, allowInspector: false },
+  onTogglePanel,
+  onResetLayout,
+  onCycleFlagshipTheme,
+  activeThemeName = 'Obsidian Mint',
+  hardwareLabel,
   status,
   currentTimeSec,
   totalDurationSec,
@@ -98,11 +132,13 @@ export function TopTransportBar({
   onOpenExport,
 }: TopTransportBarProps) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [metroExtraOpen, setMetroExtraOpen] = useState(false);
   const taps = useRef<number[]>([]);
   const [tapCount, setTapCount] = useState(0);
   const [bpmDraft, setBpmDraft] = useState<string | null>(null);
   const displayedBpm = autoMeter?.quarterBpm ? Math.round(autoMeter.quarterBpm * 10) / 10 : metronome.bpm;
   const tapLocked = status === 'recording' || status === 'counting_in' || status === 'exporting';
+
   const commitBpm = (raw: string) => {
     setBpmDraft(null);
     if (tapLocked || !raw.trim()) return;
@@ -125,120 +161,66 @@ export function TopTransportBar({
   const beatsPerBar =
     autoMeter?.numerator ??
     computeMetronomeTimings(metronome.bpm, metronome.timeSignature, metronome.countInBars).beatsPerBar;
+  const meterDisplay = autoMeter ? `${autoMeter.numerator}/${autoMeter.denominator}` : metronome.timeSignature;
+  const hasContextPanels = panelPolicy.allowBrowser || panelPolicy.allowDock || panelPolicy.allowInspector;
 
   return (
-    <header className="studio-topbar-shell atlas-precision-chrome relative w-full shrink-0">
-      {/* BAND 1: Title Bar (36px) */}
-      <div className="atlas-title-bar" data-testid="atlas-title-bar">
-        <div className="atlas-title-brand" aria-label="JMC Studio">
-          <img src="/jmc-icon.png" alt="" width="22" height="22" className="rounded-[4px] shrink-0" />
-          <strong className="atlas-title-name">JMC Studio</strong>
-          <span className="atlas-title-edition">ATLAS</span>
-          <span className="atlas-title-sep" aria-hidden="true">/</span>
-          <span className="atlas-title-session" title={projectName}>{projectName}</span>
-        </div>
+    <header className="studio-topbar-shell flagship-topbar-shell relative w-full shrink-0">
+      {/* UNIFIED FLAGSHIP TOPBAR (56px primary band) */}
+      <div className="flagship-topbar atlas-title-bar" data-testid="atlas-title-bar">
+        {/* 1. Brand (Official JMC Studio Logo + ATLAS) */}
+        <button
+          type="button"
+          className="flagship-brand"
+          aria-label="JMC Studio ATLAS — Ir a Inicio"
+          title={`${projectName} · ATLAS ${versionLabel}`}
+          onClick={() => onSwitchWorkspace('home')}
+        >
+          <span className="flagship-brand-mark">
+            <img src="/jmc-icon.png" alt="" width="20" height="20" className="rounded-[4px] shrink-0" />
+          </span>
+          <span className="flagship-brand-text">
+            <strong className="atlas-title-name">ATLAS</strong>
+            <span className="atlas-version-chip">{versionLabel}</span>
+          </span>
+        </button>
 
-        <div className="atlas-title-actions">
-          <button
-            type="button"
-            onClick={onToggleToolbar}
-            aria-expanded={toolbarOpen}
-            aria-label={toolbarOpen ? 'Ocultar barra de cuadrícula y herramientas' : 'Mostrar barra de cuadrícula y herramientas'}
-            title="Mostrar/ocultar barra de cuadrícula en Grabación"
-            className={`atlas-chrome-btn ${toolbarOpen ? 'is-active' : ''}`}
-          >
-            <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Cuadrícula</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenHardware}
-            title="Cámara, interfaz de audio, MIDI y calibración"
-            className="atlas-chrome-btn"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Dispositivos</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenProjects}
-            title="Sesiones guardadas en este PC"
-            className="atlas-chrome-btn"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-[#52D9C7]" aria-hidden="true" />
-            <span>Sesiones</span>
-            {savedProjectsCount > 0 && (
-              <span className="font-mono text-[10px] text-[#52D9C7]">({savedProjectsCount})</span>
-            )}
-          </button>
-
-          {/* Compact Keyboard Shortcuts Popover */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setShortcutsOpen((v) => !v)}
-              aria-expanded={shortcutsOpen}
-              aria-label="Ver atajos de teclado"
-              title="Atajos de teclado de estudio"
-              className={`atlas-chrome-btn atlas-chrome-icon-btn ${shortcutsOpen ? 'is-active' : ''}`}
-            >
-              <Keyboard className="w-3.5 h-3.5" />
-            </button>
-
-            {shortcutsOpen && (
-              <div
-                role="region"
-                aria-label="Lista de atajos de teclado"
-                className="absolute right-0 top-8 z-50 w-64 rounded-[8px] bg-[#161A21] border border-[#303742] shadow-[0_16px_40px_rgba(0,0,0,0.85)] overflow-hidden"
+        {/* 2. Segmented Pill Navigation (All 7 Real Workspaces) */}
+        <nav
+          className="flagship-pill-group jmc-workspace-tabs"
+          data-testid="atlas-top-nav"
+          aria-label="Espacios de trabajo"
+        >
+          {WORKSPACE_NAV.map(({ id, label, shortLabel, lockedDuringRec }) => {
+            const disabled =
+              isExporting ||
+              smartBusy ||
+              (lockedDuringRec && isRecordingOrCounting);
+            const active = workspace === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                data-testid={`nav-ws-${id}`}
+                aria-pressed={active}
+                disabled={disabled}
+                title={label}
+                onClick={() => onSwitchWorkspace(id)}
+                className={active ? 'on accent-pill' : ''}
               >
-                <div className="px-3 py-2 border-b border-[#303742] flex items-center justify-between">
-                  <span className="font-display text-xs font-bold tracking-wider text-[#52D9C7]">
-                    Atajos de estudio
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShortcutsOpen(false)}
-                    className="text-[10px] text-[#A7B2C2] hover:text-white"
-                  >
-                    Cerrar
-                  </button>
-                </div>
-                <ul className="p-2 space-y-1.5 text-xs">
-                  {SHORTCUTS.map((s) => (
-                    <li key={s.key} className="flex items-center justify-between gap-2">
-                      <span className="text-[#EDF1F7] text-xs">{s.desc}</span>
-                      <kbd className="px-1.5 py-0.5 rounded bg-[#101319] border border-[#303742] font-mono text-[10px] font-bold text-[#52D9C7] whitespace-nowrap">
-                        {s.key}
-                      </kbd>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
+                <span className="hidden 2xl:inline">{label}</span>
+                <span className="2xl:hidden">{shortLabel}</span>
+              </button>
+            );
+          })}
+        </nav>
 
-          <button
-            type="button"
-            onClick={onOpenExport}
-            className="atlas-chrome-cta"
-          >
-            <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Exportar Video</span>
-          </button>
-
-          <span className="atlas-version-chip" title="Versión compilada ATLAS">{versionLabel}</span>
-        </div>
-      </div>
-
-      {/* BAND 2: Global Transport Bar (52px) */}
-      <div className="atlas-transport-bar jmc-transport" data-testid="atlas-transport-bar">
-        {/* Transport Buttons */}
+        {/* 3. Floating OLED Transport (Always accessible) */}
         <div
+          className="flagship-transport-oled jmc-transport"
+          data-testid="atlas-transport-bar"
           role="group"
           aria-label="Controles de transporte"
-          className="atlas-transport-group"
         >
           <button
             type="button"
@@ -246,7 +228,7 @@ export function TopTransportBar({
             disabled={isExporting || isRecordingOrCounting || !hasAnyTakes}
             aria-label="Volver al inicio (00:00.0)"
             title="Volver al inicio (Inicio / 0)"
-            className="atlas-tr-btn"
+            className="flagship-btn icon sm"
           >
             <SkipBack className="w-3.5 h-3.5 fill-current" />
           </button>
@@ -257,7 +239,7 @@ export function TopTransportBar({
             disabled={isExporting}
             aria-label="Detener reproducción o grabación"
             title="Detener (S / Esc)"
-            className="atlas-tr-btn"
+            className="flagship-btn icon sm"
           >
             <Square className="w-3 h-3 fill-current" />
           </button>
@@ -268,7 +250,7 @@ export function TopTransportBar({
             disabled={isExporting || isRecordingOrCounting || !hasAnyTakes}
             aria-label={isPlaying ? 'Pausar mezcla' : 'Reproducir mezcla'}
             title={isPlaying ? 'Pausar (Espacio)' : 'Reproducir mezcla (Espacio)'}
-            className={`atlas-tr-btn ${isPlaying ? 'is-playing' : ''}`}
+            className={`flagship-btn icon sm ${isPlaying ? 'cta' : 'on'}`}
           >
             {isPlaying ? (
               <Pause className="w-3.5 h-3.5 fill-current" />
@@ -291,82 +273,22 @@ export function TopTransportBar({
                 ? 'Detener grabación (R)'
                 : `Grabar en ${armedTrackName} (R)`
             }
-            className={`atlas-tr-rec ${isRecordingOrCounting ? 'is-recording' : ''}`}
+            className={`flagship-btn icon sm rec-btn ${isRecordingOrCounting ? 'on' : ''}`}
           >
             <Circle className="w-2.5 h-2.5 fill-current" />
-            <span>{isRecordingOrCounting ? 'Detener' : 'Grabar'}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleLoop}
-            disabled={isExporting}
-            aria-label="Activar o desactivar bucle"
-            aria-pressed={loopEnabled}
-            title="Reproducción en bucle (L)"
-            className={`atlas-tr-btn ${loopEnabled ? 'is-accent' : ''}`}
-          >
-            <Repeat className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        {/* Monospace LCD Timecode */}
-        <div
-          aria-label="Tiempo de reproducción"
-          className="atlas-lcd-time studio-lcd"
-        >
-          <span className="text-[#52D9C7] font-bold">{formatTimecode(currentTimeSec)}</span>
-          <span className="text-[#788596]">/</span>
-          <span className="text-[#A7B2C2]">{formatTimecode(totalDurationSec)}</span>
-        </div>
-
-        {/* Precision Metronome & Pre-Count */}
-        <div
-          role="group"
-          aria-label="Controles de metrónomo y pre-conteo"
-          className="atlas-metro-strip studio-lcd"
-        >
-          <button
-            type="button"
-            onClick={() => onUpdateMetronome({ enabled: !metronome.enabled })}
-            aria-label="Activar o desactivar metrónomo"
-            aria-pressed={metronome.enabled}
-            title="Metrónomo durante grabación y reproducción (C)"
-            className={`atlas-metro-pill ${metronome.enabled ? 'is-accent' : ''}`}
-          >
-            <span>Clic</span>
-            <span className="font-mono text-[10px]">{metronome.enabled ? 'ON' : 'OFF'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onUpdateMetronome({ followReferenceTempo: !metronome.followReferenceTempo })}
-            aria-label={metronome.followReferenceTempo ? 'Desactivar seguimiento del tempo de la guía' : 'Seguir el tempo de la guía'}
-            aria-pressed={metronome.followReferenceTempo}
-            className={`atlas-metro-pill ${metronome.followReferenceTempo ? 'is-success' : ''}`}
-          >
-            {metronome.followReferenceTempo ? 'AUTO' : 'MANUAL'}
-          </button>
-
-          {/* Beat Step LEDs */}
-          <div className="hidden xl:flex items-center gap-1" aria-hidden="true">
-            {Array.from({ length: beatsPerBar }, (_, idx) => {
-              const beatNum = idx + 1;
-              const isLit = metroBeat === beatNum;
-              const isAccent = beatNum === 1;
-              return (
-                <span
-                  key={beatNum}
-                  className={`w-1.5 h-3 rounded-[2px] ${
-                    isLit ? (isAccent ? 'bg-[#EF535F]' : 'bg-[#52D9C7]') : 'bg-[#242B35]'
-                  }`}
-                />
-              );
-            })}
+          {/* OLED Clock Readout */}
+          <div className="flagship-t-clock mono" aria-label="Tiempo de reproducción">
+            <strong>{formatTimecode(currentTimeSec)}</strong>
+            <small>
+              {formatTimecode(totalDurationSec)} · {meterDisplay}
+              {metroBeat > 0 ? ` · ${metroBeat}/${beatsPerBar}` : ''}
+            </small>
           </div>
 
-          <label className="flex items-center gap-1 text-xs text-[#A7B2C2] shrink-0">
-            <span className="sr-only">Tempo en BPM</span>
+          {/* BPM Pill + TAP */}
+          <div className="flagship-bpm-pill mono">
             <input
               type="text"
               inputMode="decimal"
@@ -391,85 +313,296 @@ export function TopTransportBar({
               }}
               onChange={(e) => setBpmDraft(e.target.value)}
               aria-label="BPM del metrónomo"
-              className="atlas-metro-input"
             />
-            <span className="font-mono text-[9px] text-[#788596]">BPM</span>
-          </label>
+            <span className="flagship-bpm-unit">BPM</span>
+            <button
+              type="button"
+              className="flagship-tap-btn jmc-tap-tempo"
+              disabled={tapLocked}
+              onClick={handleTap}
+              aria-label="Tap Tempo"
+              title="Marca el pulso 4 veces. Disponible durante reproducción, pausa o detención."
+            >
+              TAP{tapCount > 0 && tapCount < 4 ? ` ${tapCount}` : ''}
+            </button>
+          </div>
 
+          {/* Click / Loop / Metronome Popover */}
           <button
             type="button"
-            className="jmc-tap-tempo"
-            disabled={tapLocked}
-            onClick={handleTap}
-            aria-label="Tap Tempo"
-            title="Marca el pulso 4 veces. Disponible durante reproducción, pausa o detención."
+            onClick={() => onUpdateMetronome({ enabled: !metronome.enabled })}
+            aria-label="Activar o desactivar metrónomo"
+            aria-pressed={metronome.enabled}
+            title="Metrónomo durante grabación y reproducción (C)"
+            className={`flagship-btn sm ${metronome.enabled ? 'on' : ''}`}
           >
-            TAP{tapCount > 0 && tapCount < 4 ? ` ${tapCount}/4` : ''}
+            Clic
           </button>
 
-          <label className="jmc-click-phase hidden lg:flex" title="Desfase exclusivo del clic (ms). No mueve pistas.">
-            Clic ms
-            <input
-              type="number"
-              aria-label="Fase del clic (ms)"
-              min={-500}
-              max={500}
-              step={5}
-              value={metronome.clickOffsetMs ?? 0}
-              disabled={tapLocked}
-              onChange={(e) =>
-                onUpdateMetronome({ clickOffsetMs: Math.max(-500, Math.min(500, Number(e.target.value) || 0)) })
-              }
-            />
-          </label>
+          <button
+            type="button"
+            onClick={onToggleLoop}
+            disabled={isExporting}
+            aria-label="Activar o desactivar bucle"
+            aria-pressed={loopEnabled}
+            title="Reproducción en bucle (L)"
+            className={`flagship-btn icon sm ${loopEnabled ? 'on' : ''}`}
+          >
+            <Repeat className="w-3.5 h-3.5" />
+          </button>
 
-          {autoMeter ? (
-            <span title="Compás leído del MIDI" aria-label="Compás MIDI automático" className="jmc-click-phase">
-              {autoMeter.numerator}/{autoMeter.denominator} · MIDI
-            </span>
-          ) : (
-            <select
-              aria-label="Compás del metrónomo"
-              value={metronome.timeSignature}
-              onChange={(e) => onUpdateMetronome({ timeSignature: e.target.value as TimeSignature })}
-              className="atlas-metro-select"
+          {/* Compact Metronome Extras Popover (Auto/Manual, Signature, Count-in, Phase) */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setMetroExtraOpen((v) => !v)}
+              aria-expanded={metroExtraOpen}
+              aria-label="Ajustes de compás y pre-conteo"
+              title="Compás, seguimiento AUTO/MANUAL, pre-conteo y fase del clic"
+              className={`flagship-btn sm mono ${metroExtraOpen ? 'on' : ''}`}
             >
-              <option value="4/4">4/4</option>
-              <option value="3/4">3/4</option>
-              <option value="6/8">6/8</option>
-            </select>
+              {meterDisplay}
+            </button>
+            {metroExtraOpen && (
+              <div
+                role="region"
+                aria-label="Controles de metrónomo y pre-conteo"
+                className="flagship-popover right-0 top-9 w-64"
+              >
+                <div className="flagship-popover-h">
+                  <span>Metrónomo y Pre-conteo</span>
+                  <button type="button" onClick={() => setMetroExtraOpen(false)}>Cerrar</button>
+                </div>
+                <div className="p-2.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--muted)]">Seguimiento tempo</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateMetronome({ followReferenceTempo: !metronome.followReferenceTempo })}
+                      aria-label={metronome.followReferenceTempo ? 'Desactivar seguimiento del tempo de la guía' : 'Seguir el tempo de la guía'}
+                      aria-pressed={metronome.followReferenceTempo}
+                      className={`flagship-btn sm ${metronome.followReferenceTempo ? 'on' : ''}`}
+                    >
+                      {metronome.followReferenceTempo ? 'AUTO' : 'MANUAL'}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--muted)]">Compás</span>
+                    {autoMeter ? (
+                      <span className="mono text-[var(--accent)]">{autoMeter.numerator}/{autoMeter.denominator} · MIDI</span>
+                    ) : (
+                      <select
+                        aria-label="Compás del metrónomo"
+                        value={metronome.timeSignature}
+                        onChange={(e) => onUpdateMetronome({ timeSignature: e.target.value as TimeSignature })}
+                        className="flagship-select"
+                      >
+                        <option value="4/4">4/4</option>
+                        <option value="3/4">3/4</option>
+                        <option value="6/8">6/8</option>
+                      </select>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--muted)]">Pre-conteo</span>
+                    <div className="flex items-center gap-1">
+                      <select
+                        aria-label="Modo de pre-conteo antes de grabar"
+                        value={metronome.countInMode}
+                        onChange={(e) => {
+                          const mode = e.target.value as CountInMode;
+                          onUpdateMetronome({
+                            countInMode: mode,
+                            countInBars: mode === '2_bars' ? 2 : 1,
+                          });
+                        }}
+                        className="flagship-select"
+                      >
+                        <option value="countdown_321">3-2-1</option>
+                        <option value="1_bar">1 compás</option>
+                        <option value="2_bars">2 comp.</option>
+                        <option value="off">Sin conteo</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateMetronome({ countInSound: !metronome.countInSound })}
+                        aria-label="Sonido del pre-conteo"
+                        aria-pressed={metronome.countInSound}
+                        className={`flagship-btn icon sm ${metronome.countInSound ? 'on' : ''}`}
+                      >
+                        {metronome.countInSound ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--muted)]">Fase clic (ms)</span>
+                    <input
+                      type="number"
+                      aria-label="Fase del clic (ms)"
+                      min={-500}
+                      max={500}
+                      step={5}
+                      value={metronome.clickOffsetMs ?? 0}
+                      disabled={tapLocked}
+                      onChange={(e) =>
+                        onUpdateMetronome({ clickOffsetMs: Math.max(-500, Math.min(500, Number(e.target.value) || 0)) })
+                      }
+                      className="flagship-select w-20 text-right mono"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 4. Right Actions: Context Panels, Hardware, Sessions, Theme, Export CTA */}
+        <div className="flagship-topbar-right">
+          {hasContextPanels && onTogglePanel && (
+            <div className="flagship-context-panels" aria-label="Paneles del espacio de trabajo">
+              {panelPolicy.allowBrowser && (
+                <button
+                  type="button"
+                  data-testid="toggle-atlas-browser"
+                  aria-pressed={activePanels.browser}
+                  onClick={() => onTogglePanel('browser')}
+                  title="Mostrar/ocultar JMC Browser"
+                  className={`flagship-btn icon sm ${activePanels.browser ? 'on' : ''}`}
+                >
+                  ◧
+                </button>
+              )}
+              {panelPolicy.allowDock && (
+                <button
+                  type="button"
+                  data-testid="toggle-atlas-dock"
+                  aria-pressed={activePanels.dock}
+                  onClick={() => onTogglePanel('dock')}
+                  title="Mostrar/ocultar Dock SIGNAL TRACE / MIDI"
+                  className={`flagship-btn icon sm ${activePanels.dock ? 'on' : ''}`}
+                >
+                  ◫
+                </button>
+              )}
+              {panelPolicy.allowInspector && (
+                <button
+                  type="button"
+                  data-testid="toggle-atlas-inspector"
+                  aria-pressed={activePanels.inspector}
+                  onClick={() => onTogglePanel('inspector')}
+                  title="Mostrar/ocultar Smart Inspector derecho"
+                  className={`flagship-btn icon sm ${activePanels.inspector ? 'on' : ''}`}
+                >
+                  ◨
+                </button>
+              )}
+              {onResetLayout && (
+                <button
+                  type="button"
+                  data-testid="reset-atlas-layout"
+                  onClick={onResetLayout}
+                  title="Restaurar distribución del espacio actual"
+                  className="flagship-btn icon sm"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              )}
+            </div>
           )}
 
-          <div className="h-4 w-px bg-[#303742] shrink-0" aria-hidden="true" />
-
-          <select
-            aria-label="Modo de pre-conteo antes de grabar"
-            title="Pre-conteo visual/sonoro antes de grabar"
-            value={metronome.countInMode}
-            onChange={(e) => {
-              const mode = e.target.value as CountInMode;
-              onUpdateMetronome({
-                countInMode: mode,
-                countInBars: mode === '2_bars' ? 2 : 1,
-              });
-            }}
-            className="atlas-metro-select"
-          >
-            <option value="countdown_321">3-2-1</option>
-            <option value="1_bar">1 compás</option>
-            <option value="2_bars">2 comp.</option>
-            <option value="off">Sin conteo</option>
-          </select>
+          {workspace === 'record' && (
+            <button
+              type="button"
+              onClick={onToggleToolbar}
+              aria-expanded={toolbarOpen}
+              aria-label={toolbarOpen ? 'Ocultar barra de cuadrícula y herramientas' : 'Mostrar barra de cuadrícula y herramientas'}
+              title="Mostrar/ocultar barra de cuadrícula en Grabación"
+              className={`flagship-btn icon sm ${toolbarOpen ? 'on' : ''}`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
 
           <button
             type="button"
-            onClick={() => onUpdateMetronome({ countInSound: !metronome.countInSound })}
-            aria-label="Sonido del pre-conteo"
-            aria-pressed={metronome.countInSound}
-            title={metronome.countInSound ? 'Sonido en pre-conteo activado' : 'Pre-conteo solo visual'}
-            className={`atlas-metro-icon ${metronome.countInSound ? 'is-accent' : ''}`}
+            onClick={onOpenHardware}
+            title={hardwareLabel ? `Dispositivos · ${hardwareLabel}` : 'Cámara, interfaz de audio, MIDI y calibración'}
+            className="flagship-hw-pill"
           >
-            {metronome.countInSound ? <Volume2 className="w-3 h-3" /> : <VolumeX className="w-3 h-3" />}
+            <span className="flagship-dot" aria-hidden="true" />
+            <SlidersHorizontal className="w-3 h-3 shrink-0 hidden xl:block" aria-hidden="true" />
+            <span className="hw-txt">Dispositivos</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenProjects}
+            title={`Sesiones guardadas (${savedProjectsCount})`}
+            className="flagship-btn sm"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+            <span className="hidden xl:inline">Sesiones</span>
+            {savedProjectsCount > 0 && (
+              <span className="mono text-[10px] text-[var(--accent)]">({savedProjectsCount})</span>
+            )}
+          </button>
+
+          {onCycleFlagshipTheme && (
+            <button
+              type="button"
+              data-testid="cycle-flagship-theme"
+              onClick={onCycleFlagshipTheme}
+              title={`Cambiar acento Flagship Glass (actual: ${activeThemeName})`}
+              aria-label={`Cambiar tema de color (${activeThemeName})`}
+              className="flagship-btn icon sm"
+            >
+              ◐
+            </button>
+          )}
+
+          {/* Keyboard Shortcuts Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen((v) => !v)}
+              aria-expanded={shortcutsOpen}
+              aria-label="Ver atajos de teclado"
+              title="Atajos de teclado de estudio"
+              className={`flagship-btn icon sm ${shortcutsOpen ? 'on' : ''}`}
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+            </button>
+            {shortcutsOpen && (
+              <div
+                role="region"
+                aria-label="Lista de atajos de teclado"
+                className="flagship-popover right-0 top-9 w-64"
+              >
+                <div className="flagship-popover-h">
+                  <span>Atajos de estudio</span>
+                  <button type="button" onClick={() => setShortcutsOpen(false)}>Cerrar</button>
+                </div>
+                <ul className="p-2.5 space-y-1.5 text-xs">
+                  {SHORTCUTS.map((s) => (
+                    <li key={s.key} className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text)] text-xs">{s.desc}</span>
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#080a0f] border border-white/10 mono text-[10px] font-bold text-[var(--accent)] whitespace-nowrap">
+                        {s.key}
+                      </kbd>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenExport}
+            className="flagship-btn cta sm"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">Exportar</span>
           </button>
         </div>
       </div>

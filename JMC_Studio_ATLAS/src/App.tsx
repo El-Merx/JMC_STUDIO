@@ -68,6 +68,7 @@ import { TrackTimeline } from './components/TrackTimeline';
 import { Maximize, Minimize, Play, Pause } from 'lucide-react';
 import { SignalDiagnostics } from "./components/SignalDiagnostics";
 import { TopTransportBar } from './components/TopTransportBar';
+import { VuMeter } from './components/VuMeter';
 import { VideoTile } from './components/VideoTile';
 import { useMediaHardware } from './hooks/useMediaHardware';
 import {
@@ -225,9 +226,14 @@ export default function App() {
   const [smartBusy,setSmartBusy]=useState(false);
   const smartBusyRef=useRef(false);
   const onSmartBusy=(busy:boolean)=>{smartBusyRef.current=busy;setSmartBusy(busy);};
-  const [theme, setTheme] = useState<'atlas' | 'graphite' | 'warm' | 'violet' | 'ocean' | 'forest' | 'rose' | 'obsidian' | 'midnight' | 'copper' | 'aurora' | 'neon' | 'slate' | 'ruby' | 'lavender' | 'sand'>(() => {
-    try { const v=localStorage.getItem('jmc-theme'); return v==='atlas'||v==='graphite'||v==='warm'||v==='violet'||v==='ocean'||v==='forest'||v==='rose'||v==='obsidian'||v==='midnight'||v==='copper'||v==='aurora'||v==='neon'||v==='slate'||v==='ruby'||v==='lavender'||v==='sand'?v:'atlas'; } catch { return 'atlas'; }
+  const [theme, setTheme] = useState<'atlas' | 'flagship-violet' | 'flagship-gold' | 'graphite' | 'warm' | 'violet' | 'ocean' | 'forest' | 'rose' | 'obsidian' | 'midnight' | 'copper' | 'aurora' | 'neon' | 'slate' | 'ruby' | 'lavender' | 'sand'>(() => {
+    try { const v=localStorage.getItem('jmc-theme'); return v==='atlas'||v==='flagship-violet'||v==='flagship-gold'||v==='graphite'||v==='warm'||v==='violet'||v==='ocean'||v==='forest'||v==='rose'||v==='obsidian'||v==='midnight'||v==='copper'||v==='aurora'||v==='neon'||v==='slate'||v==='ruby'||v==='lavender'||v==='sand'?v:'atlas'; } catch { return 'atlas'; }
   });
+  const cycleFlagshipTheme = () => {
+    setTheme((cur) => (cur === 'atlas' ? 'flagship-violet' : cur === 'flagship-violet' ? 'flagship-gold' : 'atlas'));
+  };
+  const flagshipThemeLabel =
+    theme === 'flagship-violet' ? 'AI Violet' : theme === 'flagship-gold' ? 'Studio Gold' : theme === 'atlas' ? 'Obsidian Mint' : theme;
   useEffect(() => { try { localStorage.setItem('jmc-theme', theme); } catch {} }, [theme]);
   const switchWorkspace = (mode: WorkspaceId) => {
     if(smartBusyRef.current||statusRef.current==='exporting')return;
@@ -2314,10 +2320,10 @@ export default function App() {
 
   return (
     <div
-      className="jmc-app jmc-workspace-layout atlas-precision-shell"
+      className="jmc-app jmc-workspace-layout atlas-precision-shell flagship-shell"
       data-theme={theme}
       data-workspace={workspace}
-      data-sidebar={sidebarExpanded ? 'expanded' : 'collapsed'}
+      data-sidebar="none"
       data-focus={workspace !== 'edit' && focusMode}
       data-editor-mode={editMode}
       data-image-inspector={imageInspector}
@@ -2326,8 +2332,18 @@ export default function App() {
       data-transport={status}
     >
       <div className="jmc-global-chrome" inert={smartBusy || status === 'exporting'}>
-      {/* Band 1 (36px Title Bar) + Band 2 (52px Global Transport) */}
+      {/* Unified 56px Flagship Glass Topbar (Brand + 7 Workspaces + OLED Transport + Right Actions) */}
       <TopTransportBar
+        workspace={workspace}
+        smartBusy={smartBusy}
+        onSwitchWorkspace={switchWorkspace}
+        activePanels={activePanels}
+        panelPolicy={activeWorkspacePolicy}
+        onTogglePanel={toggleWorkspacePanel}
+        onResetLayout={resetActiveWorkspaceLayout}
+        onCycleFlagshipTheme={cycleFlagshipTheme}
+        activeThemeName={flagshipThemeLabel}
+        hardwareLabel={hardware.devices.audioInputs.find((d) => d.deviceId === hardware.settings.audioInputDeviceId)?.label}
         status={status}
         currentTimeSec={currentTimeSec}
         totalDurationSec={totalDurationSec}
@@ -2358,133 +2374,6 @@ export default function App() {
         onOpenHardware={() => setHardwareModalOpen(true)}
         onOpenExport={() => switchWorkspace('export')}
       />
-
-      {/* Compact Collapsible Left Navigation Sidebar (56px collapsed / 184px expanded) */}
-      <nav
-        className="jmc-workspaces atlas-sidebar"
-        data-testid="atlas-sidebar"
-        data-expanded={sidebarExpanded}
-        aria-label="Espacios de trabajo"
-      >
-        <div className="jmc-workspace-tabs atlas-sidebar-nav">
-          {(
-            [
-              { id: 'home' as WorkspaceId, label: 'Inicio', Icon: Home, lockedDuringRec: true },
-              { id: 'record' as WorkspaceId, label: 'Grabación', Icon: Video, lockedDuringRec: false },
-              { id: 'mix' as WorkspaceId, label: 'Mezcla', Icon: SlidersHorizontal, lockedDuringRec: false },
-              { id: 'edit' as WorkspaceId, label: 'Edición', Icon: AudioLines, lockedDuringRec: false },
-              { id: 'smart' as WorkspaceId, label: 'Smart Session', Icon: Sparkles, lockedDuringRec: true },
-              { id: 'export' as WorkspaceId, label: 'Exportación', Icon: Download, lockedDuringRec: true },
-              { id: 'system' as WorkspaceId, label: 'Sistema', Icon: Settings, lockedDuringRec: true },
-            ] as const
-          ).map(({ id, label, Icon, lockedDuringRec }) => {
-            const disabled =
-              status === 'exporting' ||
-              smartBusy ||
-              (lockedDuringRec && (status === 'recording' || status === 'counting_in'));
-            return (
-              <button
-                key={id}
-                type="button"
-                data-testid={`nav-ws-${id}`}
-                aria-pressed={workspace === id}
-                disabled={disabled}
-                title={label}
-                onClick={() => switchWorkspace(id)}
-                className="atlas-sidebar-item"
-              >
-                <Icon size={18} aria-hidden="true" className="shrink-0" />
-                <span className="atlas-sidebar-label">{label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Per-Workspace Contextual Panel Toggles */}
-        {(activeWorkspacePolicy.allowBrowser || activeWorkspacePolicy.allowDock || activeWorkspacePolicy.allowInspector) && (
-          <div className="atlas-sidebar-panels" aria-label="Paneles del espacio de trabajo">
-            {sidebarExpanded && (
-              <div className="atlas-sidebar-section-head">
-                <span>PANELES</span>
-                <button
-                  type="button"
-                  data-testid="reset-atlas-layout"
-                  onClick={resetActiveWorkspaceLayout}
-                  title="Restaurar distribución del espacio actual"
-                >
-                  ↺
-                </button>
-              </div>
-            )}
-            {activeWorkspacePolicy.allowBrowser && (
-              <button
-                type="button"
-                data-testid="toggle-atlas-browser"
-                aria-pressed={activePanels.browser}
-                onClick={() => toggleWorkspacePanel('browser')}
-                title="Mostrar/ocultar JMC Browser"
-                className="atlas-sidebar-panel-btn"
-              >
-                <span aria-hidden="true">◧</span>
-                <span className="atlas-sidebar-label">Browser</span>
-              </button>
-            )}
-            {activeWorkspacePolicy.allowDock && (
-              <button
-                type="button"
-                data-testid="toggle-atlas-dock"
-                aria-pressed={activePanels.dock}
-                onClick={() => toggleWorkspacePanel('dock')}
-                title="Mostrar/ocultar Dock SIGNAL TRACE / MIDI"
-                className="atlas-sidebar-panel-btn"
-              >
-                <span aria-hidden="true">◫</span>
-                <span className="atlas-sidebar-label">Trace</span>
-              </button>
-            )}
-            {activeWorkspacePolicy.allowInspector && (
-              <button
-                type="button"
-                data-testid="toggle-atlas-inspector"
-                aria-pressed={activePanels.inspector}
-                onClick={() => toggleWorkspacePanel('inspector')}
-                title="Mostrar/ocultar Smart Inspector derecho"
-                className="atlas-sidebar-panel-btn"
-              >
-                <span aria-hidden="true">◨</span>
-                <span className="atlas-sidebar-label">Inspector</span>
-              </button>
-            )}
-            {!sidebarExpanded && (
-              <button
-                type="button"
-                data-testid="reset-atlas-layout"
-                onClick={resetActiveWorkspaceLayout}
-                title="Restaurar distribución del espacio actual"
-                className="atlas-sidebar-panel-btn"
-              >
-                <span aria-hidden="true">↺</span>
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Sidebar Collapse / Expand Toggle (56px <-> 184px) */}
-        <div className="atlas-sidebar-footer">
-          <button
-            type="button"
-            data-testid="toggle-atlas-sidebar"
-            aria-expanded={sidebarExpanded}
-            aria-label={sidebarExpanded ? 'Contraer barra lateral (56 px)' : 'Expandir barra lateral (184 px)'}
-            title={sidebarExpanded ? 'Contraer navegación (56 px)' : 'Expandir navegación (184 px)'}
-            onClick={() => setSidebarExpanded((v) => !v)}
-            className="atlas-sidebar-collapse-btn"
-          >
-            {sidebarExpanded ? <PanelLeftClose size={16} aria-hidden="true" /> : <PanelLeftOpen size={16} aria-hidden="true" />}
-            <span className="atlas-sidebar-label">Contraer</span>
-          </button>
-        </div>
-      </nav>
 
       {/* Keep RecoveryPanel mounted silently for autosave & beforeunload protection */}
       <div className="atlas-recovery-keeper" aria-hidden="false">
@@ -2546,10 +2435,132 @@ export default function App() {
       />
       <div className="atlas-shell-main" data-testid="atlas-shell-main">
       <div className="jmc-workarea" data-testid="atlas-workarea">
-      {workspace==='home'&&<section className="atlas-home" aria-labelledby="atlas-home-title">
-        <header className="atlas-home-hero"><img src="/jmc-icon.png" alt="" width="76" height="76"/><div><small>ATLAS · FLAGSHIP GLASS / 3.5.2 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'sin build CI'}</small><h1 id="atlas-home-title">JMC Studio</h1><p>Estación audiovisual de precisión: SIGNAL Console, MIDI nativo multipista, VSTi en tiempo real, edición y exportación.</p></div></header>
-        <div className="atlas-home-actions"><button onClick={()=>switchWorkspace('record')}><Video size={22}/><strong>Continuar en Grabación</strong><span>Conserva la sesión actual</span></button><button disabled={projectsBusy||status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>setProjectsModalOpen(true)}><strong>Biblioteca de proyectos</strong><span>Abrir, guardar o crear sesiones</span></button><button onClick={()=>switchWorkspace('smart')}><Sparkles size={22}/><strong>Smart Session</strong><span>Importar canción, MIDI o stems</span></button><button onClick={()=>switchWorkspace('mix')}><SlidersHorizontal size={22}/><strong>SIGNAL Console</strong><span>Mezcla, insertos VST3 y VSTi</span></button></div>
-        <div className="atlas-home-panels"><section><h2>Sesiones recientes</h2>{savedProjects.length===0?<p>No hay sesiones guardadas.</p>:<ul>{[...savedProjects].sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,5).map(p=><li key={p.id}><strong>{p.name}</strong><small>{p.recordedCount}/{p.template} tomas · {p.aspectRatio} · {p.bpm} BPM · {new Date(p.updatedAt).toLocaleDateString('es-CO')}</small></li>)}</ul>}<button disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>Gestionar sesiones</button></section><section><h2>Sesión actual</h2><strong>{currentProjectName}</strong><p>{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length} tomas · {activeTracks.filter(t=>t.audioOnly).length} guías</p><p>Tempo: {metronome.bpm} BPM · {aspectRatio}</p><div className="flex flex-wrap gap-2"><button onClick={()=>setHardwareModalOpen(true)}>Dispositivos</button><button onClick={()=>openSystemSection('audio')}>System Center</button></div></section></div>
+      {workspace==='home'&&<section className="atlas-home flagship-home-scroll" aria-labelledby="atlas-home-title">
+        <header className="atlas-home-hero flagship-hero-banner">
+          <div className="flagship-hero-copy">
+            <div className="flex items-center gap-2.5 mb-2">
+              <img src="/jmc-icon.png" alt="" width="40" height="40" className="rounded-[10px] shrink-0" />
+              <small className="flagship-hero-eyebrow">JMC STUDIO ATLAS · FLAGSHIP GLASS / 3.5.2 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
+            </div>
+            <h1 id="atlas-home-title">JMC Studio</h1>
+            <p>Estación audiovisual de precisión: grabación multicámara, SIGNAL Console, VST3/VSTi en tiempo real, MIDI nativo y exportación profesional.</p>
+            <div className="flagship-hero-cta-row">
+              <button type="button" className="flagship-btn cta" onClick={()=>switchWorkspace('record')}>
+                <Video size={15} aria-hidden="true" /> Continuar en Grabación
+              </button>
+              <button type="button" className="flagship-btn" disabled={projectsBusy||status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>setProjectsModalOpen(true)}>
+                Biblioteca de proyectos
+              </button>
+              <button type="button" className="flagship-btn" onClick={()=>switchWorkspace('smart')}>
+                <Sparkles size={15} aria-hidden="true" /> Smart Session
+              </button>
+            </div>
+          </div>
+          <div className="flagship-hero-session-card" aria-label="Resumen de sesión activa">
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="flex items-center gap-2 text-xs font-bold text-[var(--text)]">
+                <span className="flagship-dot" aria-hidden="true" />
+                {currentProjectName}
+              </span>
+              <span className="mono text-[11px] text-[var(--accent)]">
+                {audioDiag.sampleRate ? `${(audioDiag.sampleRate / 1000).toFixed(1)} kHz` : 'Motor listo'}
+              </span>
+            </div>
+            <div className="flagship-hero-metrics">
+              <div>
+                <span>Tomas A/V</span>
+                <strong className="mono">{cameraTracks.filter(t=>t.videoUrl).length}/{cameraTracks.length}</strong>
+              </div>
+              <div>
+                <span>MIDI / Guías</span>
+                <strong className="mono">{activeTracks.filter(t=>t.audioOnly || t.isInstrumentTrack).length}</strong>
+              </div>
+              <div>
+                <span>Tempo</span>
+                <strong className="mono">{metronome.bpm} BPM</strong>
+              </div>
+              <div>
+                <span>Aspecto</span>
+                <strong className="mono">{aspectRatio}</strong>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 mt-3">
+              <button type="button" className="flagship-btn sm" onClick={()=>setHardwareModalOpen(true)}>Dispositivos</button>
+              <button type="button" className="flagship-btn sm" onClick={()=>openSystemSection('audio')}>System Center</button>
+              <button type="button" className="flagship-btn sm" onClick={()=>switchWorkspace('mix')}>Abrir Consola</button>
+            </div>
+          </div>
+        </header>
+
+        <section className="flagship-quick-grid" aria-label="Accesos rápidos de estudio">
+          <button type="button" className="flagship-quick-card" style={{ ['--qc' as string]: '#ff4769' }} onClick={()=>switchWorkspace('record')}>
+            <span className="flagship-quick-ico"><Video size={19} aria-hidden="true" /></span>
+            <h3>Grabación Multicámara</h3>
+            <p>Hasta 8 cuadros con armado independiente, audio RAW y monitoreo.</p>
+          </button>
+          <button type="button" className="flagship-quick-card" style={{ ['--qc' as string]: '#9b7bff' }} onClick={()=>switchWorkspace('smart')}>
+            <span className="flagship-quick-ico"><Sparkles size={19} aria-hidden="true" /></span>
+            <h3>Smart Session</h3>
+            <p>Importa canciones, MIDI nativo multipista o separa stems locales.</p>
+          </button>
+          <button type="button" className="flagship-quick-card" style={{ ['--qc' as string]: '#2ee6c5' }} onClick={()=>switchWorkspace('mix')}>
+            <span className="flagship-quick-ico"><SlidersHorizontal size={19} aria-hidden="true" /></span>
+            <h3>SIGNAL Console</h3>
+            <p>Mezcla multicanal, insertos VST3/VSTi, Rack DSP horizontal y buses.</p>
+          </button>
+          <button type="button" className="flagship-quick-card" style={{ ['--qc' as string]: '#4da6ff' }} onClick={()=>switchWorkspace('edit')}>
+            <span className="flagship-quick-ico"><AudioLines size={19} aria-hidden="true" /></span>
+            <h3>Edición A/V &amp; MIDI</h3>
+            <p>Línea de tiempo, Piano Roll MIDI, color por toma y sincronía A/V.</p>
+          </button>
+        </section>
+
+        <div className="flagship-home-section-head">
+          <h2>Sesiones recientes</h2>
+          <button type="button" className="flagship-btn sm" disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>
+            Gestionar sesiones ({savedProjects.length})
+          </button>
+        </div>
+
+        {savedProjects.length === 0 ? (
+          <div className="flagship-empty-sessions">
+            <div>
+              <strong>Sin sesiones guardadas todavía</strong>
+              <p>Crea tu primera sesión o continúa grabando; el autoguardado protege tu trabajo actual.</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" className="flagship-btn cta sm" onClick={()=>switchWorkspace('record')}>Ir a Grabación</button>
+              <button type="button" className="flagship-btn sm" disabled={projectsBusy} onClick={()=>setProjectsModalOpen(true)}>Guardar / Abrir</button>
+            </div>
+          </div>
+        ) : (
+          <section className="flagship-sessions-grid" aria-label="Proyectos guardados recientes">
+            {[...savedProjects].sort((a,b)=>b.updatedAt-a.updatedAt).slice(0,6).map(p=>(
+              <article
+                key={p.id}
+                className="flagship-session-card"
+                onClick={()=>{
+                  if(['recording','counting_in','exporting'].includes(statusRef.current))return;
+                  if(hasAnyTakes&&!window.confirm('¿Abrir otra sesión? Guarda primero los cambios actuales si deseas conservarlos.'))return;
+                  void handleLoadProject(p.id).then(ok=>{if(ok)switchWorkspace('record');});
+                }}
+              >
+                <div className="flagship-session-thumb">
+                  <span className="flagship-session-badge mono">{p.aspectRatio}</span>
+                  <strong className="mono">{p.recordedCount}/{p.template}</strong>
+                  <small>tomas A/V</small>
+                </div>
+                <div className="flagship-session-meta">
+                  <h3 title={p.name}>{p.name}</h3>
+                  <div className="flex flex-wrap gap-1.5">
+                    <span className="flagship-tag-pill mono">{p.bpm} BPM</span>
+                    <span className="flagship-tag-pill mono">{new Date(p.updatedAt).toLocaleDateString('es-CO')}</span>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </section>
+        )}
       </section>}
 
       {workspace==='system'&&(
@@ -2885,7 +2896,115 @@ export default function App() {
             </div>
           </div>
         </div>
-        {workspace==='edit'&&editMode==='sync'&&!fullPreview&&<div className="atlas-sync-summary"><small>DESFASE A/V · {visualTrack?.name??'Selecciona una toma'}</small><strong>{visualTrack?`${visualTrack.mix.syncOffsetMs>0?'+':''}${visualTrack.mix.syncOffsetMs} ms`:'—'}</strong><span>{visualTrack?`Ajuste exclusivo de imagen: ${visualTrack.mix.videoAdvanceMs??0} ms · Usa −1/+1 ms en el editor.`:'Graba o importa una toma para ajustar la sincronización.'}</span></div>}
+        {workspace==='record'&&!fullPreview&&(
+          <section className="flagship-rec-dock" data-testid="record-input-dock" aria-label="Dock de entradas y canales de grabación">
+            {cameraTracks.map((tr) => {
+              const isArmed = tr.id === armedTrackId;
+              const monMode = tr.mix.monitorMode ?? (tr.mix.inputMonitorEnabled ? 'on' : 'off');
+              const cycleMon = () => {
+                const next = monMode === 'off' ? 'auto' : monMode === 'auto' ? 'on' : 'off';
+                handleUpdateTrackMix(tr.id, { monitorMode: next, inputMonitorEnabled: next !== 'off' });
+              };
+              return (
+                <div
+                  key={tr.id}
+                  className={`flagship-in-strip ${isArmed ? 'is-armed' : ''}`}
+                  onClick={() => handleSelectArm(tr.id)}
+                >
+                  <div className="flagship-in-head">
+                    <span className="flagship-dot" style={{ background: tr.accentColor }} aria-hidden="true" />
+                    <strong title={tr.name}>{tr.name}</strong>
+                    <span className="flagship-tag-pill mono">{tr.videoUrl ? 'TOMA' : `CAM ${tr.id + 1}`}</span>
+                  </div>
+                  <div className="flagship-in-meter">
+                    <VuMeter mode="track" trackId={tr.id} orientation="horizontal" width={116} height={6} />
+                  </div>
+                  <div className="flagship-in-btns" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      disabled={status === 'recording' || status === 'counting_in' || status === 'exporting'}
+                      aria-pressed={isArmed}
+                      aria-label={`Armar pista ${tr.name}`}
+                      onClick={() => handleSelectArm(tr.id)}
+                      className={`flagship-btn sm rec-btn ${isArmed ? 'on' : ''}`}
+                    >
+                      R
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={monMode !== 'off'}
+                      aria-label={`Monitor ${tr.name}`}
+                      title={`Monitor: ${monMode.toUpperCase()}`}
+                      onClick={cycleMon}
+                      className={`flagship-btn sm mon-btn ${monMode !== 'off' ? 'on' : ''}`}
+                    >
+                      {monMode === 'on' ? 'ON' : monMode === 'auto' ? 'AU' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={tr.mix.muted}
+                      aria-label={`Silenciar ${tr.name}`}
+                      onClick={() => handleToggleTileMute(tr.id)}
+                      className={`flagship-btn sm m-btn ${tr.mix.muted ? 'on' : ''}`}
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={tr.mix.solo}
+                      aria-label={`Solo ${tr.name}`}
+                      onClick={() => handleToggleTileSolo(tr.id)}
+                      className={`flagship-btn sm s-btn ${tr.mix.solo ? 'on' : ''}`}
+                    >
+                      S
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+        {workspace==='edit'&&editMode==='sync'&&!fullPreview&&<div className="atlas-sync-summary flagship-sync-panel" data-testid="sync-summary-panel">
+          <div className="flagship-sync-block">
+            <small>POSICIÓN CONJUNTA A/V · {visualTrack?.name??'Selecciona una toma'}</small>
+            <strong className="mono">{visualTrack?`${visualTrack.mix.syncOffsetMs>0?'+':''}${visualTrack.mix.syncOffsetMs} ms`:'—'}</strong>
+            {visualTrack && (
+              <div className="flex items-center gap-1 mt-1">
+                {[-50, -1, 0, 1, 50].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className="flagship-btn sm mono"
+                    disabled={status==='recording'||status==='counting_in'||status==='exporting'}
+                    onClick={() => handleUpdateTrackMix(visualTrack.id, { syncOffsetMs: d === 0 ? 0 : Math.max(-500, Math.min(500, visualTrack.mix.syncOffsetMs + d)) })}
+                  >
+                    {d === 0 ? '0' : d > 0 ? `+${d}` : d}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="flagship-sync-block">
+            <small>ADELANTO EXCLUSIVO DE IMAGEN (NO MUEVE AUDIO)</small>
+            <strong className="mono">{visualTrack?`${(visualTrack.mix.videoAdvanceMs??0)>0?'+':''}${visualTrack.mix.videoAdvanceMs??0} ms`:'—'}</strong>
+            {visualTrack && (
+              <div className="flex items-center gap-1 mt-1">
+                {[-50, -1, 0, 1, 50].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    className="flagship-btn sm mono"
+                    disabled={!visualTrack.blob||status==='recording'||status==='counting_in'||status==='exporting'}
+                    onClick={() => handleUpdateTrackMix(visualTrack.id, { videoAdvanceMs: d === 0 ? 0 : Math.max(-1000, Math.min(1000, (visualTrack.mix.videoAdvanceMs??0) + d)) })}
+                  >
+                    {d === 0 ? '0' : d > 0 ? `+${d}` : d}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <span className="text-[11px] text-[var(--muted)]">{visualTrack?'Ajusta A/V conjunto o solo imagen en ms con precisión sobre la pista activa.':'Graba o importa una toma para ajustar la sincronización.'}</span>
+        </div>}
         {fullPreview&&<div className="editor-fullscreen-controls" onPointerEnter={()=>{window.clearTimeout(previewTimer.current);setPreviewControls(true);}} onPointerLeave={revealPreviewControls}><button type="button" aria-label={status==='playing'?'Pausar':'Reproducir'} onClick={()=>void handlePlayPause()} disabled={!hasAnyTakes}>{status==='playing'?<Pause size={18}/>:<Play size={18}/>}</button><span>{formatTimecode(currentTimeSec)} / {formatTimecode(totalDurationSec)}</span><input aria-label="Posición de reproducción" type="range" min={0} max={Math.max(0,totalDurationSec)} step={.01} value={Math.min(currentTimeSec,totalDurationSec)} onChange={e=>handleSeek(+e.target.value)} disabled={!hasAnyTakes}/><button type="button" onClick={()=>void toggleFullPreview()}><Minimize size={16}/> Salir (Esc)</button></div>}
       </main>
 
