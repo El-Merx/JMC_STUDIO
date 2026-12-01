@@ -49,8 +49,13 @@ test('Native synthetic duplex uses one callback clock, negotiated format and ind
     assert.ok(submitted >= 30);
     assert.equal(ordering, true);
     assert.equal(inputSignal, true);
-    assert.ok(result.renderedBlocks >= 20, JSON.stringify(result));
-    assert.ok(result.audibleLeftBlocks >= 20 && result.audibleRightBlocks >= 20);
+    // Require continuity, not merely the existence of nonzero samples. Initial pipeline priming is excluded.
+    assert.ok(result.renderedBlocks / result.callbackBlocks >= 0.95, `Duplex continuity below 95%: ${JSON.stringify(result)}`);
+    assert.equal(result.audibleLeftBlocks, result.renderedBlocks);
+    assert.equal(result.audibleRightBlocks, result.renderedBlocks);
+    assert.equal(result.captureDrops, 0);
+    assert.equal(result.outputDrops, 0);
+    assert.equal(gapCount, 0);
     assert.equal(result.callbackBlocks, result.renderedBlocks + result.silentBlocks);
     assert.equal(result.formatFaults, 0);
     assert.equal(result.deviceXruns, 0);
