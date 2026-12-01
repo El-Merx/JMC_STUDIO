@@ -6,7 +6,8 @@
  * Exact strip metrics: Standard 96px, Compact 76px, Master 116px anchored right.
  * Shared Contextual Right Dock (Plugins / Inspector) — never duplicates the console.
  */
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
 import { PluginBrowserDrawer } from './PluginBrowserDrawer';
 import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
@@ -156,6 +157,19 @@ function SignalConsoleStrips({
   const channelScroll = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ left: 0, max: 0 });
   const [openMenuTrackId, setOpenMenuTrackId] = useState<number | null>(null);
+  const [menuPosition, setMenuPosition] = useState<CSSProperties>({});
+  function openTrackMenu(trackId: number, anchor: DOMRect) {
+    const margin = 8;
+    const width = Math.min(224, window.innerWidth - margin * 2);
+    const left = Math.max(margin, Math.min(anchor.right - width, window.innerWidth - width - margin));
+    const below = window.innerHeight - anchor.bottom - margin;
+    const above = anchor.top - margin;
+    const useAbove = below < 260 && above > below;
+    setMenuPosition({ left, width, ...(useAbove
+      ? { bottom: window.innerHeight - anchor.top + 4, maxHeight: Math.max(0, above - 4) }
+      : { top: anchor.bottom + 4, maxHeight: Math.max(0, below - 4) }) });
+    setOpenMenuTrackId(trackId);
+  }
   const [dragOverTrackId, setDragOverTrackId] = useState<number | null>(null);
   const [dragOverEmpty, setDragOverEmpty] = useState(false);
   const stepWidth = density === 'compact' ? 76 : 96;
@@ -165,8 +179,20 @@ function SignalConsoleStrips({
   useEffect(() => {
     if (openMenuTrackId === null) return;
     const close = () => setOpenMenuTrackId(null);
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') close(); };
+    const onScroll = (event: Event) => {
+      if (!(event.target instanceof Element) || !event.target.closest('[data-atlas-floating-track-menu]')) close();
+    };
     window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', onScroll, true);
+    };
   }, [openMenuTrackId]);
 
   useEffect(() => {
@@ -264,7 +290,8 @@ function SignalConsoleStrips({
                   e.preventDefault();
                   e.stopPropagation();
                   onSelectScope(scopeKey);
-                  setOpenMenuTrackId(track.id);
+                  const button = e.currentTarget.querySelector(`[data-testid="track-menu-btn-${track.id}"]`);
+                  openTrackMenu(track.id, (button ?? e.currentTarget).getBoundingClientRect());
                 }}
                 onDragOver={(e) => {
                   if (!locked && e.dataTransfer.types.includes(JMC_PLUGIN_DRAG_MIME)) {
@@ -318,7 +345,8 @@ function SignalConsoleStrips({
                       title="Opciones de pista (clic derecho o menú)"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setOpenMenuTrackId(isMenuOpen ? null : track.id);
+                        if (isMenuOpen) setOpenMenuTrackId(null);
+                        else openTrackMenu(track.id, e.currentTarget.getBoundingClientRect());
                       }}
                       className="px-1 rounded text-[#A7B2C2] hover:text-white hover:bg-white/10 text-[11px] leading-none font-bold"
                     >
@@ -328,12 +356,14 @@ function SignalConsoleStrips({
                 </div>
 
                 {/* U05: Accessible Track Context Menu */}
-                {isMenuOpen && (
+                {isMenuOpen && createPortal(
                   <div
                     role="menu"
+                    data-atlas-floating-track-menu
                     data-testid={`track-context-menu-${track.id}`}
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute top-7 left-1 z-50 w-44 rounded-lg bg-[#11151E] border border-[#2E3647] shadow-2xl p-1.5 text-[11px] text-zinc-200 space-y-1"
+                    style={menuPosition}
+                    className="fixed z-[10000] overflow-y-auto rounded-lg bg-[#11151E] border border-[#2E3647] shadow-2xl p-2 text-xs text-zinc-200 space-y-1"
                   >
                     <div className="px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 truncate border-b border-white/10">
                       {track.name}
@@ -417,7 +447,7 @@ function SignalConsoleStrips({
                         🗑️ Eliminar pista
                       </button>
                     )}
-                  </div>
+                  </div>, document.body
                 )}
 
                 {/* 2. INPUT */}
