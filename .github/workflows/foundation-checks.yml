@@ -43,7 +43,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile reference VST3 host and bundles only
         run: |
-          $cfg = @('-S','native/vst3','-B','native/vst3/build-foundation','-DCMAKE_BUILD_TYPE=Release')
+          $cfg = @('-S','native/vst3','-B','native/vst3/build-foundation','-DCMAKE_BUILD_TYPE=Release','-DJMC_FOUNDATION_QA=ON')
           if ($IsWindows) { $cfg += @('-G','MinGW Makefiles') }
           cmake @cfg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -56,6 +56,10 @@ jobs:
       - name: F03 native graph and reference VST3 signal integrity
         run: |
           node --test tests/foundation-signal-integrity.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: F04 VST3 bus activation and instance state
+        run: |
+          node --test tests/foundation-vst-host.test.mjs tests/vst3-host.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Existing live monitor and multitrack regression
         run: |
