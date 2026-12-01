@@ -1859,7 +1859,7 @@ export default function App() {
                   setStatus('recording');
                   setCountInState(EMPTY_COUNT_IN);
                   setBannerNotice(
-                    `Grabando ${nativeBackend.toUpperCase()} · Canales [${armedChannels.join(', ')}] · ${sampleRate} Hz`
+                    `Grabando ${res.backend} · Canales [${armedChannels.join(', ')}] · ${res.sampleRate} Hz · Búfer real ${res.blockFrames ?? 'no informado'}${res.sampleRate !== sampleRate || res.blockFrames !== bufferFrames ? ' (configuración negociada)' : ''}`
                   );
                   scheduleAllTrackAudio(recordFromRef.current, actualStart, null);
                   launchTrackVisuals(recordFromRef.current, actualStart, null);
