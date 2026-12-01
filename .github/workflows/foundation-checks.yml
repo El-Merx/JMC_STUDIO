@@ -41,9 +41,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build native/signal/build-foundation --config Release -j 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile reference VST3 host and bundles only
+        run: |
+          $cfg = @('-S','native/vst3','-B','native/vst3/build-foundation','-DCMAKE_BUILD_TYPE=Release')
+          if ($IsWindows) { $cfg += @('-G','MinGW Makefiles') }
+          cmake @cfg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build native/vst3/build-foundation --config Release -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native duplex transport and device API tests
         run: |
           node --test tests/foundation-duplex.test.mjs tests/foundation-native-session.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: F03 native graph and reference VST3 signal integrity
+        run: |
+          node --test tests/foundation-signal-integrity.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Existing live monitor and multitrack regression
+        run: |
+          node --test tests/signal-live-322.test.mjs tests/unified-workflow-354.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   renderer-contract:
     runs-on: ubuntu-latest
