@@ -31,6 +31,8 @@ import { midiLiveService } from '../audio/midiLiveService';
 import { NativeSignalDevicesPanel, type NativeMonitorAction, type NativeMonitorPhase } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
 import { StorageManagerPanel } from './StorageManagerPanel';
+import { NativeTakeRecoveryPanel } from './NativeTakeRecoveryPanel';
+import type { NativeRecoveredTake } from '../utils/signalCoreClient';
 import { SignalTracePanel } from './SignalTracePanel';
 import { SignalDiagnostics } from './SignalDiagnostics';
 import { OriginPanel } from './OriginPanel';
@@ -76,6 +78,8 @@ interface SystemWorkspaceProps {
   liveStream: MediaStream | null;
   onOpenHardwareModal?: () => void;
   onBackupNow?: () => void;
+  onImportNativeTake?: (take:NativeRecoveredTake,channels:number[])=>Promise<void>;
+  nativeTakeImportBusy?: boolean;
 }
 
 const SECTIONS: { id: SystemSectionId; label: string; icon: typeof Mic }[] = [
@@ -116,6 +120,8 @@ export function SystemWorkspace({
   liveStream,
   onOpenHardwareModal,
   onBackupNow,
+  onImportNativeTake,
+  nativeTakeImportBusy=false,
 }: SystemWorkspaceProps) {
   const [section, setSection] = useState<SystemSectionId>(initialSection);
   const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
@@ -577,6 +583,7 @@ export function SystemWorkspace({
             <div className="atlas-sys-card">
               <StorageManagerPanel />
             </div>
+            {onImportNativeTake&&<div className="atlas-sys-card"><NativeTakeRecoveryPanel idle={!nativeTakeImportBusy&&(status==='stopped'||status==='paused')} onImport={onImportNativeTake}/></div>
           </div>
         )}
 
