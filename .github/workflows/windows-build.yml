@@ -2,7 +2,8 @@ name: ATLAS 3.5.4.1 Windows x64 consolidated engineering
 on:
   workflow_dispatch:
   push:
-    branches: [main, 'engineering/**']
+    # Foundation uses a focused core workflow until a consolidated candidate is requested.
+    branches: [main, 'engineering/**', '!engineering/atlas-foundation']
   pull_request:
 permissions:
   contents: read
