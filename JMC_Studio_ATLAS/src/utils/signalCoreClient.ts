@@ -45,11 +45,21 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const getSignalDevices = () => jsonFetch<SignalDevicesResponse>('/api/signal/devices');
 
+/** UI channels are 1-based; SIGNAL CORE and WAV channel IDs are 0-based. */
+export function toNativeChannelIndices(channels: readonly number[]): number[] {
+  if (!channels.length || channels.some(ch => !Number.isInteger(ch) || ch < 1 || ch > 32)) {
+    throw new Error('Selecciona entradas físicas válidas (1–32).');
+  }
+  return [...new Set(channels)].map(ch => ch - 1);
+}
+
 export function startNativeRecording(opts: {
   backend: 'synthetic' | 'wasapi-shared' | 'wasapi-exclusive' | 'asio';
   device?: string;
   arm: number[];
   sampleRate?: number;
+  /** Requested hardware block size; actual size is negotiated by the driver. */
+  block?: number;
   format?: 'float32' | 'pcm24';
   durationSec?: number;
   realtime?: boolean;
