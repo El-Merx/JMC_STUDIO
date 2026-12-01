@@ -604,7 +604,16 @@ class MidiLiveService {
       this.workspaceRoutes.clear();this.activeMonitorKeys.clear();this.workspaceGeneration=-1;
       if(this.compatProfile){this.state.sampleRate=this.compatProfile.sampleRate;this.state.blockSize=this.compatProfile.blockSize;this.compatProfile=null;}
       this.nativeLocked=false;this.state.audioOutputActive=false;this.state.lastError='';this.emit();
+      // Native release deliberately leaves the compatibility clock stopped. Reopen it
+      // explicitly only after the driver has confirmed shutdown and native routes are gone.
+      await this.configureOutputProfile({sampleRate:this.state.sampleRate,blockSize:this.state.blockSize});
     }finally{this.nativeSwitching=false;}
+  }
+
+  public markNativeMonitoringLost(message:string):void{
+    if(!this.nativeLocked||this.nativeSwitching)return;
+    this.nativeProfile=null;this.workspaceRevision++;
+    this.state.audioOutputActive=false;this.state.lastError=message;this.emit();
   }
 
   private async removeWorkspaceRoute(trackId:number): Promise<void> {
