@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openPluginStream } from './vst-host.mjs';
+import { createNativeTransport } from './native-transport.mjs';
 
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
@@ -284,6 +285,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     muted = false,
     solo = false,
     nativeInput = null,
+    busId = 'master',
     instanceId = null,
     stateBase64 = null,
   }) {
@@ -343,6 +345,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       dryOutDir: outDir,
       dryWriter,
       nativeInput: nativeInput ? { ...nativeInput } : null,
+      busId: typeof busId === 'string' ? busId : 'master',
       pendingOutputBlocks: [], // Queued processed blocks mixed into Master bus for continuous vocal monitoring (S10)
       inputPeak: 0,
       outputPeak: 0,
@@ -1194,7 +1197,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
   function updateTrackMix(trackId, { gain, pan, muted, solo, monitorMode, armed, busId, outputChannel, drumMap, outputBusMask } = {}) {
     const route = midiRoutes.get(String(trackId));
-    if (!route) return { ok: false, message: `Ruta MIDI ${trackId} no encontrada.` };
+    const pcmUpdated = nativeClock?.transport.updateMix(Number(trackId), { gain,pan,muted,solo,busId });
+    if (!route) return pcmUpdated ? {ok:true,trackId} : { ok: false, message: `Ruta MIDI ${trackId} no encontrada.` };
     if (Number.isFinite(Number(gain))) route.gain = Math.max(0, Math.min(4, Number(gain)));
     if (Number.isFinite(Number(pan))) route.pan = Math.max(-1, Math.min(1, Number(pan)));
     if (typeof muted === 'boolean') route.muted = muted;
@@ -1281,7 +1285,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
    * Measures pre-clip peaks & clipped sample count BEFORE soft limiting, applies Master gain ONCE,
    * and dispatches interleaved Float32 PCM + sequence metadata to all registered output sinks.
    */
-  async function renderRealtimeMasterBlock(frames = realtimeBlockSize, { hardwareToken = null, nativeMonitorBlocks = [], nativeMonitorWork = null } = {}) {
+  async function renderRealtimeMasterBlock(frames = realtimeBlockSize, { hardwareToken = null, nativeMonitorBlocks = [], nativeMonitorWork = null, hardwareSequence = null } = {}) {
     if (nativeClock && hardwareToken !== nativeClock.token) throw new Error('Hardware clock owns master rendering.');
     const hardwareMix = Boolean(nativeClock && hardwareToken === nativeClock.token);
     ensureScratchCapacity(frames);
@@ -1294,7 +1298,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     const anySolo =
       anyBusSolo ||
       [...midiRoutes.values()].some((r) => r.solo) ||
-      [...monitorSessions.values()].some((s) => s.solo);
+      [...monitorSessions.values()].some((s) => s.solo) ||
+      (hardwareMix && nativeClock.transport.hasSolo());
 
     // U08: Per-block bus accumulators (only allocated for existing group buses)
     const busAccum = new Map();
@@ -1383,6 +1388,22 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       }
     }
 
+    // Mix prepared PCM and click using the callback's absolute position, not a wall timer.
+    if (hardwareMix) nativeClock.transport.render(hardwareSequence,mixL,mixR,busAccum,anySolo,anyBusSolo);
+    if (hardwareMix && nativeMonitorWork) nativeMonitorBlocks = await nativeMonitorWork;
+    if (hardwareMix && !monitorMuted) for (const { session, block } of nativeMonitorBlocks) {
+      const targetBus = session.busId !== 'master' ? busAccum.get(session.busId) : null;
+      if (monitorSessions.get(String(session.trackId)) !== session || session.muted ||
+          (session.busId !== 'master' && !targetBus) || (anySolo && !session.solo && !targetBus?.bus.solo)) continue;
+      const gL = monitorGain * (session.pan > 0 ? Math.cos(session.pan * Math.PI / 2) : 1);
+      const gR = monitorGain * (session.pan < 0 ? Math.cos(session.pan * Math.PI / 2) : 1);
+      const l=targetBus?.L || mixL, r=targetBus?.R || mixR;
+      for (let i=0;i<frames;i++) {
+        l[i] += Number.isFinite(block.left[i]) ? block.left[i] * gL : 0;
+        r[i] += Number.isFinite(block.right[i]) ? block.right[i] * gR : 0;
+      }
+    }
+
     // U08: Sum real Group Buses into Master ONCE (zero accidental parallel Master path!)
     for (const { L: bL, R: bR, bus } of busAccum.values()) {
       const busAudible = anyBusSolo ? bus.solo : !bus.muted;
@@ -1405,18 +1426,6 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       bus.lastRms = Math.sqrt(bSumSq / frames);
     }
 
-    // Hardware input arrives from the same device callback as this master block.
-    // Apply track gain in processMonitorBlock, pan here, and global gain only at the master.
-    if (hardwareMix && nativeMonitorWork) nativeMonitorBlocks = await nativeMonitorWork;
-    if (hardwareMix) for (const { session, block } of nativeMonitorBlocks) {
-      if (monitorSessions.get(String(session.trackId)) !== session || session.muted || (anySolo && !session.solo)) continue;
-      const gL = session.pan > 0 ? Math.cos(session.pan * Math.PI / 2) : 1;
-      const gR = session.pan < 0 ? Math.cos(session.pan * Math.PI / 2) : 1;
-      for (let i = 0; i < frames; i++) {
-        mixL[i] += Number.isFinite(block.left[i]) ? block.left[i] * gL : 0;
-        mixR[i] += Number.isFinite(block.right[i]) ? block.right[i] * gR : 0;
-      }
-    }
     // S10: Mix queued compatibility live vocal/audio monitor blocks through the same Master bus
     if (!hardwareMix) for (const s of monitorSessions.values()) {
       if (s.pendingOutputBlocks.length === 0) continue;
@@ -1474,7 +1483,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     }
 
     // S02: Measure pre-clip peak & clipped sample count BEFORE soft limiting + interleave Float32 stereo PCM
-    const effMaster = masterMuted || monitorMuted ? 0 : masterGainLinear * monitorGain;
+    const effMaster = hardwareMix ? (masterMuted ? 0 : masterGainLinear) : (masterMuted || monitorMuted ? 0 : masterGainLinear * monitorGain);
     const pcmBuf = Buffer.allocUnsafe(frames * 8);
     let mPk = 0;
     let prePk = 0;
@@ -1711,7 +1720,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       validateNativeInput(s.nativeInput, profile.inputChannels);
     }
     const token = Symbol('native-clock');
-    nativeClock = { token, profile: Object.freeze({ ...profile }), lastSequence: -1, closing: false };
+    nativeClock = { token, profile: Object.freeze({ ...profile }), lastSequence: -1, closing: false, transport: createNativeTransport(profile) };
     nativeDeadlineMisses = 0; nativeBusyRoutes = 0;
     stopRealtimeOutput();
     const until = Date.now() + 5000;
@@ -1753,7 +1762,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
         }
         return results.filter(r => r.status === 'fulfilled').map(r => r.value);
       });
-      const mixed = await renderRealtimeMasterBlock(block.frames, { hardwareToken: token, nativeMonitorWork });
+      const mixed = await renderRealtimeMasterBlock(block.frames, { hardwareToken: token, nativeMonitorWork, hardwareSequence: block.sequence });
       // The returned left/right arrays are pre-master; the PCM is the actual limited master output.
       const samples = new Float32Array(block.frames * 2);
       for (let i = 0; i < samples.length; i++) samples[i] = mixed.pcmBuf.readFloatLE(i * 4);
@@ -1767,6 +1776,20 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     await Promise.allSettled([...nativeRoutePending.values()]);
     nativeClock = null;
     // Compatibility restarts only by an explicit caller, never implicitly during a device switch.
+  }
+
+  function nativeTransportControl(body = {}) {
+    if (!nativeClock || nativeClock.closing) throw Object.assign(new Error('Native device is not active'),{statusCode:409});
+    const t=nativeClock.transport;
+    switch(body.action){
+      case 'status':return t.status();
+      case 'track':return t.setTrack(body.track);
+      case 'configure':return t.configure(body);
+      case 'start':return t.start(body);
+      case 'stop':return t.stop();
+      case 'clear':return t.clear();
+      default:throw Object.assign(new Error('Invalid native transport action'),{statusCode:400});
+    }
   }
 
   function getSignalTrace() {
@@ -1838,6 +1861,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       engineRunning: realtimeRunning || Boolean(nativeClock),
       clockSource: nativeClock ? 'native' : 'compatibility',
       nativeProfile: nativeClock?.profile ?? null,
+      nativeTransport: nativeClock?.transport.status() ?? null,
       nativeDeadlineMisses,
       nativeBusyRoutes,
       outputSinksConnected: outputSinks.size,
@@ -1925,6 +1949,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     recordWsDrop,
     renderRealtimeMasterBlock,
     acquireNativeClock,
+    nativeTransportControl,
     renderNativeBlock,
     releaseNativeClock,
     startRealtimeOutput,
