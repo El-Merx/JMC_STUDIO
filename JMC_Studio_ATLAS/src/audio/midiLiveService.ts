@@ -667,10 +667,11 @@ class MidiLiveService {
     }).catch(() => {});
   }
 
-  public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number): Promise<{ started: number; missingVstiTracks: string[] }> {
+  public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number, armedMidiTrackId: number | null = null): Promise<{ started: number; missingVstiTracks: string[]; failedVstiTracks: string[] }> {
     await this.ensureAudioOutput();
     const playable: TrackState[] = [];
     const missingVstiTracks: string[] = [];
+    const failedVstiTracks: string[] = [];
     for (const t of tracks) {
       if (!t.midiClip?.notes?.length) continue;
       const hasVsti = Boolean(t.mix.vstiInstrument || t.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed));
@@ -680,10 +681,17 @@ class MidiLiveService {
       }
       playable.push(t);
     }
-    if (playable.length === 0) return { started: 0, missingVstiTracks };
+    if (playable.length === 0) return { started: 0, missingVstiTracks, failedVstiTracks };
 
     // U01: Sync all multitrack VSTi routes CONCURRENTLY so heavy instruments initialize in parallel
-    await Promise.allSettled(playable.map((t) => this.syncTrackToEngine(t, false)));
+    const sync = await Promise.allSettled(playable.map(t => this.syncTrackToEngine(t, t.id === armedMidiTrackId)));
+    const ready = playable.filter((t, i) => {
+      const result = sync[i];
+      if (result.status === 'fulfilled' && result.value) return true;
+      failedVstiTracks.push(t.name);
+      return false;
+    });
+    if (!ready.length) return { started: 0, missingVstiTracks, failedVstiTracks };
 
     // U01: Atomically start all MIDI clips on the exact same sample cursor (zero HTTP stagger)
     try {
@@ -691,7 +699,7 @@ class MidiLiveService {
         method: 'POST',
         headers: { ...H, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          entries: playable.map((t) => ({
+          entries: ready.map((t) => ({
             trackId: t.id,
             clip: t.midiClip,
             startSec: Math.max(0, startSec - (t.startSec ?? 0)),
@@ -700,7 +708,9 @@ class MidiLiveService {
       });
       if (r.ok) {
         const d = await r.json().catch(() => ({ started: [] }));
-        return { started: Array.isArray(d.started) ? d.started.length : playable.length, missingVstiTracks };
+        const startedIds = new Set<string>(Array.isArray(d.started) ? d.started.map(String) : []);
+        for (const t of ready) if (!startedIds.has(String(t.id))) failedVstiTracks.push(t.name);
+        return { started: ready.filter(t => startedIds.has(String(t.id))).length, missingVstiTracks, failedVstiTracks };
       }
       const d = await r.json().catch(() => null);
       this.state.lastError = d?.message || 'Error iniciando reproducción MIDI multipista.';
@@ -709,7 +719,8 @@ class MidiLiveService {
       this.state.lastError = e instanceof Error ? e.message : 'Error iniciando reproducción MIDI multipista.';
       this.emit();
     }
-    return { started: 0, missingVstiTracks };
+    failedVstiTracks.push(...ready.map(t => t.name));
+    return { started: 0, missingVstiTracks, failedVstiTracks };
   }
 
   public stopRealtimeMidiPlayback() {
