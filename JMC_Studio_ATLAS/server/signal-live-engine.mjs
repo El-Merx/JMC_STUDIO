@@ -160,6 +160,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
   let realtimeTimer = null;
   let realtimeRunning = false;
   let realtimeInFlight = false;
+  // External hardware clock owns rendering exclusively; no WebAudio timer or duplicate output sink.
+  let nativeClock = null;
+  let nativeRendering = false;
   let realtimeSampleRate = 48000;
   let realtimeBlockSize = 256;
   let nextTickNs = 0n;
@@ -277,7 +280,14 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     pan = 0.0,
     muted = false,
     solo = false,
+    nativeInput = null,
   }) {
+    if (nativeClock) {
+      sampleRate = nativeClock.profile.sampleRate;
+      blockSize = nativeClock.profile.blockFrames;
+      if (dryRecord) throw new Error('Native monitoring requires independent dry capture, not the legacy synchronous writer.');
+      validateNativeInput(nativeInput, nativeClock.profile.inputChannels);
+    }
     const prev = monitorSessions.get(String(trackId));
     // Open replacement stream BEFORE tearing down previous session (S04/S10 resilience)
     const stream = pluginPath
@@ -297,7 +307,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       await stopMonitorSession(trackId);
     }
 
-    const outDir = dryOutDir || fs.mkdtempSync(path.join(os.tmpdir(), `jmc-dry-t${trackId}-`));
+    const outDir = dryRecord ? (dryOutDir || fs.mkdtempSync(path.join(os.tmpdir(), `jmc-dry-t${trackId}-`))) : null;
     const dryWriter = dryRecord
       ? createIncrementalDryWavWriter(path.join(outDir, `track-${String(trackId)}-dry-raw.wav`), sampleRate)
       : null;
@@ -324,6 +334,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       dryRecord: Boolean(dryRecord),
       dryOutDir: outDir,
       dryWriter,
+      nativeInput: nativeInput ? { ...nativeInput } : null,
       pendingOutputBlocks: [], // Queued processed blocks mixed into Master bus for continuous vocal monitoring (S10)
       inputPeak: 0,
       outputPeak: 0,
@@ -374,7 +385,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
    *  3. On worker fault/crash: isolates fault, increments xruns, preserves dry RAW take untouched!
    *  4. Enqueues wet output into Master live sink queue when audible (S10).
    */
-  async function processMonitorBlock(trackId, inL, inR, { enqueueToMaster = false } = {}) {
+  async function processMonitorBlock(trackId, inL, inR, { enqueueToMaster = false, hardwareToken = null } = {}) {
+    if (nativeClock && hardwareToken !== nativeClock.token) throw new Error('Hardware clock owns input monitoring.');
+    const hardwareMix = Boolean(nativeClock && hardwareToken === nativeClock.token);
     const s = monitorSessions.get(String(trackId));
     if (!s) throw new Error(`Sesión de monitoreo no iniciada para pista ${trackId}.`);
     const t0 = performance.now();
@@ -401,11 +414,14 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       outL.set(inL.subarray(0, n));
       outR.set(inR.subarray(0, n));
 
-      if (s.stream && !s.bypassed && !s.faulted && !(lowLatencyMode && s.latencySamples > 256)) {
+      if (hardwareMix && s.faulted && !s.bypassed) {
+        outL.fill(0); outR.fill(0);
+      } else if (s.stream && !s.bypassed && !s.faulted && !(lowLatencyMode && s.latencySamples > 256 && !hardwareMix)) {
         const paramsToSend = s.pendingParams;
         s.pendingParams = null;
         try {
           const res = await s.stream.process(outL, outR, { params: paramsToSend || undefined });
+          if (hardwareMix && (res.L?.length !== n || res.R?.length !== n)) throw new Error('Plugin returned an incompatible audio block');
           outL = res.L;
           outR = res.R;
         } catch (e) {
@@ -422,7 +438,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     }
 
     // Apply monitor mute / gain safely (respect monitorMode === 'off' => true silence)
-    const effGain = !monitoringActive || monitorMuted || (s.muted && s.monitorMode !== 'on') ? 0 : monitorGain * s.gain;
+    const effGain = hardwareMix
+      ? (!monitoringActive || s.muted ? 0 : s.gain)
+      : (!monitoringActive || monitorMuted || (s.muted && s.monitorMode !== 'on') ? 0 : monitorGain * s.gain);
     let outPk = 0;
     for (let i = 0; i < outL.length; i++) {
       const l = Number.isFinite(outL[i]) ? outL[i] * effGain : 0;
@@ -560,8 +578,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     const key = String(trackId);
     const prev = midiRoutes.get(key);
     let stream = prev?.stream ?? null;
-    const effSr = Number(sampleRate) || realtimeSampleRate || 48000;
-    const effBlock = Number(blockSize) || realtimeBlockSize || 256;
+    const effSr = nativeClock?.profile.sampleRate ?? (Number(sampleRate) || realtimeSampleRate || 48000);
+    const effBlock = nativeClock?.profile.blockFrames ?? (Number(blockSize) || realtimeBlockSize || 256);
     const effPath = vstiPluginPath !== undefined ? vstiPluginPath : (prev?.vstiPluginPath ?? null);
 
     const needsNewStream =
@@ -1218,7 +1236,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
    * Measures pre-clip peaks & clipped sample count BEFORE soft limiting, applies Master gain ONCE,
    * and dispatches interleaved Float32 PCM + sequence metadata to all registered output sinks.
    */
-  async function renderRealtimeMasterBlock(frames = realtimeBlockSize) {
+  async function renderRealtimeMasterBlock(frames = realtimeBlockSize, { hardwareToken = null, nativeMonitorBlocks = [] } = {}) {
+    if (nativeClock && hardwareToken !== nativeClock.token) throw new Error('Hardware clock owns master rendering.');
+    const hardwareMix = Boolean(nativeClock && hardwareToken === nativeClock.token);
     ensureScratchCapacity(frames);
     const mixL = scratchMixL;
     const mixR = scratchMixR;
@@ -1284,8 +1304,8 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
         const busIsSoloed = Boolean(targetBus?.bus.solo);
         const audible = anySolo
           ? (route.solo || (busIsSoloed && !route.muted))
-          : (!route.muted || route.monitorMode === 'on');
-        const chGain = audible ? route.gain : 0;
+          : (hardwareMix ? !route.muted : (!route.muted || route.monitorMode === 'on'));
+        const chGain = audible && (!hardwareMix || !route.muted) ? route.gain : 0;
         const panAngle = ((route.pan + 1) * Math.PI) / 4;
         const gL = chGain * Math.cos(panAngle);
         const gR = chGain * Math.sin(panAngle);
@@ -1339,8 +1359,19 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       bus.lastRms = Math.sqrt(bSumSq / frames);
     }
 
-    // S10: Mix queued live vocal/audio monitor blocks through the same Master bus
-    for (const s of monitorSessions.values()) {
+    // Hardware input arrives from the same device callback as this master block.
+    // Apply track gain in processMonitorBlock, pan here, and global gain only at the master.
+    if (hardwareMix) for (const { session, block } of nativeMonitorBlocks) {
+      if (monitorSessions.get(String(session.trackId)) !== session || session.muted || (anySolo && !session.solo)) continue;
+      const gL = session.pan > 0 ? Math.cos(session.pan * Math.PI / 2) : 1;
+      const gR = session.pan < 0 ? Math.cos(session.pan * Math.PI / 2) : 1;
+      for (let i = 0; i < frames; i++) {
+        mixL[i] += Number.isFinite(block.left[i]) ? block.left[i] * gL : 0;
+        mixR[i] += Number.isFinite(block.right[i]) ? block.right[i] * gR : 0;
+      }
+    }
+    // S10: Mix queued compatibility live vocal/audio monitor blocks through the same Master bus
+    if (!hardwareMix) for (const s of monitorSessions.values()) {
       if (s.pendingOutputBlocks.length === 0) continue;
       const audible = anySolo ? s.solo : (!s.muted || s.monitorMode === 'on');
       const panAngle = ((s.pan + 1) * Math.PI) / 4;
@@ -1450,7 +1481,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       clippedSamples: blockClipped,
     };
 
-    for (const sink of outputSinks) {
+    if (!hardwareMix) for (const sink of outputSinks) {
       try {
         sink(pcmBuf, meta);
       } catch { /* isolate sink error */ }
@@ -1465,7 +1496,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
    * so sustained sample rate matches sampleRate exactly without starvation or overdrive.
    */
   function scheduleNextTick() {
-    if (!realtimeRunning) return;
+    if (!realtimeRunning || nativeClock) return;
     const periodNs = BigInt(Math.round((realtimeBlockSize * 1e9) / Math.max(8000, realtimeSampleRate)));
     const nowNs = process.hrtime.bigint();
     if (nextTickNs === 0n) nextTickNs = nowNs;
@@ -1549,8 +1580,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
   }
 
   function startRealtimeOutput({ sampleRate, blockSize } = {}) {
+    if (nativeClock) return { ok: true, running: true, clock: 'native', sampleRate: realtimeSampleRate, blockSize: realtimeBlockSize };
     const validSr = [44100, 48000, 96000];
-    const validBlocks = [128, 256, 512, 1024];
+    const validBlocks = [64, 128, 256, 512, 1024];
     if (sampleRate != null && validSr.includes(Number(sampleRate))) realtimeSampleRate = Number(sampleRate);
     if (blockSize != null && validBlocks.includes(Number(blockSize))) realtimeBlockSize = Number(blockSize);
     ensureScratchCapacity(realtimeBlockSize);
@@ -1579,11 +1611,89 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
   function addOutputSink(fn) {
     outputSinks.add(fn);
-    if (!realtimeRunning) startRealtimeOutput();
+    if (!realtimeRunning && !nativeClock) startRealtimeOutput();
     return () => {
       outputSinks.delete(fn);
       if (outputSinks.size === 0) stopRealtimeOutput();
     };
+  }
+
+  function validateNativeInput(input, channels) {
+    if (!input || !Number.isInteger(input.left) || input.left < 0 || input.left >= channels ||
+        (input.right != null && (!Number.isInteger(input.right) || input.right < 0 || input.right >= channels))) {
+      throw new Error('Select valid native input channels (zero based).');
+    }
+  }
+
+  // The caller must own the physical device for this entire lease. Existing streams must
+  // already match the negotiated profile; never change a plugin's clock behind its back.
+  async function acquireNativeClock(profile) {
+    if (nativeClock) throw new Error('Native clock already owned');
+    if (!Number.isInteger(profile?.sampleRate) || profile.sampleRate < 8000 ||
+        !Number.isInteger(profile.blockFrames) || profile.blockFrames < 16 || profile.blockFrames > 32768 ||
+        !Number.isInteger(profile.inputChannels) || profile.inputChannels < 1 || profile.outputChannels !== 2) {
+      throw new Error('Invalid negotiated hardware profile');
+    }
+    for (const r of [...monitorSessions.values(), ...midiRoutes.values()]) {
+      if (r.sampleRate !== profile.sampleRate || r.blockSize !== profile.blockFrames) throw new Error('Existing plugin route format differs from hardware; reopen routes first.');
+    }
+    for (const s of monitorSessions.values()) {
+      if (s.dryWriter) throw new Error('Stop legacy dry recording before switching clock.');
+      validateNativeInput(s.nativeInput, profile.inputChannels);
+    }
+    const token = Symbol('native-clock');
+    nativeClock = { token, profile: Object.freeze({ ...profile }), lastSequence: -1 };
+    stopRealtimeOutput();
+    const until = Date.now() + 5000;
+    while (realtimeInFlight && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 2));
+    if (realtimeInFlight) { nativeClock = null; throw new Error('Legacy renderer did not stop'); }
+    realtimeSampleRate = profile.sampleRate;
+    realtimeBlockSize = profile.blockFrames;
+    ensureScratchCapacity(realtimeBlockSize);
+    for (const s of monitorSessions.values()) s.pendingOutputBlocks.length = 0;
+    return token;
+  }
+
+  async function renderNativeBlock(token, block, { onDryInput } = {}) {
+    if (!nativeClock || token !== nativeClock.token || nativeRendering) throw new Error('Invalid or busy hardware clock lease');
+    const profile = nativeClock.profile;
+    if (block.frames !== profile.blockFrames || block.channels !== profile.inputChannels ||
+        !(block.samples instanceof Float32Array) || block.samples.length !== block.frames * block.channels ||
+        !Number.isSafeInteger(block.sequence) || block.sequence <= nativeClock.lastSequence) throw new Error('Invalid native capture block');
+    nativeClock.lastSequence = block.sequence;
+    nativeRendering = true;
+    try {
+      // Dry input is independent of arm, effects, monitor mute and master. The consumer
+      // must enqueue it without blocking; persistent disk/AV capture is a separate phase.
+      if (onDryInput) onDryInput(block);
+      const sessions = [...monitorSessions.values()];
+      const results = await Promise.allSettled(sessions.map(async session => {
+        validateNativeInput(session.nativeInput, profile.inputChannels);
+        const left = new Float32Array(block.frames), right = new Float32Array(block.frames);
+        const l = session.nativeInput.left, r = session.nativeInput.right ?? l;
+        for (let i = 0; i < block.frames; i++) {
+          left[i] = block.samples[i * block.channels + l];
+          right[i] = block.samples[i * block.channels + r];
+        }
+        const processed = await processMonitorBlock(session.trackId, left, right, { hardwareToken: token });
+        return { session, block: processed };
+      }));
+      const nativeMonitorBlocks = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+      for (const result of results) if (result.status === 'rejected') {
+        routeFaults++; lastEngineError = String(result.reason?.message || result.reason);
+      }
+      const mixed = await renderRealtimeMasterBlock(block.frames, { hardwareToken: token, nativeMonitorBlocks });
+      // The returned left/right arrays are pre-master; the PCM is the actual limited master output.
+      const samples = new Float32Array(block.frames * 2);
+      for (let i = 0; i < samples.length; i++) samples[i] = mixed.pcmBuf.readFloatLE(i * 4);
+      return { samples, sequence: block.sequence, frames: block.frames, sampleRate: profile.sampleRate };
+    } finally { nativeRendering = false; }
+  }
+
+  function releaseNativeClock(token) {
+    if (!nativeClock || token !== nativeClock.token || nativeRendering) throw new Error('Cannot release active or foreign native clock');
+    nativeClock = null;
+    // Compatibility restarts only by an explicit caller, never implicitly during a device switch.
   }
 
   function getSignalTrace() {
@@ -1652,7 +1762,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
 
     return {
       ok: true,
-      engineRunning: realtimeRunning,
+      engineRunning: realtimeRunning || Boolean(nativeClock),
+      clockSource: nativeClock ? 'native' : 'compatibility',
+      nativeProfile: nativeClock?.profile ?? null,
       outputSinksConnected: outputSinks.size,
       sampleRate: realtimeSampleRate,
       blockSize: realtimeBlockSize,
@@ -1696,6 +1808,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
   }
 
   async function shutdown() {
+    if (nativeClock) throw new Error('Close the native device session before engine shutdown');
     stopRealtimeOutput();
     outputSinks.clear();
     trackAudioTaps.clear();
@@ -1735,6 +1848,9 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
     updateConsumerStats,
     recordWsDrop,
     renderRealtimeMasterBlock,
+    acquireNativeClock,
+    renderNativeBlock,
+    releaseNativeClock,
     startRealtimeOutput,
     stopRealtimeOutput,
     addOutputSink,
@@ -1814,7 +1930,7 @@ export function createSignalLiveEngine({ openStream = openPluginStream } = {}) {
       };
     },
     active() {
-      return monitorSessions.size > 0 || [...midiRoutes.values()].some((r) => r.recording);
+      return Boolean(nativeClock) || monitorSessions.size > 0 || [...midiRoutes.values()].some((r) => r.recording);
     },
     shutdown,
   };
