@@ -172,6 +172,10 @@ export default function App() {
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
   const [tracks, setTracks] = useState<TrackState[]>(createInitialTracks);
   const [armedTrackId, setArmedTrackId] = useState<number>(0);
+  // Camera capture and MIDI audition are independent targets.
+  const [armedMidiTrackId, setArmedMidiTrackId] = useState<number | null>(null);
+  const armedMidiTrackIdRef = useRef<number | null>(null);
+  armedMidiTrackIdRef.current = armedMidiTrackId;
   const [forceLiveTrackId, setForceLiveTrackId] = useState<number | null>(null);
 
   const [durationMode, setDurationMode] = useState<DurationMode>('reference');
@@ -359,6 +363,9 @@ export default function App() {
   const visualTrack=cameraTracks.find(t=>t.id===editCamera&&t.videoUrl)??cameraTracks.find(t=>t.videoUrl);
   const activeTracks = useMemo(() => sessionChannels(tracks, template).map(playbackClipTrack), [tracks, template]);
   useEffect(()=>{studioAudioEngine.retainTrackGraphs(new Set(tracks.map(t=>t.id)));},[tracks]);
+  useEffect(() => {
+    if (armedMidiTrackId !== null && !activeTracks.some(t => t.id === armedMidiTrackId && (t.isInstrumentTrack || t.midiClip))) setArmedMidiTrackId(null);
+  }, [activeTracks, armedMidiTrackId]);
   const gridSpec = useMemo(() => getGridSpec(template, aspectRatio), [template, aspectRatio]);
 
   // Keep armedTrackId within visible template bounds
@@ -642,7 +649,7 @@ export default function App() {
   useEffect(() => {
     for (const t of activeTracks) {
       if (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument) {
-        void midiLiveService.syncTrackToEngine(t, t.id === armedTrackId);
+        void midiLiveService.syncTrackToEngine(t, t.id === (t.id >= 8 ? armedMidiTrackId : armedTrackId));
       } else {
         void midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId);
       }
@@ -680,12 +687,10 @@ export default function App() {
         });
       }
     }
-  }, [activeTracks, armedTrackId]);
+  }, [activeTracks, armedTrackId, armedMidiTrackId]);
 
   useEffect(() => {
-    if (hardware.settings.audioOutputDeviceId) {
-      void midiLiveService.applyOutputSink(hardware.settings.audioOutputDeviceId);
-    }
+    void midiLiveService.applyOutputSink(hardware.settings.audioOutputDeviceId);
   }, [hardware.settings.audioOutputDeviceId]);
 
   useEffect(() => {
@@ -793,6 +798,7 @@ export default function App() {
       } else {
         setBannerNotice(`Pista "${t.name}" eliminada de la sesión (archivos en disco conservados).`);
       }
+      setArmedMidiTrackId(current => current === trackId ? null : current);
       if (selectedTrackId === trackId) {
         const fallback = tracks.find((x) => x.id !== trackId);
         if (fallback) setSelectedTrackId(fallback.id);
@@ -870,6 +876,7 @@ export default function App() {
             };
           })
         );
+        if (isInstrument && trackId >= 8) setArmedMidiTrackId(trackId);
         setBannerNotice(`${isInstrument ? 'Instrumento VSTi' : 'Efecto VST3'} "${slot.pluginName}" cargado en ${tr.name}.`);
         let autoOpen = true;
         try { autoOpen = localStorage.getItem('jmc.atlas.autoOpenPluginGui') !== 'false'; } catch {}
@@ -994,7 +1001,11 @@ export default function App() {
     ) => {
       const candidates = activeTracksRef.current.filter((t) => t.id !== excludeTrackId);
       // Fire realtime blockwise VSTi MIDI clip playback immediately (zero offline prerender wait!)
-      void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec).then((res) => {
+      void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec, armedMidiTrackIdRef.current).then((res) => {
+        if (res.failedVstiTracks.length > 0) {
+          setBannerNotice(`No se pudo iniciar VSTi en: ${res.failedVstiTracks.join(', ')}. Revisa Signal Trace.`);
+          return;
+        }
         const hasOtherAudio = candidates.some((t) => Boolean(t.audioBuffer || t.videoUrl));
         if (res.missingVstiTracks.length > 0 && res.started === 0 && !hasOtherAudio) {
           const preview = res.missingVstiTracks.slice(0, 3).join(', ');
@@ -1975,7 +1986,11 @@ export default function App() {
 
   // Track Actions
   const handleSelectArm = useCallback((trackId: number) => {
-    if(trackId>=8)return;
+    if (trackId >= 8) {
+      const track = activeTracksRef.current.find(t => t.id === trackId);
+      if (track && (track.isInstrumentTrack || track.midiClip)) setArmedMidiTrackId(trackId);
+      return;
+    }
     setArmedTrackId(trackId);
     setForceLiveTrackId(null);
   }, []);
@@ -2685,7 +2700,7 @@ export default function App() {
         onSelectTrack={(id) => {
           setSelectedTrackId(id);
           const tr = activeTracks.find((t) => t.id === id);
-          if (tr && !tr.audioOnly) handleSelectArm(id);
+          if (tr && (!tr.audioOnly || tr.isInstrumentTrack || tr.midiClip)) handleSelectArm(id);
         }}
         template={template}
         aspectRatio={aspectRatio}
@@ -3315,7 +3330,7 @@ export default function App() {
 
       {workspace==='edit'&&editMode==='video'&&imageInspector&&(()=>{const selected=visualTrack;return <aside className="reset-image-inspector" aria-label="Inspector de imagen"><header><strong>Imagen</strong><span>Vista previa en directo</span></header><div className="comfort-image-target"><label>Toma <select aria-label="Toma para efectos visuales" value={selected?.id??''} onChange={e=>selectImageTake(Number(e.target.value))}><option value="" disabled>Selecciona una toma</option>{cameraTracks.filter(t=>t.videoUrl).map(t=><option key={t.id} value={t.id}>{t.id+1} · {t.name}</option>)}</select></label>{selected&&<button type="button" disabled={status!=='stopped'&&status!=='paused'} onClick={()=>handleSeek(Math.max(0,(selected.startSec??0)+selected.mix.syncOffsetMs/1000+(selected.clipRegions?.[0]?regionStart(selected.clipRegions[0]):0)+.02))} title="Buscar el primer fotograma visible de la toma">Ver inicio</button>}</div><VisualInspector track={selected} locked={status==='recording'||status==='counting_in'||status==='exporting'} onChange={(id,visualFx)=>setTracks(prev=>prev.map(t=>t.id===id&&!t.audioOnly?{...t,visualFx}:t))}/></aside>;})()}
 
-      {editorVisited && <div className="jmc-editor-workspace" hidden={workspace!=='edit'||editMode==='video'}><TrackTimeline syncMode={editMode==='sync'} onInspect={id=>{if(cameraTracks.some(t=>t.id===id&&t.videoUrl))setEditCamera(id);}} onOpenPianoRoll={(tid)=>setPianoRollTrackId(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onAssignVstToTrack={(tid,p,idx,name,isInst)=>void handleAssignVstToTrack(tid,p,idx,name,isInst)} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
+      {editorVisited && <div className="jmc-editor-workspace" hidden={workspace!=='edit'||editMode==='video'}><TrackTimeline syncMode={editMode==='sync'} onInspect={id=>{if(cameraTracks.some(t=>t.id===id&&t.videoUrl))setEditCamera(id);}} onOpenPianoRoll={(tid)=>setPianoRollTrackId(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onAssignVstToTrack={(tid,p,idx,name,isInst)=>void handleAssignVstToTrack(tid,p,idx,name,isInst)} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedMidiTrackId ?? armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={handleSelectArm}
         clipLocked={status!=='stopped'&&status!=='paused'} onClips={(id,regions)=>{if(statusRef.current!=='stopped'&&statusRef.current!=='paused')return false;const t=tracks.find(t=>t.id===id);if(!t?.audioBuffer)return false;try{const next=regions===undefined?undefined:clipRegions(originalClipAudio(t.audioBuffer).duration,regions);renderClipAudio(t.audioBuffer,next);setTracks(prev=>prev.map(p=>p.id===id?{...p,clipRegions:next}:p));const el=videoElementsRef.current.get(id);if(el&&t.videoUrl){const p=visualPlan(playbackBaseOffsetRef.current,{...t,clipRegions:next});try{el.currentTime=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);}catch{}}return true;}catch(e){setBannerNotice(e instanceof Error?e.message:'No se pudo aplicar el clip.');return false;}}} onOffset={(id,ms)=>handleUpdateTrackMix(id,{syncOffsetMs:ms})} onUpdateMix={handleUpdateTrackMix} onAlign={async id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=activeTracksRef.current.find(x=>x.id===id);if(!t?.blob||!t.audioBuffer||t.audioOnly)return;const encoded=await studioAudioEngine.decodeAudioBlob(t.blob);const m=encoded?plausibleAvMatch(matchRecordedAudio(originalClipAudio(t.audioBuffer),encoded),t.trimStartSec||0):null;if(!m){setBannerNotice('No hay coincidencia clara o el desplazamiento difiere demasiado de la estimación. Conservé el ajuste anterior.');return;}if(!['stopped','paused'].includes(statusRef.current))return;setTracks(prev=>prev.map(x=>x.id===id&&x.blob===t.blob?{...x,trimStartSec:m.offsetSec,mix:{...x.mix,videoAdvanceMs:0}}:x));const el=videoElementsRef.current.get(id);if(el){const plan=visualPlan(playbackBaseOffsetRef.current,{...t,trimStartSec:m.offsetSec,mix:{...t.mix,videoAdvanceMs:0}});try{el.currentTime=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));}catch{}}setBannerNotice(`Imagen recalibrada: ${Math.round(m.offsetSec*1000)} ms. Comprueba la sincronía.`);}} mixDisabled={status==='exporting'} markers={markers} onMarkers={setMarkers} loopRange={loopRange} onLoop={setLoopRange}/></div>}
 
@@ -3325,6 +3340,7 @@ export default function App() {
           locked={status==='exporting'||status==='recording'||status==='counting_in'}
           tracks={activeTracks}
           armedTrackId={armedTrackId}
+          armedMidiTrackId={armedMidiTrackId}
           master={master}
           metronome={metronome}
           onUpdateTrackMix={handleUpdateTrackMix}
