@@ -1,0 +1,40 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {snapshotTracks,restoreSavedTrackFields} from '../src/utils/recovery.ts';
+import {migrateBacking,sessionChannels} from '../src/utils/backingTracks.ts';
+import {midiLiveService} from '../src/audio/midiLiveService.ts';
+const track=(id,extra={})=>({id,name:'Track '+id,accentColor:'#fff',mirrored:false,zoom:1,fitMode:'cover',blob:null,videoUrl:null,audioBuffer:null,durationSec:0,trimStartSec:0,source:'empty',mix:{},...extra});
+test('Saved project and recovery retain MIDI, physical route, automation and stable instrument IDs',()=>{
+  const midiClip={name:'Piano',ppq:480,notes:[{id:'n1',pitch:60,channel:0,startSec:0,durationSec:1,velocity:100}],controls:[]};
+  const inputRoute={deviceId:'ASIO device',leftChannel:0,rightChannel:0,mono:true};
+  const automationLanes=[{id:'a',target:'volume',label:'Volume',min:0,max:100,enabled:true,points:[{timeSec:0,value:80}]}];
+  const original=track(27,{audioOnly:true,isInstrumentTrack:true,midiClip,inputRoute,automationLanes,linkedCameraSlot:2,mix:{vstiInstrument:{instanceId:'piano-27',pluginPath:'piano.vst3',parameters:{0:.5}}}});
+  const saved=snapshotTracks([original])[0];
+  const restored={...track(saved.id),...restoreSavedTrackFields(saved),mix:saved.mix};
+  assert.deepEqual(restored.midiClip,midiClip);assert.deepEqual(restored.inputRoute,inputRoute);
+  assert.deepEqual(restored.automationLanes,automationLanes);assert.equal(restored.linkedCameraSlot,2);
+  assert.equal(restored.isInstrumentTrack,true);assert.equal(restored.mix.vstiInstrument.instanceId,'piano-27');
+  const legacy=track(1,{audioOnly:true,blob:new Blob(['audio'])});
+  const duplicate=track(27,{audioOnly:true,isInstrumentTrack:true});
+  const all=migrateBacking([legacy,restored,duplicate],[track(0),track(1)]);
+  assert.deepEqual(all.map(t=>t.id),[0,1,8,27,9]);
+  assert.equal(sessionChannels(all,2).find(t=>t.id===27).midiClip.notes[0].pitch,60);
+});
+test('Workspace route reconciliation releases old project workers even when track IDs are reused',async(t)=>{
+  const calls=[];
+  t.mock.method(midiLiveService,'syncTrackToEngine',async(tr,armed)=>{calls.push(['sync',tr.id,armed]);return true;});
+  t.mock.method(midiLiveService,'syncAudioMonitorTrack',async(tr)=>{calls.push(['monitor',tr.id]);return true;});
+  t.mock.method(globalThis,'fetch',async(url,req)=>{
+    calls.push([url,JSON.parse(req.body).trackId]);
+    return {ok:true,json:async()=>({ok:true})};
+  });
+  const piano=track(12,{audioOnly:true,isInstrumentTrack:true});
+  await midiLiveService.reconcileWorkspaceTracks([piano],0,12,1);
+  assert.deepEqual(calls,[['sync',12,true]]);
+  calls.length=0;
+  await midiLiveService.reconcileWorkspaceTracks([piano],0,12,2);
+  assert.deepEqual(calls,[['/api/live/midi/route/delete',12],['/api/live/monitor/stop',12],['sync',12,true]]);
+  calls.length=0;
+  await midiLiveService.reconcileWorkspaceTracks([],0,null,2);
+  assert.deepEqual(calls,[['/api/live/midi/route/delete',12],['/api/live/monitor/stop',12]]);
+});
