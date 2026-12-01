@@ -20,8 +20,7 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
-function writeFloat32StereoWav(filePath, leftChunks, rightChunks, sampleRate) {
-  const totalFrames = leftChunks.reduce((acc, c) => acc + c.length, 0);
+function buildFloat32StereoWavHeader(totalFrames, sampleRate) {
   const dataBytes = totalFrames * 8;
   const header = Buffer.alloc(44);
   header.write('RIFF', 0);
@@ -37,22 +36,48 @@ function writeFloat32StereoWav(filePath, leftChunks, rightChunks, sampleRate) {
   header.writeUInt16LE(32, 34);
   header.write('data', 36);
   header.writeUInt32LE(dataBytes, 40);
+  return header;
+}
 
-  const out = Buffer.alloc(44 + dataBytes);
-  header.copy(out, 0);
-  let off = 44;
-  for (let c = 0; c < leftChunks.length; c++) {
-    const l = leftChunks[c];
-    const r = rightChunks[c];
-    for (let i = 0; i < l.length; i++) {
-      out.writeFloatLE(l[i], off);
-      out.writeFloatLE(r[i], off + 4);
-      off += 8;
-    }
-  }
+/**
+ * S08: Incremental O(blockSize) streaming dry RAW WAV writer.
+ * Keeps constant RAM regardless of session duration and preserves every flushed sample on disk
+ * even if a monitor plugin crashes mid-take.
+ */
+function createIncrementalDryWavWriter(filePath, sampleRate) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, out);
-  return { filePath, totalFrames, bytes: out.length };
+  const fd = fs.openSync(filePath, 'w');
+  const initialHeader = buildFloat32StereoWavHeader(0, sampleRate);
+  fs.writeSync(fd, initialHeader, 0, 44, 0);
+  let writePos = 44;
+  let totalFrames = 0;
+  let closed = false;
+  let scratch = Buffer.allocUnsafe(1024 * 8);
+
+  return {
+    filePath,
+    append(inL, inR, n) {
+      if (closed || n <= 0) return;
+      const bytesNeeded = n * 8;
+      if (scratch.length < bytesNeeded) scratch = Buffer.allocUnsafe(bytesNeeded);
+      for (let i = 0; i < n; i++) {
+        scratch.writeFloatLE(inL[i], i * 8);
+        scratch.writeFloatLE(inR[i], i * 8 + 4);
+      }
+      fs.writeSync(fd, scratch, 0, bytesNeeded, writePos);
+      writePos += bytesNeeded;
+      totalFrames += n;
+    },
+    finalize() {
+      if (closed) return { filePath, totalFrames, bytes: 44 + totalFrames * 8 };
+      closed = true;
+      const finalHeader = buildFloat32StereoWavHeader(totalFrames, sampleRate);
+      fs.writeSync(fd, finalHeader, 0, 44, 0);
+      fs.closeSync(fd);
+      return { filePath, totalFrames, bytes: 44 + totalFrames * 8 };
+    },
+    get totalFrames() { return totalFrames; },
+  };
 }
 
 export function createSignalLiveEngine() {
@@ -70,20 +95,55 @@ export function createSignalLiveEngine() {
   const latencySamplesMs = [];
   let xruns = 0;
   let droppedBlocks = 0;
+  let skippedTicks = 0;
+  let overruns = 0;
+  let underruns = 0;
+  let wsDroppedFrames = 0;
+  let clippedSamplesBeforeLimit = 0;
+  let lastPreClipPeak = 0;
+  let routeFaults = 0;
 
-  // ==================== P2: REALTIME CONTINUOUS OUTPUT SINK + SIGNAL TRACE TELEMETRY ====================
+  // Consumer demand/watermark feedback from AudioWorklet via WebSocket (S01/S03)
+  let consumerStats = {
+    bufferedFrames: 0,
+    targetFrames: 512,
+    underruns: 0,
+    overruns: 0,
+    seqGaps: 0,
+    updatedAt: 0,
+  };
+
+  // ==================== P2 / 3.5.1: REALTIME HIGH-PRECISION OUTPUT SINK + SIGNAL TRACE TELEMETRY ====================
   const outputSinks = new Set(); // fn(interleavedFloat32Buffer: Buffer, meta)
   let realtimeTimer = null;
   let realtimeRunning = false;
   let realtimeInFlight = false;
   let realtimeSampleRate = 48000;
   let realtimeBlockSize = 256;
+  let nextTickNs = 0n;
+  let sequenceCounter = 0;
   let blocksRendered = 0;
   let framesProcessed = 0;
   let masterPeak = 0;
   let masterRms = 0;
   let masterGainLinear = 1.0;
   let masterMuted = false;
+  let transportContext = { playing: false, tempo: 120, sigNum: 4, sigDen: 4 };
+
+  // Preallocated scratch buffers for realtime master mix (S02)
+  let scratchMixL = new Float32Array(realtimeBlockSize);
+  let scratchMixR = new Float32Array(realtimeBlockSize);
+  let scratchSilent = new Float32Array(realtimeBlockSize);
+  let scratchPcmBuf = Buffer.allocUnsafe(realtimeBlockSize * 8);
+
+  function ensureScratchCapacity(frames) {
+    if (scratchMixL.length !== frames) {
+      scratchMixL = new Float32Array(frames);
+      scratchMixR = new Float32Array(frames);
+      scratchSilent = new Float32Array(frames);
+      scratchPcmBuf = Buffer.allocUnsafe(frames * 8);
+    }
+  }
 
   // Signal Trace real counters
   let midiEventsReceived = 0;
@@ -103,45 +163,107 @@ export function createSignalLiveEngine() {
   function recordBlockLatency(ms, budgetMs) {
     latencySamplesMs.push(ms);
     if (latencySamplesMs.length > 512) latencySamplesMs.shift();
-    if (budgetMs > 0 && ms > budgetMs) xruns++;
+    if (budgetMs > 0 && ms > budgetMs) {
+      xruns++;
+      overruns++;
+    }
+  }
+
+  function updateConsumerStats(stats = {}) {
+    if (Number.isFinite(Number(stats.bufferedFrames))) consumerStats.bufferedFrames = Math.max(0, Number(stats.bufferedFrames));
+    if (Number.isFinite(Number(stats.targetFrames))) consumerStats.targetFrames = Math.max(128, Number(stats.targetFrames));
+    if (Number.isFinite(Number(stats.underruns))) {
+      consumerStats.underruns = Math.max(0, Number(stats.underruns));
+      underruns = consumerStats.underruns;
+    }
+    if (Number.isFinite(Number(stats.overruns))) consumerStats.overruns = Math.max(0, Number(stats.overruns));
+    if (Number.isFinite(Number(stats.seqGaps))) consumerStats.seqGaps = Math.max(0, Number(stats.seqGaps));
+    consumerStats.updatedAt = Date.now();
+  }
+
+  function recordWsDrop(count = 1) {
+    wsDroppedFrames += Math.max(1, Number(count) || 1);
+    droppedBlocks += Math.max(1, Number(count) || 1);
   }
 
   function getMetrics() {
     const sorted = [...latencySamplesMs].sort((a, b) => a - b);
+    const blockPeriodMs = (realtimeBlockSize / Math.max(1, realtimeSampleRate)) * 1000;
+    const queueLatencyMs = (consumerStats.bufferedFrames / Math.max(1, realtimeSampleRate)) * 1000;
     return {
       blocksMeasured: sorted.length,
       blocksRendered,
       framesProcessed,
+      sequence: sequenceCounter,
       sampleRate: realtimeSampleRate,
       blockSize: realtimeBlockSize,
+      blockPeriodMs: Number(blockPeriodMs.toFixed(3)),
       p50Ms: Number(percentile(sorted, 50).toFixed(3)),
       p95Ms: Number(percentile(sorted, 95).toFixed(3)),
       p99Ms: Number(percentile(sorted, 99).toFixed(3)),
       xruns,
       droppedBlocks,
+      skippedTicks,
+      overruns,
+      underruns,
+      wsDroppedFrames,
+      clippedSamplesBeforeLimit,
+      lastPreClipPeak: Number(lastPreClipPeak.toFixed(4)),
+      routeFaults,
+      consumerBufferedFrames: consumerStats.bufferedFrames,
+      consumerTargetFrames: consumerStats.targetFrames,
+      consumerOverruns: consumerStats.overruns,
+      consumerSeqGaps: consumerStats.seqGaps,
+      queueLatencyMs: Number(queueLatencyMs.toFixed(2)),
     };
   }
 
-  // ==================== LIVE-03: PERSISTENT AUDIO MONITORING + DRY RAW CAPTURE ====================
+  // ==================== LIVE-03 / S08 / S10: PERSISTENT AUDIO MONITORING + INCREMENTAL DRY RAW CAPTURE ====================
 
   async function startMonitorSession({
     trackId,
     pluginPath,
     classIndex = 0,
-    sampleRate = 48000,
-    blockSize = 256,
+    sampleRate = realtimeSampleRate || 48000,
+    blockSize = realtimeBlockSize || 256,
     params = {},
     dryRecord = true,
     dryOutDir,
+    monitorMode = 'on',
+    armed = true,
+    gain = 1.0,
+    pan = 0.0,
+    muted = false,
+    solo = false,
   }) {
-    await stopMonitorSession(trackId);
+    const prev = monitorSessions.get(String(trackId));
+    // Open replacement stream BEFORE tearing down previous session (S04/S10 resilience)
     const stream = pluginPath
-      ? await openPluginStream({ pluginPath, classIndex, sampleRate, block: blockSize, params, timeoutMs: 2500 })
+      ? await openPluginStream({
+          pluginPath,
+          classIndex,
+          sampleRate,
+          block: blockSize,
+          params,
+          timeoutMs: 2500,
+          startupTimeoutMs: 25000,
+          ...transportContext,
+        })
+      : null;
+
+    if (prev) {
+      await stopMonitorSession(trackId);
+    }
+
+    const outDir = dryOutDir || fs.mkdtempSync(path.join(os.tmpdir(), `jmc-dry-t${trackId}-`));
+    const dryWriter = dryRecord
+      ? createIncrementalDryWavWriter(path.join(outDir, `track-${String(trackId)}-dry-raw.wav`), sampleRate)
       : null;
 
     const session = {
       trackId,
       pluginPath: pluginPath || null,
+      pluginName: pluginPath ? path.basename(pluginPath) : null,
       classIndex,
       sampleRate,
       blockSize,
@@ -151,10 +273,16 @@ export function createSignalLiveEngine() {
       faulted: false,
       faultReason: null,
       bypassed: false,
+      monitorMode: String(monitorMode || 'on'),
+      armed: Boolean(armed),
+      gain: Number.isFinite(Number(gain)) ? Math.max(0, Math.min(4, Number(gain))) : 1.0,
+      pan: Number.isFinite(Number(pan)) ? Math.max(-1, Math.min(1, Number(pan))) : 0.0,
+      muted: Boolean(muted),
+      solo: Boolean(solo),
       dryRecord: Boolean(dryRecord),
-      dryOutDir: dryOutDir || fs.mkdtempSync(path.join(os.tmpdir(), `jmc-dry-t${trackId}-`)),
-      dryL: [],
-      dryR: [],
+      dryOutDir: outDir,
+      dryWriter,
+      pendingOutputBlocks: [], // Queued processed blocks mixed into Master bus for continuous vocal monitoring (S10)
       inputPeak: 0,
       outputPeak: 0,
       clipping: false,
@@ -169,10 +297,11 @@ export function createSignalLiveEngine() {
       blockSize,
       latencySamples: session.latencySamples,
       dryRecord: session.dryRecord,
+      monitorMode: session.monitorMode,
     };
   }
 
-  function updateMonitorParams(trackId, { params, bypassed } = {}) {
+  function updateMonitorParams(trackId, { params, bypassed, monitorMode, armed, gain, pan, muted, solo } = {}) {
     const s = monitorSessions.get(String(trackId));
     if (!s) throw new Error(`No hay sesión de monitoreo activa en pista ${trackId}.`);
     if (params && typeof params === 'object') {
@@ -180,22 +309,36 @@ export function createSignalLiveEngine() {
       s.pendingParams = { ...(s.pendingParams || {}), ...params };
     }
     if (typeof bypassed === 'boolean') s.bypassed = bypassed;
-    return { ok: true, trackId, params: s.params, bypassed: s.bypassed };
+    if (typeof monitorMode === 'string') s.monitorMode = monitorMode;
+    if (typeof armed === 'boolean') s.armed = armed;
+    if (Number.isFinite(Number(gain))) s.gain = Math.max(0, Math.min(4, Number(gain)));
+    if (Number.isFinite(Number(pan))) s.pan = Math.max(-1, Math.min(1, Number(pan)));
+    if (typeof muted === 'boolean') s.muted = muted;
+    if (typeof solo === 'boolean') s.solo = solo;
+    return {
+      ok: true,
+      trackId,
+      params: s.params,
+      bypassed: s.bypassed,
+      monitorMode: s.monitorMode,
+      armed: s.armed,
+    };
   }
 
   /**
    * Process one consecutive stereo Float32 block:
-   *  1. Splits dry input BEFORE inserts and appends to RAW recording buffer if dryRecord=true.
+   *  1. Splits dry input BEFORE inserts and writes incrementally to disk if dryRecord=true (S08).
    *  2. Streams block through persistent VST3 worker (keeping continuous plugin state).
    *  3. On worker fault/crash: isolates fault, increments xruns, preserves dry RAW take untouched!
+   *  4. Enqueues wet output into Master live sink queue when audible (S10).
    */
-  async function processMonitorBlock(trackId, inL, inR) {
+  async function processMonitorBlock(trackId, inL, inR, { enqueueToMaster = false } = {}) {
     const s = monitorSessions.get(String(trackId));
     if (!s) throw new Error(`Sesión de monitoreo no iniciada para pista ${trackId}.`);
     const t0 = performance.now();
     const n = Math.min(inL.length, inR.length);
 
-    // Measure input peak & capture DRY RAW BEFORE inserts
+    // Measure input peak & capture DRY RAW BEFORE inserts (S08 incremental writer)
     let inPk = 0;
     for (let i = 0; i < n; i++) {
       const a = Math.max(Math.abs(inL[i]), Math.abs(inR[i]));
@@ -203,34 +346,41 @@ export function createSignalLiveEngine() {
     }
     s.inputPeak = inPk;
 
-    if (s.dryRecord) {
-      s.dryL.push(new Float32Array(inL.subarray(0, n)));
-      s.dryR.push(new Float32Array(inR.subarray(0, n)));
+    if (s.dryRecord && s.dryWriter) {
+      s.dryWriter.append(inL, inR, n);
     }
 
-    let outL = new Float32Array(inL.subarray(0, n));
-    let outR = new Float32Array(inR.subarray(0, n));
+    const monitoringActive =
+      s.monitorMode === 'on' || (s.monitorMode === 'auto' && s.armed);
 
-    if (s.stream && !s.bypassed && !s.faulted && !(lowLatencyMode && s.latencySamples > 256)) {
-      const paramsToSend = s.pendingParams;
-      s.pendingParams = null;
-      try {
-        const res = await s.stream.process(outL, outR, { params: paramsToSend || undefined });
-        outL = res.L;
-        outR = res.R;
-      } catch (e) {
-        s.faulted = true;
-        s.faultReason = e instanceof Error ? e.message : 'plugin_worker_fault';
-        xruns++;
-        droppedBlocks++;
-        // Protected safe silence on monitor output (explicitly flagged faulted; NEVER silent dry bypass)
-        outL = new Float32Array(n);
-        outR = new Float32Array(n);
+    let outL = new Float32Array(n);
+    let outR = new Float32Array(n);
+    if (monitoringActive) {
+      outL.set(inL.subarray(0, n));
+      outR.set(inR.subarray(0, n));
+
+      if (s.stream && !s.bypassed && !s.faulted && !(lowLatencyMode && s.latencySamples > 256)) {
+        const paramsToSend = s.pendingParams;
+        s.pendingParams = null;
+        try {
+          const res = await s.stream.process(outL, outR, { params: paramsToSend || undefined });
+          outL = res.L;
+          outR = res.R;
+        } catch (e) {
+          s.faulted = true;
+          s.faultReason = e instanceof Error ? e.message : 'plugin_worker_fault';
+          xruns++;
+          droppedBlocks++;
+          routeFaults++;
+          // Protected safe silence on monitor output (explicitly flagged faulted; NEVER silent dry bypass)
+          outL = new Float32Array(n);
+          outR = new Float32Array(n);
+        }
       }
     }
 
-    // Apply monitor mute / gain safely
-    const effGain = monitorMuted ? 0 : monitorGain;
+    // Apply monitor mute / gain safely (respect monitorMode === 'off' => true silence)
+    const effGain = !monitoringActive || monitorMuted || (s.muted && s.monitorMode !== 'on') ? 0 : monitorGain * s.gain;
     let outPk = 0;
     for (let i = 0; i < outL.length; i++) {
       const l = Number.isFinite(outL[i]) ? outL[i] * effGain : 0;
@@ -244,6 +394,15 @@ export function createSignalLiveEngine() {
     s.clipping = outPk >= 0.999;
     s.blocksProcessed++;
 
+    if (enqueueToMaster && monitoringActive) {
+      s.pendingOutputBlocks.push({ left: outL, right: outR, offset: 0 });
+      // Bound monitor queue to 8 blocks max to avoid runaway latency buildup
+      while (s.pendingOutputBlocks.length > 8) {
+        s.pendingOutputBlocks.shift();
+        droppedBlocks++;
+      }
+    }
+
     const elapsedMs = performance.now() - t0;
     const budgetMs = (n / s.sampleRate) * 1000;
     recordBlockLatency(elapsedMs, budgetMs);
@@ -256,6 +415,7 @@ export function createSignalLiveEngine() {
       clipping: s.clipping,
       faulted: s.faulted,
       faultReason: s.faultReason,
+      monitoringActive,
       blocksProcessed: s.blocksProcessed,
       elapsedMs,
     };
@@ -270,9 +430,9 @@ export function createSignalLiveEngine() {
       try { await s.stream.close(); } catch { /* ignore */ }
     }
     let dryWav = null;
-    if (s.dryRecord && s.dryL.length > 0) {
-      const wavPath = path.join(s.dryOutDir, `track-${key}-dry-raw.wav`);
-      dryWav = writeFloat32StereoWav(wavPath, s.dryL, s.dryR, s.sampleRate);
+    if (s.dryWriter) {
+      const res = s.dryWriter.finalize();
+      if (res.totalFrames > 0) dryWav = res;
     }
     return {
       ok: true,
@@ -331,30 +491,44 @@ export function createSignalLiveEngine() {
     channel = 0, // 0 = Omni, 1..16
     vstiPluginPath = null,
     vstiClassIndex = 0,
-    sampleRate = 48000,
-    blockSize = 256,
+    sampleRate = realtimeSampleRate || 48000,
+    blockSize = realtimeBlockSize || 256,
     armed = true,
     monitorMode = 'auto',
   }) {
     const key = String(trackId);
     const prev = midiRoutes.get(key);
     let stream = prev?.stream ?? null;
+    const effSr = Number(sampleRate) || realtimeSampleRate || 48000;
+    const effBlock = Number(blockSize) || realtimeBlockSize || 256;
 
     const needsNewStream =
-      vstiPluginPath &&
-      (!stream || prev?.vstiPluginPath !== vstiPluginPath || prev?.vstiClassIndex !== vstiClassIndex);
+      Boolean(vstiPluginPath) &&
+      (!stream ||
+        stream.faulted ||
+        prev?.vstiPluginPath !== vstiPluginPath ||
+        prev?.vstiClassIndex !== vstiClassIndex ||
+        prev?.sampleRate !== effSr ||
+        prev?.blockSize !== effBlock);
 
     if (needsNewStream) {
+      // S04: Open and validate replacement stream BEFORE closing previous stream (preserves state on failure)
+      const nextStream = await openPluginStream({
+        pluginPath: vstiPluginPath,
+        classIndex: vstiClassIndex,
+        sampleRate: effSr,
+        block: effBlock,
+        timeoutMs: 2500,
+        startupTimeoutMs: 25000,
+        ...transportContext,
+      });
       if (stream) {
         try { await stream.close(); } catch { /* ignore */ }
       }
-      stream = await openPluginStream({
-        pluginPath: vstiPluginPath,
-        classIndex: vstiClassIndex,
-        sampleRate,
-        block: blockSize,
-        timeoutMs: 2500,
-      });
+      stream = nextStream;
+    } else if (vstiPluginPath === null && stream) {
+      try { await stream.close(); } catch { /* ignore */ }
+      stream = null;
     }
 
     const route = {
@@ -362,10 +536,10 @@ export function createSignalLiveEngine() {
       deviceId: String(deviceId || 'all'),
       channel: Number(channel) || 0,
       vstiPluginPath: vstiPluginPath !== undefined ? vstiPluginPath : (prev?.vstiPluginPath ?? null),
-      vstiPluginName: prev?.vstiPluginName ?? (vstiPluginPath ? path.basename(vstiPluginPath) : null),
+      vstiPluginName: vstiPluginPath ? path.basename(vstiPluginPath) : (vstiPluginPath === null ? null : (prev?.vstiPluginName ?? null)),
       vstiClassIndex,
-      sampleRate,
-      blockSize,
+      sampleRate: effSr,
+      blockSize: effBlock,
       armed: Boolean(armed),
       monitorMode,
       gain: prev?.gain ?? 1.0,
@@ -378,7 +552,7 @@ export function createSignalLiveEngine() {
       stream,
       pendingEvents: prev?.pendingEvents ?? [],
       activeNotes: prev?.activeNotes ?? new Map(), // `${deviceId}:${ch}:${pitch}` -> { pitch, startSec, velocity, channel, deviceId }
-      sustainDown: false,
+      sustainDown: prev?.sustainDown ?? false,
       recording: prev?.recording ?? false,
       recordStartMs: prev?.recordStartMs ?? 0,
       recordedNotes: prev?.recordedNotes ?? [],
@@ -396,7 +570,10 @@ export function createSignalLiveEngine() {
       trackId,
       deviceId: route.deviceId,
       channel: route.channel,
+      sampleRate: route.sampleRate,
+      blockSize: route.blockSize,
       hasVstiStream: Boolean(route.stream),
+      latencySamples: route.stream?.latencySamples ?? 0,
       armed: route.armed,
       monitorMode: route.monitorMode,
     };
@@ -764,31 +941,69 @@ export function createSignalLiveEngine() {
     return { ok: true, testToneActive, diagnosticSynthEnabled };
   }
 
+  function setTransportContext({ playing, tempo, sigNum, sigDen } = {}) {
+    if (typeof playing === 'boolean') transportContext.playing = playing;
+    if (Number.isFinite(Number(tempo)) && Number(tempo) >= 20 && Number(tempo) <= 400) transportContext.tempo = Number(tempo);
+    if (Number.isFinite(Number(sigNum)) && Number(sigNum) >= 1 && Number(sigNum) <= 32) transportContext.sigNum = Math.round(Number(sigNum));
+    if (Number.isFinite(Number(sigDen)) && [1, 2, 4, 8, 16].includes(Math.round(Number(sigDen)))) transportContext.sigDen = Math.round(Number(sigDen));
+    for (const r of midiRoutes.values()) r.stream?.setTransport?.(transportContext);
+    for (const s of monitorSessions.values()) s.stream?.setTransport?.(transportContext);
+    return { ok: true, ...transportContext };
+  }
+
   /**
-   * Render ONE stereo Float32 master block across ALL active realtime VSTi routes (even when transport is STOPPED!),
-   * optional built-in diagnostic synth, and optional safe -18 dBFS test tone.
-   * Applies Master gain ONCE and dispatches interleaved Float32 PCM to all registered output sinks.
+   * Render ONE stereo Float32 master block across ALL active realtime VSTi routes (concurrently via Promise.allSettled),
+   * active live vocal/audio monitor sessions (S10), optional built-in diagnostic synth, and optional safe -18 dBFS test tone.
+   * Measures pre-clip peaks & clipped sample count BEFORE soft limiting, applies Master gain ONCE,
+   * and dispatches interleaved Float32 PCM + sequence metadata to all registered output sinks.
    */
   async function renderRealtimeMasterBlock(frames = realtimeBlockSize) {
-    const mixL = new Float32Array(frames);
-    const mixR = new Float32Array(frames);
+    ensureScratchCapacity(frames);
+    const mixL = scratchMixL;
+    const mixR = scratchMixR;
+    mixL.fill(0);
+    mixR.fill(0);
     const sr = realtimeSampleRate || 48000;
-    const anySolo = [...midiRoutes.values()].some((r) => r.solo);
+    const anySolo =
+      [...midiRoutes.values()].some((r) => r.solo) ||
+      [...monitorSessions.values()].some((s) => s.solo);
 
+    // S02: Execute independent VSTi routes CONCURRENTLY with per-route fault isolation
+    const activeMidiRoutes = [];
     for (const route of midiRoutes.values()) {
       const monitoring = route.monitorMode === 'on' || (route.monitorMode === 'auto' && route.armed);
-      const shouldRun = Boolean(route.stream) && (monitoring || route.playbackPlaying || route.activeNotes.size > 0 || route.pendingEvents.length > 0);
+      const shouldRun =
+        Boolean(route.stream) &&
+        !route.stream.faulted &&
+        (monitoring || route.playbackPlaying || route.activeNotes.size > 0 || route.pendingEvents.length > 0);
       if (!shouldRun) {
         route.lastPeak *= 0.85;
         route.lastRms *= 0.85;
         continue;
       }
+      activeMidiRoutes.push(route);
+    }
 
-      try {
-        const block = route.playbackPlaying
-          ? await advanceMidiPlaybackBlock(route.trackId, frames)
-          : await renderMidiRouteBlock(route.trackId, frames);
+    if (activeMidiRoutes.length > 0) {
+      const results = await Promise.allSettled(
+        activeMidiRoutes.map((route) =>
+          route.playbackPlaying
+            ? advanceMidiPlaybackBlock(route.trackId, frames)
+            : renderMidiRouteBlock(route.trackId, frames)
+        )
+      );
 
+      for (let rIdx = 0; rIdx < activeMidiRoutes.length; rIdx++) {
+        const route = activeMidiRoutes[rIdx];
+        const settled = results[rIdx];
+        if (settled.status !== 'fulfilled') {
+          routeFaults++;
+          lastEngineError = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+          route.lastPeak = 0;
+          route.lastRms = 0;
+          continue;
+        }
+        const block = settled.value;
         const audible = anySolo ? route.solo : (!route.muted || route.monitorMode === 'on');
         const chGain = audible ? route.gain : 0;
         const panAngle = ((route.pan + 1) * Math.PI) / 4;
@@ -808,8 +1023,30 @@ export function createSignalLiveEngine() {
         }
         route.lastPeak = pk;
         route.lastRms = Math.sqrt(sumSq / frames);
-      } catch (e) {
-        lastEngineError = e instanceof Error ? e.message : String(e);
+      }
+    }
+
+    // S10: Mix queued live vocal/audio monitor blocks through the same Master bus
+    for (const s of monitorSessions.values()) {
+      if (s.pendingOutputBlocks.length === 0) continue;
+      const audible = anySolo ? s.solo : (!s.muted || s.monitorMode === 'on');
+      const panAngle = ((s.pan + 1) * Math.PI) / 4;
+      const gL = audible ? Math.cos(panAngle) : 0;
+      const gR = audible ? Math.sin(panAngle) : 0;
+      let filled = 0;
+      while (filled < frames && s.pendingOutputBlocks.length > 0) {
+        const head = s.pendingOutputBlocks[0];
+        const avail = head.left.length - head.offset;
+        const take = Math.min(frames - filled, avail);
+        for (let i = 0; i < take; i++) {
+          const sl = head.left[head.offset + i] * gL;
+          const srVal = head.right[head.offset + i] * gR;
+          if (Number.isFinite(sl)) mixL[filled + i] += sl;
+          if (Number.isFinite(srVal)) mixR[filled + i] += srVal;
+        }
+        head.offset += take;
+        filled += take;
+        if (head.offset >= head.left.length) s.pendingOutputBlocks.shift();
       }
     }
 
@@ -845,20 +1082,34 @@ export function createSignalLiveEngine() {
       }
     }
 
-    // Apply Master gain ONCE (REV-02 fix) + NaN/clip protection + interleave Float32 stereo PCM
+    // S02: Measure pre-clip peak & clipped sample count BEFORE soft limiting + interleave Float32 stereo PCM
     const effMaster = masterMuted || monitorMuted ? 0 : masterGainLinear * monitorGain;
     const pcmBuf = Buffer.allocUnsafe(frames * 8);
     let mPk = 0;
+    let prePk = 0;
     let mSq = 0;
+    let blockClipped = 0;
+
     for (let i = 0; i < frames; i++) {
       let l = mixL[i] * effMaster;
       let r = mixR[i] * effMaster;
       if (!Number.isFinite(l)) l = 0;
       if (!Number.isFinite(r)) r = 0;
-      if (l > 0.995) l = 0.995;
-      else if (l < -0.995) l = -0.995;
-      if (r > 0.995) r = 0.995;
-      else if (r < -0.995) r = -0.995;
+      const absPre = Math.max(Math.abs(l), Math.abs(r));
+      if (absPre > prePk) prePk = absPre;
+      if (Math.abs(l) > 1.0) blockClipped++;
+      if (Math.abs(r) > 1.0) blockClipped++;
+
+      // Smooth soft-knee safety ceiling above 0.96 (prevents harsh digital crackle while counting overs honestly)
+      if (Math.abs(l) > 0.96) {
+        const sgn = l >= 0 ? 1 : -1;
+        l = sgn * (0.96 + 0.039 * Math.tanh((Math.abs(l) - 0.96) / 0.039));
+      }
+      if (Math.abs(r) > 0.96) {
+        const sgn = r >= 0 ? 1 : -1;
+        r = sgn * (0.96 + 0.039 * Math.tanh((Math.abs(r) - 0.96) / 0.039));
+      }
+
       pcmBuf.writeFloatLE(l, i * 8);
       pcmBuf.writeFloatLE(r, i * 8 + 4);
       const a = Math.max(Math.abs(l), Math.abs(r));
@@ -866,42 +1117,124 @@ export function createSignalLiveEngine() {
       mSq += 0.5 * (l * l + r * r);
     }
 
+    lastPreClipPeak = prePk;
+    clippedSamplesBeforeLimit += blockClipped;
     masterPeak = mPk;
     masterRms = Math.sqrt(mSq / frames);
+    const seq = ++sequenceCounter;
+    const framePos = framesProcessed;
     blocksRendered++;
     framesProcessed += frames;
 
+    const meta = {
+      sequence: seq,
+      framePos,
+      frames,
+      sampleRate: sr,
+      masterPeak,
+      masterRms,
+      preClipPeak: prePk,
+      clippedSamples: blockClipped,
+    };
+
     for (const sink of outputSinks) {
       try {
-        sink(pcmBuf, { frames, sampleRate: sr, masterPeak, masterRms });
+        sink(pcmBuf, meta);
       } catch { /* isolate sink error */ }
     }
-    return { pcmBuf, left: mixL, right: mixR, frames, sampleRate: sr, masterPeak, masterRms };
+    return { pcmBuf, left: new Float32Array(mixL), right: new Float32Array(mixR), ...meta };
   }
 
-  function startRealtimeOutput({ sampleRate = 48000, blockSize = 256 } = {}) {
-    realtimeSampleRate = sampleRate;
-    realtimeBlockSize = blockSize;
-    if (realtimeRunning) return { ok: true, running: true, sampleRate: realtimeSampleRate, blockSize: realtimeBlockSize };
-    realtimeRunning = true;
-    const periodMs = Math.max(4, Math.floor((realtimeBlockSize / realtimeSampleRate) * 1000));
-    realtimeTimer = setInterval(() => {
-      if (realtimeInFlight || !realtimeRunning) return;
-      // Only pump when at least one sink, active VSTi route, diagnostic synth, or test tone is present
-      if (outputSinks.size === 0 && !testToneActive && !diagnosticSynthEnabled && midiRoutes.size === 0) return;
+  /**
+   * S01: Monotonic high-resolution hrtime scheduler with consumer-demand watermark pacing.
+   * Eliminates truncated setInterval(Math.max(4, Math.floor(...))) overdrive/underdrive drift.
+   */
+  function scheduleNextTick() {
+    if (!realtimeRunning) return;
+    const periodNs = BigInt(Math.round((realtimeBlockSize * 1e9) / Math.max(8000, realtimeSampleRate)));
+    const nowNs = process.hrtime.bigint();
+    if (nextTickNs === 0n) nextTickNs = nowNs + periodNs;
+
+    // Consumer-demand watermark gently speeds up / slows down within ±15% when WS feedback is fresh (<1s)
+    let targetDelayNs = nextTickNs - nowNs;
+    const feedbackFresh = consumerStats.updatedAt > 0 && Date.now() - consumerStats.updatedAt < 1000;
+    if (feedbackFresh && outputSinks.size > 0) {
+      if (consumerStats.bufferedFrames < consumerStats.targetFrames * 0.75) {
+        targetDelayNs = targetDelayNs > periodNs / 3n ? periodNs / 3n : 0n;
+      } else if (consumerStats.bufferedFrames > consumerStats.targetFrames * 2.2) {
+        targetDelayNs += periodNs / 2n;
+      }
+    }
+
+    const delayMs = targetDelayNs > 0n ? Number(targetDelayNs) / 1e6 : 0;
+    const waitMs = delayMs >= 1.2 ? Math.floor(delayMs) : 0;
+
+    realtimeTimer = setTimeout(() => {
+      if (!realtimeRunning) return;
+      const now = process.hrtime.bigint();
+      // Advance monotonic deadline; guard fresh/reconfigured anchor (nextTickNs === 0n) and OS stalls > 4 periods
+      if (nextTickNs === 0n) {
+        nextTickNs = now + periodNs;
+      } else if (now - nextTickNs > periodNs * 4n) {
+        const missed = Number((now - nextTickNs) / periodNs);
+        skippedTicks += Math.max(1, missed);
+        nextTickNs = now + periodNs;
+      } else {
+        nextTickNs += periodNs;
+      }
+
+      if (realtimeInFlight) {
+        skippedTicks++;
+        scheduleNextTick();
+        return;
+      }
+
+      const hasWork =
+        outputSinks.size > 0 ||
+        testToneActive ||
+        diagnosticSynthEnabled ||
+        midiRoutes.size > 0 ||
+        monitorSessions.size > 0;
+
+      if (!hasWork) {
+        scheduleNextTick();
+        return;
+      }
+
       realtimeInFlight = true;
       void renderRealtimeMasterBlock(realtimeBlockSize)
         .catch((e) => { lastEngineError = e instanceof Error ? e.message : String(e); })
-        .finally(() => { realtimeInFlight = false; });
-    }, periodMs);
+        .finally(() => {
+          realtimeInFlight = false;
+          scheduleNextTick();
+        });
+    }, waitMs);
     if (realtimeTimer.unref) realtimeTimer.unref();
+  }
+
+  function startRealtimeOutput({ sampleRate, blockSize } = {}) {
+    const validSr = [44100, 48000, 96000];
+    const validBlocks = [128, 256, 512, 1024];
+    if (sampleRate != null && validSr.includes(Number(sampleRate))) realtimeSampleRate = Number(sampleRate);
+    if (blockSize != null && validBlocks.includes(Number(blockSize))) realtimeBlockSize = Number(blockSize);
+    ensureScratchCapacity(realtimeBlockSize);
+
+    if (realtimeRunning) {
+      // Safe live reconfigure: reset monotonic anchor without dropping routes or notes
+      nextTickNs = 0n;
+      return { ok: true, running: true, sampleRate: realtimeSampleRate, blockSize: realtimeBlockSize, reconfigured: true };
+    }
+    realtimeRunning = true;
+    nextTickNs = 0n;
+    scheduleNextTick();
     return { ok: true, running: true, sampleRate: realtimeSampleRate, blockSize: realtimeBlockSize };
   }
 
   function stopRealtimeOutput() {
     realtimeRunning = false;
+    nextTickNs = 0n;
     if (realtimeTimer) {
-      clearInterval(realtimeTimer);
+      clearTimeout(realtimeTimer);
       realtimeTimer = null;
     }
     return { ok: true, running: false };
@@ -920,6 +1253,7 @@ export function createSignalLiveEngine() {
     const routes = [...midiRoutes.values()].map((r) => {
       let diagnosis = 'Esperando notas MIDI';
       if (!r.stream && !diagnosticSynthEnabled) diagnosis = 'Sin instrumento VSTi cargado';
+      else if (r.stream?.faulted) diagnosis = `Plugin aislado por fallo: ${r.stream.faulted.error || 'fault'}`;
       else if (r.monitorMode === 'off' && !r.playbackPlaying) diagnosis = 'Monitoreo OFF (activa IN o AUTO)';
       else if (r.muted && r.monitorMode !== 'on') diagnosis = 'Pista silenciada (Mute)';
       else if (r.lastPeak > 0.0005) diagnosis = 'OK · Generando audio';
@@ -930,8 +1264,9 @@ export function createSignalLiveEngine() {
         channel: r.channel,
         monitorMode: r.monitorMode,
         armed: r.armed,
-        hasVstiStream: Boolean(r.stream),
+        hasVstiStream: Boolean(r.stream && !r.stream.faulted),
         vstiPluginName: r.vstiPluginName,
+        latencySamples: r.stream?.latencySamples ?? 0,
         activeNoteCount: r.activeNotes.size + r.playbackActivePitches.size,
         eventsDelivered: r.eventsDelivered,
         lastPeak: Number(r.lastPeak.toFixed(4)),
@@ -943,12 +1278,28 @@ export function createSignalLiveEngine() {
       };
     });
 
+    const audioMonitorRoutes = [...monitorSessions.values()].map((s) => ({
+      trackId: s.trackId,
+      pluginName: s.pluginName,
+      monitorMode: s.monitorMode,
+      armed: s.armed,
+      bypassed: s.bypassed,
+      faulted: s.faulted,
+      faultReason: s.faultReason,
+      latencySamples: s.latencySamples,
+      inputPeak: Number(s.inputPeak.toFixed(4)),
+      outputPeak: Number(s.outputPeak.toFixed(4)),
+      blocksProcessed: s.blocksProcessed,
+      dryFramesWritten: s.dryWriter?.totalFrames ?? 0,
+    }));
+
     return {
       ok: true,
       engineRunning: realtimeRunning,
       outputSinksConnected: outputSinks.size,
       sampleRate: realtimeSampleRate,
       blockSize: realtimeBlockSize,
+      transportContext,
       midiPortsConnected: [...midiPorts.values()].filter((p) => p.connected).length,
       midiEventsReceived,
       midiEventsFiltered,
@@ -964,6 +1315,7 @@ export function createSignalLiveEngine() {
       lastEngineError,
       metrics: getMetrics(),
       routes,
+      audioMonitorRoutes,
     };
   }
 
@@ -1015,7 +1367,10 @@ export function createSignalLiveEngine() {
     configureMidiRoute,
     updateTrackMix,
     setMasterMix,
+    setTransportContext,
     setDiagnosticControls,
+    updateConsumerStats,
+    recordWsDrop,
     renderRealtimeMasterBlock,
     startRealtimeOutput,
     stopRealtimeOutput,
@@ -1037,17 +1392,22 @@ export function createSignalLiveEngine() {
         monitorMuted,
         monitorGain,
         lowLatencyMode,
+        transportContext,
         metrics: getMetrics(),
         monitorSessions: [...monitorSessions.values()].map((s) => ({
           trackId: s.trackId,
           pluginPath: s.pluginPath,
+          pluginName: s.pluginName,
           sampleRate: s.sampleRate,
           blockSize: s.blockSize,
           latencySamples: s.latencySamples,
+          monitorMode: s.monitorMode,
+          armed: s.armed,
           bypassed: s.bypassed,
           faulted: s.faulted,
           faultReason: s.faultReason,
           dryRecord: s.dryRecord,
+          dryFramesWritten: s.dryWriter?.totalFrames ?? 0,
           inputPeak: s.inputPeak,
           outputPeak: s.outputPeak,
           clipping: s.clipping,
@@ -1058,9 +1418,12 @@ export function createSignalLiveEngine() {
           trackId: r.trackId,
           deviceId: r.deviceId,
           channel: r.channel,
+          sampleRate: r.sampleRate,
+          blockSize: r.blockSize,
           armed: r.armed,
           monitorMode: r.monitorMode,
-          hasVstiStream: Boolean(r.stream),
+          hasVstiStream: Boolean(r.stream && !r.stream.faulted),
+          latencySamples: r.stream?.latencySamples ?? 0,
           activeNoteCount: r.activeNotes.size,
           recording: r.recording,
         })),

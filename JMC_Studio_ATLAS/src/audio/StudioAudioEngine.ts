@@ -133,6 +133,16 @@ export class StudioAudioEngine {
   private inputDataR = new Float32Array(256);
   private recordDestination: MediaStreamAudioDestinationNode | null = null;
   private currentChannelMode: InputChannelMode = 'stereo';
+  // S10: Live vocal/audio monitoring (mutually exclusive direct WebAudio vs VST3 host tap; dry recording always pre-FX)
+  private inputMonitorGain: GainNode | null = null;
+  private inputMonitorTapNode: ScriptProcessorNode | null = null;
+  private inputMonitorTapSink: GainNode | null = null;
+  private inputMonitorConfig: {
+    mode: 'off' | 'direct' | 'vst3';
+    gain: number;
+    trackId: number | null;
+    onBlock?: (trackId: number, left: Float32Array, right: Float32Array) => void;
+  } = { mode: 'off', gain: 0, trackId: null };
 
   // Live raw PCM capture nodes (attached ONLY during recording for sample-accurate overdub)
   private pcmCaptureNode: ScriptProcessorNode | null = null;
@@ -1440,7 +1450,87 @@ export class StudioAudioEngine {
     postSplitter.connect(this.inputAnalyserL, 0);
     postSplitter.connect(this.inputAnalyserR, 1);
 
+    // S10: Direct WebAudio live monitor branch (starts muted at 0.0; only enabled when mode==='direct')
+    this.inputMonitorGain = ctx.createGain();
+    this.inputMonitorGain.gain.value = 0;
+    this.inputMerger.connect(this.inputMonitorGain);
+    if (this.masterSumGain) {
+      this.inputMonitorGain.connect(this.masterSumGain);
+    }
+    this.applyLiveInputMonitor();
+
     return this.recordDestination.stream;
+  }
+
+  public configureLiveInputMonitor(cfg: {
+    mode: 'off' | 'direct' | 'vst3';
+    gain?: number;
+    trackId?: number | null;
+    onBlock?: (trackId: number, left: Float32Array, right: Float32Array) => void;
+  }): void {
+    this.inputMonitorConfig = {
+      mode: cfg.mode,
+      gain: Number.isFinite(cfg.gain) ? Math.max(0, Math.min(2, Number(cfg.gain))) : 1.0,
+      trackId: cfg.trackId ?? null,
+      onBlock: cfg.onBlock,
+    };
+    this.applyLiveInputMonitor();
+  }
+
+  private detachMonitorTap(): void {
+    if (this.inputMonitorTapNode) {
+      this.inputMonitorTapNode.onaudioprocess = null;
+      try { this.inputMerger?.disconnect(this.inputMonitorTapNode); } catch {}
+      try { this.inputMonitorTapNode.disconnect(); } catch {}
+      this.inputMonitorTapNode = null;
+    }
+    if (this.inputMonitorTapSink) {
+      try { this.inputMonitorTapSink.disconnect(); } catch {}
+      this.inputMonitorTapSink = null;
+    }
+  }
+
+  private applyLiveInputMonitor(): void {
+    const { mode, gain, trackId, onBlock } = this.inputMonitorConfig;
+    const now = this.ctx?.currentTime ?? 0;
+
+    if (mode === 'direct' && this.inputMonitorGain) {
+      this.detachMonitorTap();
+      setAudioTarget(this.inputMonitorGain.gain, gain, now, 0.01);
+      return;
+    }
+
+    // In 'off' OR 'vst3' mode, direct WebAudio pass-through MUST be 0 (zero double-monitoring!)
+    if (this.inputMonitorGain) {
+      setAudioTarget(this.inputMonitorGain.gain, 0, now, 0.01);
+    }
+
+    if (mode === 'vst3' && this.ctx && this.inputMerger && trackId !== null && onBlock) {
+      if (!this.inputMonitorTapNode && typeof this.ctx.createScriptProcessor === 'function') {
+        try {
+          const tap = this.ctx.createScriptProcessor(256, 2, 2);
+          const sink = this.ctx.createGain();
+          sink.gain.value = 0;
+          tap.onaudioprocess = (ev) => {
+            const cfg = this.inputMonitorConfig;
+            if (cfg.mode !== 'vst3' || cfg.trackId === null || !cfg.onBlock) return;
+            const inL = ev.inputBuffer.getChannelData(0);
+            const inR = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : inL;
+            cfg.onBlock(cfg.trackId, inL, inR);
+          };
+          this.inputMerger.connect(tap);
+          tap.connect(sink);
+          sink.connect(this.ctx.destination);
+          this.inputMonitorTapNode = tap;
+          this.inputMonitorTapSink = sink;
+        } catch {
+          this.detachMonitorTap();
+        }
+      }
+      return;
+    }
+
+    this.detachMonitorTap();
   }
 
   public setInputRoute(route: {left:number;right:number}|null, mode: InputChannelMode): void {
@@ -1506,6 +1596,7 @@ export class StudioAudioEngine {
   }
 
   private disconnectInputGraph(): void {
+    this.detachMonitorTap();
     const nodes = [
       this.inputSource,
       this.inputSplitter,
@@ -1514,6 +1605,7 @@ export class StudioAudioEngine {
       this.inputLeftGainB,
       this.inputRightGainA,
       this.inputRightGainB,
+      this.inputMonitorGain,
       this.inputPostSplitter,this.inputAnalyserL,this.inputAnalyserR,this.recordDestination,
     ];
     for (const n of nodes) {
@@ -1525,6 +1617,7 @@ export class StudioAudioEngine {
     }
     this.inputSource = null;this.inputPostSplitter=null;
     this.inputMerger = null;
+    this.inputMonitorGain = null;
     this.inputAnalyserL = null;
     this.inputAnalyserR = null;
     this.recordDestination = null;

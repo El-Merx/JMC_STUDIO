@@ -7,7 +7,7 @@ const APP_DIR = path.resolve(import.meta.dirname, '..');
 
 test('3.5.0 WorkspaceLayoutManager defines 7 workspaces with clean defaults and prevents duplicate inspectors', () => {
   const src = fs.readFileSync(path.join(APP_DIR, 'src/utils/workspaceLayout.ts'), 'utf8');
-  assert.match(src, /jmc\.atlas\.workspaceLayouts\.v350/);
+  assert.match(src, /jmc\.atlas\.workspaceLayouts\.v351/);
   assert.match(src, /record:\s*\{[\s\S]*?allowInspector:\s*false/);
   assert.match(src, /mix:\s*\{[\s\S]*?allowBrowser:\s*false[\s\S]*?allowInspector:\s*false/);
   assert.match(src, /system:\s*\{[\s\S]*?defaults:\s*\{\s*browser:\s*false,\s*inspector:\s*false,\s*dock:\s*false\s*\}/);

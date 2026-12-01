@@ -276,21 +276,51 @@ export function generateImpulseResponseSamples(
 }
 
 /**
- * Calculates master project duration from recorded tracks and duration mode.
+ * Computes the real musical duration in seconds of a MIDI clip (notes + control events).
+ */
+export function computeMidiClipDurationSec(
+  clip?: {
+    notes?: readonly { startSec: number; durationSec: number }[];
+    controls?: readonly { timeSec: number }[];
+  } | null
+): number {
+  if (!clip) return 0;
+  let maxEnd = 0;
+  for (const n of clip.notes ?? []) {
+    const end = (Number(n.startSec) || 0) + Math.max(0.015, Number(n.durationSec) || 0);
+    if (end > maxEnd) maxEnd = end;
+  }
+  for (const c of clip.controls ?? []) {
+    const t = Number(c.timeSec) || 0;
+    if (t > maxEnd) maxEnd = t;
+  }
+  return maxEnd;
+}
+
+/**
+ * Calculates master project duration from recorded audio/video takes AND first-class MIDI clips (S09).
  */
 export function computeProjectDuration(
-  tracks: Pick<TrackState, 'durationSec' | 'videoUrl'>[],
+  tracks: Pick<TrackState, 'durationSec' | 'videoUrl' | 'midiClip' | 'startSec'>[],
   durationMode: 'reference' | 'fixed',
   fixedDurationSec: number
 ): number {
-  const recorded = tracks.filter((t) => Boolean(t.videoUrl) && t.durationSec > 0);
-  if (recorded.length === 0) {
+  const playable = tracks
+    .map((t) => {
+      const hasMedia = Boolean(t.videoUrl) && t.durationSec > 0;
+      const midiDur = computeMidiClipDurationSec(t.midiClip);
+      const hasMidi = Boolean(t.midiClip?.notes?.length) && (midiDur > 0 || t.durationSec > 0);
+      if (!hasMedia && !hasMidi) return 0;
+      return Math.max(t.durationSec || 0, midiDur);
+    })
+    .filter((d) => d > 0);
+  if (playable.length === 0) {
     return durationMode === 'fixed' ? fixedDurationSec : 0;
   }
   if (durationMode === 'reference') {
-    return recorded[0].durationSec;
+    return playable[0];
   }
-  const maxRecorded = Math.max(...recorded.map((t) => t.durationSec));
+  const maxRecorded = Math.max(...playable);
   return Math.max(maxRecorded, 0);
 }
 

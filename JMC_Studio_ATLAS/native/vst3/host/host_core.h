@@ -534,6 +534,13 @@ struct ScheduledEvent {
         : frame(f), on(isOn), pitch(p), velocity(v), kind(k == 0xFFFFFFFFu ? (isOn ? 1u : 0u) : k) {}
 };
 
+struct TransportContextState {
+    bool playing = true;
+    double tempo = 120.0;
+    int32 timeSigNum = 4;
+    int32 timeSigDen = 4;
+};
+
 // ------------------------------------------------------------------ hosted plugin
 class Hosted {
 public:
@@ -557,9 +564,24 @@ public:
     std::vector<ParamChangeLite> pending_;
 
     double sampleRate() const { return sr_; }
+    int maxBlock() const { return maxBlock_; }
     bool isInstrument() const { return instrument_; }
     const std::string& name() const { return name_; }
     size_t latencySamples() const { return proc ? proc->getLatencySamples() : 0; }
+    void setTransportContext(const TransportContextState& st) {
+        transportCtx_.playing = st.playing;
+        transportCtx_.tempo = (st.tempo >= 20.0 && st.tempo <= 400.0) ? st.tempo : 120.0;
+        transportCtx_.timeSigNum = (st.timeSigNum >= 1 && st.timeSigNum <= 32) ? st.timeSigNum : 4;
+        transportCtx_.timeSigDen = (st.timeSigDen == 1 || st.timeSigDen == 2 || st.timeSigDen == 4 || st.timeSigDen == 8 || st.timeSigDen == 16) ? st.timeSigDen : 4;
+    }
+
+    static std::string tresultName(tresult r) {
+        if (r == kResultOk) return "kResultOk(0)";
+        if (r == kResultFalse) return "kResultFalse(1)";
+        if (r == kNotImplemented) return "kNotImplemented";
+        if (r == kInvalidArgument) return "kInvalidArgument";
+        return "tresult(" + std::to_string(r) + ")";
+    }
 
     bool load(const std::string& path, int classIndex, double sr, int block, bool realtime, std::string& err) {
         sr_ = sr;
@@ -567,22 +589,25 @@ public:
         if (!mod.open(path, err)) return false;
         auto classes = mod.audioClasses();
         if (classIndex < 0 || classIndex >= static_cast<int>(classes.size())) {
-            err = "Clase de audio inexistente (index " + std::to_string(classIndex) + ")";
+            err = "stage=createInstance: Clase de audio inexistente (index " + std::to_string(classIndex) + ")";
             return false;
         }
         const ClassInfoLite& ci = classes[static_cast<size_t>(classIndex)];
         name_ = ci.name;
         instrument_ = ci.subCategories.find("Instrument") != std::string::npos;
-        if (mod.factory->createInstance(ci.cid, IComponent::iid, reinterpret_cast<void**>(&comp)) != kResultOk || !comp) {
-            err = "No se pudo instanciar IComponent";
+        tresult r = mod.factory->createInstance(ci.cid, IComponent::iid, reinterpret_cast<void**>(&comp));
+        if (r != kResultOk || !comp) {
+            err = "stage=createInstance: No se pudo instanciar IComponent (" + tresultName(r) + ")";
             return false;
         }
-        if (comp->initialize(&hostApp) != kResultOk) {
-            err = "IComponent::initialize fallo";
+        r = comp->initialize(&hostApp);
+        if (r != kResultOk) {
+            err = "stage=initialize: IComponent::initialize fallo (" + tresultName(r) + ")";
             return false;
         }
-        if (comp->queryInterface(IAudioProcessor::iid, reinterpret_cast<void**>(&proc)) != kResultOk || !proc) {
-            err = "El componente no implementa IAudioProcessor";
+        r = comp->queryInterface(IAudioProcessor::iid, reinterpret_cast<void**>(&proc));
+        if (r != kResultOk || !proc) {
+            err = "stage=queryProcessor: El componente no implementa IAudioProcessor (" + tresultName(r) + ")";
             return false;
         }
         // controller: single-component or separate class
@@ -619,28 +644,91 @@ public:
             ms->release();
         }
 
-        // buses: activate all audio buses and the first event bus
-        int32 nIn = comp->getBusCount(kAudio, kInput), nOut = comp->getBusCount(kAudio, kOutput);
-        std::vector<SpeakerArrangement> ins(static_cast<size_t>(std::max(nIn, 0)), SpeakerArr::kStereo);
-        std::vector<SpeakerArrangement> outs(static_cast<size_t>(std::max(nOut, 0)), SpeakerArr::kStereo);
-        if (proc->setBusArrangements(ins.data(), nIn, outs.data(), nOut) != kResultTrue) {
-            for (int32 i = 0; i < nIn; ++i) proc->getBusArrangement(kInput, i, ins[static_cast<size_t>(i)]);
-            for (int32 i = 0; i < nOut; ++i) proc->getBusArrangement(kOutput, i, outs[static_cast<size_t>(i)]);
-        }
-        busIn_ = nIn;
-        busOut_ = nOut;
+        // S05: Proper VST3 bus negotiation (respect mono/stereo/aux/multi-out arrangements and activation flags)
+        int32 nIn = std::max<int32>(0, comp->getBusCount(kAudio, kInput));
+        int32 nOut = std::max<int32>(0, comp->getBusCount(kAudio, kOutput));
+        std::vector<SpeakerArrangement> ins(static_cast<size_t>(nIn), SpeakerArr::kStereo);
+        std::vector<SpeakerArrangement> outs(static_cast<size_t>(nOut), SpeakerArr::kStereo);
+        std::vector<BusInfo> inInfos(static_cast<size_t>(nIn));
+        std::vector<BusInfo> outInfos(static_cast<size_t>(nOut));
+
         for (int32 i = 0; i < nIn; ++i) {
-            comp->activateBus(kAudio, kInput, i, true);
-            chIn_.push_back(SpeakerArr::getChannelCount(ins[static_cast<size_t>(i)]));
+            std::memset(&inInfos[static_cast<size_t>(i)], 0, sizeof(BusInfo));
+            comp->getBusInfo(kAudio, kInput, i, inInfos[static_cast<size_t>(i)]);
+            SpeakerArrangement cur = 0;
+            if (proc->getBusArrangement(kInput, i, cur) == kResultOk && cur != 0) {
+                ins[static_cast<size_t>(i)] = cur;
+            } else {
+                ins[static_cast<size_t>(i)] = (inInfos[static_cast<size_t>(i)].channelCount == 1) ? SpeakerArr::kMono : SpeakerArr::kStereo;
+            }
         }
         for (int32 i = 0; i < nOut; ++i) {
-            comp->activateBus(kAudio, kOutput, i, true);
-            chOut_.push_back(SpeakerArr::getChannelCount(outs[static_cast<size_t>(i)]));
+            std::memset(&outInfos[static_cast<size_t>(i)], 0, sizeof(BusInfo));
+            comp->getBusInfo(kAudio, kOutput, i, outInfos[static_cast<size_t>(i)]);
+            SpeakerArrangement cur = 0;
+            if (proc->getBusArrangement(kOutput, i, cur) == kResultOk && cur != 0) {
+                outs[static_cast<size_t>(i)] = cur;
+            } else {
+                outs[static_cast<size_t>(i)] = (outInfos[static_cast<size_t>(i)].channelCount == 1) ? SpeakerArr::kMono : SpeakerArr::kStereo;
+            }
         }
-        if (comp->getBusCount(kEvent, kInput) > 0) comp->activateBus(kEvent, kInput, 0, true);
+
+        // Request negotiated arrangements (respecting each plugin's native bus layout)
+        if (proc->setBusArrangements(ins.empty() ? nullptr : ins.data(), nIn, outs.empty() ? nullptr : outs.data(), nOut) != kResultTrue) {
+            // Re-read authoritative arrangements accepted by plugin
+            for (int32 i = 0; i < nIn; ++i) {
+                SpeakerArrangement cur = ins[static_cast<size_t>(i)];
+                if (proc->getBusArrangement(kInput, i, cur) == kResultOk && cur != 0) ins[static_cast<size_t>(i)] = cur;
+            }
+            for (int32 i = 0; i < nOut; ++i) {
+                SpeakerArrangement cur = outs[static_cast<size_t>(i)];
+                if (proc->getBusArrangement(kOutput, i, cur) == kResultOk && cur != 0) outs[static_cast<size_t>(i)] = cur;
+            }
+        }
+
+        busIn_ = nIn;
+        busOut_ = nOut;
+        chIn_.clear();
+        chOut_.clear();
+        activeIn_.clear();
+        activeOut_.clear();
+
+        for (int32 i = 0; i < nIn; ++i) {
+            const BusInfo& bi = inInfos[static_cast<size_t>(i)];
+            bool shouldActivate = (i == 0 && !instrument_) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
+            tresult ar = comp->activateBus(kAudio, kInput, i, shouldActivate);
+            if (shouldActivate && ar != kResultOk && ar != kNotImplemented) {
+                err = "stage=activateBus(audioIn," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
+                return false;
+            }
+            activeIn_.push_back(shouldActivate);
+            int32 cnt = SpeakerArr::getChannelCount(ins[static_cast<size_t>(i)]);
+            if (cnt <= 0) cnt = std::max<int32>(1, bi.channelCount);
+            chIn_.push_back(cnt);
+        }
+        for (int32 i = 0; i < nOut; ++i) {
+            const BusInfo& bi = outInfos[static_cast<size_t>(i)];
+            bool shouldActivate = (i == 0) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
+            tresult ar = comp->activateBus(kAudio, kOutput, i, shouldActivate);
+            if (shouldActivate && ar != kResultOk && ar != kNotImplemented) {
+                err = "stage=activateBus(audioOut," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
+                return false;
+            }
+            activeOut_.push_back(shouldActivate);
+            int32 cnt = SpeakerArr::getChannelCount(outs[static_cast<size_t>(i)]);
+            if (cnt <= 0) cnt = std::max<int32>(1, bi.channelCount);
+            chOut_.push_back(cnt);
+        }
+        if (comp->getBusCount(kEvent, kInput) > 0) {
+            tresult er = comp->activateBus(kEvent, kInput, 0, true);
+            if (er != kResultOk && er != kNotImplemented) {
+                err = "stage=activateBus(eventIn,0): fallo (" + tresultName(er) + ")";
+                return false;
+            }
+        }
 
         if (proc->canProcessSampleSize(kSample32) != kResultTrue) {
-            err = "El plugin no soporta procesamiento float32";
+            err = "stage=canProcessSampleSize: El plugin no soporta procesamiento float32";
             return false;
         }
         ProcessSetup ps;
@@ -650,15 +738,24 @@ public:
         ps.maxSamplesPerBlock = std::max(maxBlock_, 4096);
         ps.sampleRate = sr_;
         maxBlock_ = ps.maxSamplesPerBlock;
-        if (proc->setupProcessing(ps) != kResultOk) {
-            err = "setupProcessing fallo";
+        r = proc->setupProcessing(ps);
+        if (r != kResultOk) {
+            err = "stage=setupProcessing: fallo (" + tresultName(r) + ")";
             return false;
         }
-        if (comp->setActive(true) != kResultOk) {
-            err = "setActive(true) fallo";
+        r = comp->setActive(true);
+        if (r != kResultOk) {
+            err = "stage=setActive: fallo (" + tresultName(r) + ")";
             return false;
         }
-        proc->setProcessing(true);
+        r = proc->setProcessing(true);
+        if (r != kResultOk && r != kNotImplemented) {
+            err = "stage=setProcessing: fallo (" + tresultName(r) + ")";
+            return false;
+        }
+
+        // Preallocate independent, non-aliased per-bus/per-channel scratch buffers ONCE (zero heap allocs in processSlice)
+        allocateProcessBuffers();
         return true;
     }
 
@@ -671,6 +768,12 @@ public:
         o.set("tailSamples", JsonValue::makeInt(static_cast<int64_t>(proc->getTailSamples())));
         o.set("audioInputs", JsonValue::makeInt(busIn_));
         o.set("audioOutputs", JsonValue::makeInt(busOut_));
+        JsonValue inChArr = JsonValue::makeArray();
+        for (int32 c : chIn_) inChArr.push(JsonValue::makeInt(c));
+        JsonValue outChArr = JsonValue::makeArray();
+        for (int32 c : chOut_) outChArr.push(JsonValue::makeInt(c));
+        o.set("audioInputChannels", std::move(inChArr));
+        o.set("audioOutputChannels", std::move(outChArr));
         o.set("eventInputs", JsonValue::makeInt(comp->getBusCount(kEvent, kInput)));
         o.set("hasEditor", JsonValue::makeBool(hasEditor()));
         o.set("hasMidiMapping", JsonValue::makeBool(midiMap_ != nullptr));
@@ -740,7 +843,7 @@ public:
         tresult r = comp->setState(c);
         if (r != kResultOk && r != kNotImplemented) {
             c->release();
-            err = "IComponent::setState rechazo el estado";
+            err = "stage=setState: IComponent::setState rechazo el estado (" + tresultName(r) + ")";
             return false;
         }
         if (ctrl) {
@@ -762,14 +865,15 @@ public:
         int done = 0;
         while (done < n) {
             int cnt = std::min(maxBlock_, n - done);
-            std::vector<ScheduledEvent> local;
-            for (const ScheduledEvent& e : evs)
+            sliceEvents_.clear();
+            for (const ScheduledEvent& e : evs) {
                 if (static_cast<int>(e.frame) >= done && static_cast<int>(e.frame) < done + cnt) {
                     ScheduledEvent x = e;
                     x.frame -= static_cast<size_t>(done);
-                    local.push_back(x);
+                    sliceEvents_.push_back(x);
                 }
-            if (!processSlice(inL + done, inR + done, outL + done, outR + done, cnt, local, absPos + static_cast<size_t>(done), err)) return false;
+            }
+            if (!processSlice(inL + done, inR + done, outL + done, outR + done, cnt, sliceEvents_, absPos + static_cast<size_t>(done), err)) return false;
             done += cnt;
         }
         return true;
@@ -797,57 +901,109 @@ private:
     int32 procMode_ = kOffline;
     int32 busIn_ = 0, busOut_ = 0;
     std::vector<int32> chIn_, chOut_;
+    std::vector<bool> activeIn_, activeOut_;
+    TransportContextState transportCtx_;
+
+    // Preallocated non-aliased per-bus/per-channel scratch storage (S05/S06)
+    std::vector<std::vector<std::vector<float>>> inScratch_;
+    std::vector<std::vector<std::vector<float>>> outScratch_;
+    std::vector<std::vector<float*>> inPtrs_;
+    std::vector<std::vector<float*>> outPtrs_;
+    std::vector<AudioBusBuffers> inBusBuffers_;
+    std::vector<AudioBusBuffers> outBusBuffers_;
+    std::vector<ScheduledEvent> sliceEvents_;
+    ParamChanges reusedParamChanges_;
+    EventListImpl reusedEventList_;
+
+    void allocateProcessBuffers() {
+        const size_t cap = static_cast<size_t>(std::max(maxBlock_, 16));
+        inScratch_.assign(static_cast<size_t>(busIn_), {});
+        inPtrs_.assign(static_cast<size_t>(busIn_), {});
+        inBusBuffers_.assign(static_cast<size_t>(busIn_), AudioBusBuffers{});
+        for (size_t b = 0; b < static_cast<size_t>(busIn_); ++b) {
+            const size_t ch = static_cast<size_t>(std::max<int32>(1, chIn_[b]));
+            inScratch_[b].assign(ch, std::vector<float>(cap, 0.0f));
+            inPtrs_[b].assign(ch, nullptr);
+            for (size_t c = 0; c < ch; ++c) inPtrs_[b][c] = inScratch_[b][c].data();
+            inBusBuffers_[b].numChannels = static_cast<int32>(ch);
+            inBusBuffers_[b].silenceFlags = 0;
+            inBusBuffers_[b].channelBuffers32 = inPtrs_[b].data();
+        }
+
+        outScratch_.assign(static_cast<size_t>(busOut_), {});
+        outPtrs_.assign(static_cast<size_t>(busOut_), {});
+        outBusBuffers_.assign(static_cast<size_t>(busOut_), AudioBusBuffers{});
+        for (size_t b = 0; b < static_cast<size_t>(busOut_); ++b) {
+            const size_t ch = static_cast<size_t>(std::max<int32>(1, chOut_[b]));
+            outScratch_[b].assign(ch, std::vector<float>(cap, 0.0f));
+            outPtrs_[b].assign(ch, nullptr);
+            for (size_t c = 0; c < ch; ++c) outPtrs_[b][c] = outScratch_[b][c].data();
+            outBusBuffers_[b].numChannels = static_cast<int32>(ch);
+            outBusBuffers_[b].silenceFlags = 0;
+            outBusBuffers_[b].channelBuffers32 = outPtrs_[b].data();
+        }
+        sliceEvents_.reserve(256);
+        reusedParamChanges_.queues.reserve(64);
+        reusedEventList_.events.reserve(256);
+    }
 
     bool processSlice(const float* inL, const float* inR, float* outL, float* outR, int n, const std::vector<ScheduledEvent>& evs,
                       size_t absPos, std::string& err) {
-        std::vector<float> ibufL(inL, inL + n), ibufR(inR, inR + n);
-        std::vector<AudioBusBuffers> inBus(static_cast<size_t>(busIn_)), outBus(static_cast<size_t>(busOut_));
-        std::vector<std::vector<float*>> inPtrs(inBus.size()), outPtrs(outBus.size());
-        for (size_t b = 0; b < inBus.size(); ++b) {
-            int ch = std::max(1, chIn_[b]);
-            inPtrs[b].assign(static_cast<size_t>(ch), nullptr);
-            for (int c = 0; c < ch; ++c) inPtrs[b][static_cast<size_t>(c)] = (b == 0 && c == 1) ? ibufR.data() : ibufL.data();
-            inBus[b].numChannels = ch;
-            inBus[b].silenceFlags = 0;
-            inBus[b].channelBuffers32 = inPtrs[b].data();
-        }
-        std::vector<float> oL(static_cast<size_t>(n), 0.0f), oR(static_cast<size_t>(n), 0.0f), sink(static_cast<size_t>(n), 0.0f);
-        for (size_t b = 0; b < outBus.size(); ++b) {
-            int ch = std::max(1, chOut_[b]);
-            outPtrs[b].assign(static_cast<size_t>(ch), nullptr);
-            for (int c = 0; c < ch; ++c) outPtrs[b][static_cast<size_t>(c)] = (b == 0) ? (c == 0 ? oL.data() : (c == 1 ? oR.data() : sink.data())) : sink.data();
-            outBus[b].numChannels = ch;
-            outBus[b].silenceFlags = 0;
-            outBus[b].channelBuffers32 = outPtrs[b].data();
+        const size_t nf = static_cast<size_t>(n);
+
+        // Fill preallocated non-aliased input buffers
+        for (size_t b = 0; b < inBusBuffers_.size(); ++b) {
+            const size_t ch = inScratch_[b].size();
+            if (b == 0 && activeIn_[b]) {
+                if (ch == 1) {
+                    float* dst = inScratch_[b][0].data();
+                    for (size_t i = 0; i < nf; ++i) dst[i] = 0.5f * (inL[i] + inR[i]);
+                } else {
+                    std::memcpy(inScratch_[b][0].data(), inL, nf * sizeof(float));
+                    std::memcpy(inScratch_[b][1].data(), inR, nf * sizeof(float));
+                    for (size_t c = 2; c < ch; ++c) std::memset(inScratch_[b][c].data(), 0, nf * sizeof(float));
+                }
+                inBusBuffers_[b].silenceFlags = 0;
+            } else {
+                for (size_t c = 0; c < ch; ++c) std::memset(inScratch_[b][c].data(), 0, nf * sizeof(float));
+                inBusBuffers_[b].silenceFlags = (ch < 64) ? ((uint64(1) << ch) - 1) : uint64(-1);
+            }
         }
 
-        ParamChanges pc;
+        // Clear preallocated non-aliased output buffers
+        for (size_t b = 0; b < outBusBuffers_.size(); ++b) {
+            for (size_t c = 0; c < outScratch_[b].size(); ++c) {
+                std::memset(outScratch_[b][c].data(), 0, nf * sizeof(float));
+            }
+            outBusBuffers_[b].silenceFlags = 0;
+        }
+
+        reusedParamChanges_.queues.clear();
         {
             std::lock_guard<std::mutex> lk(pendingMtx_);
             for (const auto& p : pending_) {
                 ParamQueue q;
                 q.id = p.id;
                 q.value = p.norm;
-                pc.queues.push_back(q);
+                reusedParamChanges_.queues.push_back(q);
             }
             pending_.clear();
         }
 
-        EventListImpl el;
+        reusedEventList_.events.clear();
         for (const ScheduledEvent& e : evs) {
             if (e.kind == 2) {
-                // MIDI Controller / PitchBend / Aftertouch mapped via IMidiMapping -> IParameterChanges
+                // S06: Audio-thread safe MIDI CC/PitchBend/Aftertouch via IMidiMapping -> IParameterChanges ONLY (never call ctrl->setParamNormalized here!)
                 if (midiMap_) {
                     auto ctrlNum = static_cast<CtrlNumber>(e.pitch & 0xFFFF);
                     auto ch = static_cast<int16>((e.pitch >> 16) & 0x0F);
                     ParamID pid = 0;
                     if (midiMap_->getMidiControllerAssignment(0, ch, ctrlNum, pid) == kResultOk) {
                         double normVal = std::max(0.0, std::min(1.0, static_cast<double>(e.velocity)));
-                        if (ctrl) ctrl->setParamNormalized(pid, normVal);
                         ParamQueue q;
                         q.id = pid;
                         q.value = normVal;
-                        pc.queues.push_back(q);
+                        reusedParamChanges_.queues.push_back(q);
                     }
                 }
                 continue;
@@ -879,17 +1035,19 @@ private:
                 ev.noteOff.velocity = 0.0f;
                 ev.noteOff.noteId = notePitch;
             }
-            el.events.push_back(ev);
+            reusedEventList_.events.push_back(ev);
         }
 
+        // S06: Real ProcessContext reflecting transport playing state, tempo, and time signature
         ProcessContext ctx;
         std::memset(&ctx, 0, sizeof(ctx));
-        ctx.state = ProcessContext::kPlaying | ProcessContext::kTempoValid | ProcessContext::kTimeSigValid;
+        ctx.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid;
+        if (transportCtx_.playing) ctx.state |= ProcessContext::kPlaying;
         ctx.sampleRate = sr_;
         ctx.projectTimeSamples = static_cast<TSamples>(absPos);
-        ctx.tempo = 120.0;
-        ctx.timeSigNumerator = 4;
-        ctx.timeSigDenominator = 4;
+        ctx.tempo = transportCtx_.tempo;
+        ctx.timeSigNumerator = transportCtx_.timeSigNum;
+        ctx.timeSigDenominator = transportCtx_.timeSigDen;
 
         ProcessData data;
         std::memset(&data, 0, sizeof(data));
@@ -898,19 +1056,30 @@ private:
         data.numSamples = n;
         data.numInputs = busIn_;
         data.numOutputs = busOut_;
-        data.inputs = inBus.empty() ? nullptr : inBus.data();
-        data.outputs = outBus.empty() ? nullptr : outBus.data();
-        data.inputParameterChanges = &pc;
-        data.inputEvents = &el;
+        data.inputs = inBusBuffers_.empty() ? nullptr : inBusBuffers_.data();
+        data.outputs = outBusBuffers_.empty() ? nullptr : outBusBuffers_.data();
+        data.inputParameterChanges = &reusedParamChanges_;
+        data.inputEvents = &reusedEventList_;
         data.processContext = &ctx;
 
         tresult r = proc->process(data);
         if (r != kResultOk && r != kResultTrue) {
-            err = "IAudioProcessor::process devolvio error " + std::to_string(r);
+            err = "stage=process: IAudioProcessor::process devolvio error " + tresultName(r);
             return false;
         }
-        std::memcpy(outL, oL.data(), static_cast<size_t>(n) * 4);
-        std::memcpy(outR, oR.data(), static_cast<size_t>(n) * 4);
+
+        // Extract main stereo output cleanly (handling mono-out duplication & zero-bus safety)
+        if (!outScratch_.empty() && activeOut_[0] && !outScratch_[0].empty()) {
+            std::memcpy(outL, outScratch_[0][0].data(), nf * sizeof(float));
+            if (outScratch_[0].size() >= 2) {
+                std::memcpy(outR, outScratch_[0][1].data(), nf * sizeof(float));
+            } else {
+                std::memcpy(outR, outScratch_[0][0].data(), nf * sizeof(float));
+            }
+        } else {
+            std::memset(outL, 0, nf * sizeof(float));
+            std::memset(outR, 0, nf * sizeof(float));
+        }
         return true;
     }
 };

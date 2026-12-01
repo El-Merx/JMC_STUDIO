@@ -57,6 +57,31 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
         return sendJson(res, 200, await engine.stopMonitorSession(body.trackId));
       }
 
+      if (p === '/api/live/monitor/audio' && req.method === 'POST') {
+        const body = await readJson(req, 2 * 1024 * 1024);
+        const left = new Float32Array(body.left || []);
+        const right = new Float32Array(body.right || body.left || []);
+        const result = await engine.processMonitorBlock(body.trackId, left, right, {
+          enqueueToMaster: body.enqueueToMaster !== false,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          inputPeak: result.inputPeak,
+          outputPeak: result.outputPeak,
+          clipping: result.clipping,
+          faulted: result.faulted,
+          faultReason: result.faultReason,
+          monitoringActive: result.monitoringActive,
+          blocksProcessed: result.blocksProcessed,
+          elapsedMs: result.elapsedMs,
+        });
+      }
+
+      if (p === '/api/live/transport' && req.method === 'POST') {
+        const body = await readJson(req, 32 * 1024);
+        return sendJson(res, 200, engine.setTransportContext(body));
+      }
+
       if (p === '/api/live/midi/ports' && req.method === 'GET') {
         return sendJson(res, 200, { ok: true, ports: engine.getStatus().midiPorts });
       }

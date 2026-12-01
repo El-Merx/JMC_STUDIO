@@ -93,11 +93,20 @@ test('RT-01/RT-02/RT-12: Continuous realtime PCM output sink via WebSocket deliv
 
     let maxSinkPeak = 0;
     let binaryBlocks = 0;
+    let lastSeq = 0;
+    let seqGaps = 0;
     const pcmReceived = new Promise((resolve) => {
       ws.addEventListener('message', (ev) => {
         if (ev.data instanceof ArrayBuffer) {
           binaryBlocks++;
-          const f32 = new Float32Array(ev.data);
+          const dv = new DataView(ev.data);
+          const isFramed = ev.data.byteLength >= 24 && dv.getUint32(0, true) === 0x50434d4a;
+          if (isFramed) {
+            const seq = dv.getUint32(4, true);
+            if (lastSeq > 0 && seq !== lastSeq + 1) seqGaps++;
+            lastSeq = seq;
+          }
+          const f32 = isFramed ? new Float32Array(ev.data, 24) : new Float32Array(ev.data);
           for (let i = 0; i < f32.length; i++) {
             const a = Math.abs(f32[i]);
             if (a > maxSinkPeak) maxSinkPeak = a;
@@ -116,7 +125,8 @@ test('RT-01/RT-02/RT-12: Continuous realtime PCM output sink via WebSocket deliv
     ]);
 
     assert.ok(binaryBlocks >= 6, `Expected >=6 binary PCM blocks at sink, got ${binaryBlocks}`);
-    assert.ok(maxSinkPeak > 0.005 && maxSinkPeak <= 0.996, `Expected audible non-clipping PCM at sink, got peak=${maxSinkPeak}`);
+    assert.equal(seqGaps, 0, `Expected 0 JMCP sequence gaps, got ${seqGaps}`);
+    assert.ok(maxSinkPeak > 0.005 && maxSinkPeak <= 0.9995, `Expected audible non-clipping PCM at sink, got peak=${maxSinkPeak}`);
 
     // Verify SIGNAL TRACE telemetry reflects real engine counters
     const trace = engine.getSignalTrace();

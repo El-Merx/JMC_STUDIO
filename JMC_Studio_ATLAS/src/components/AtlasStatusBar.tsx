@@ -15,6 +15,8 @@ interface AtlasStatusBarProps {
   transportStatus: TransportStatus;
   latencyCompMs: number;
   audioLatencyMs: number | null;
+  audioBaseLatencyMs?: number | null;
+  audioOutputLatencyMs?: number | null;
   audioLatencySource: string;
   sampleRateHz: number | null;
   dockOpen: boolean;
@@ -30,6 +32,12 @@ interface LiveTraceSnapshot {
   outputSinksConnected?: number;
   sampleRate?: number;
   blockSize?: number;
+  metrics?: {
+    queueLatencyMs?: number;
+    underruns?: number;
+    xruns?: number;
+    p95Ms?: number;
+  };
 }
 
 export function AtlasStatusBar({
@@ -40,6 +48,8 @@ export function AtlasStatusBar({
   transportStatus,
   latencyCompMs,
   audioLatencyMs,
+  audioBaseLatencyMs = null,
+  audioOutputLatencyMs = null,
   audioLatencySource,
   sampleRateHz,
   dockOpen,
@@ -72,12 +82,20 @@ export function AtlasStatusBar({
   const effectiveSr = trace?.sampleRate || sampleRateHz;
   const srText = effectiveSr ? `${(effectiveSr / 1000).toFixed(1)} kHz` : 'N/D';
   const blockText = trace?.blockSize ? `${trace.blockSize} fr` : 'N/D';
+  const queueMs = trace?.metrics?.queueLatencyMs ?? null;
   const latencyText =
     audioLatencyMs !== null && Number.isFinite(audioLatencyMs)
-      ? `${audioLatencyMs.toFixed(1)} ms (${audioLatencySource})`
+      ? `${audioLatencyMs.toFixed(1)} ms (${audioLatencySource}${queueMs !== null && queueMs > 0 ? ` · cola ${queueMs.toFixed(1)} ms` : ''})`
       : latencyCompMs
       ? `${latencyCompMs} ms (comp. manual)`
       : 'N/D';
+  const latencyTooltip = [
+    `Base AudioContext: ${audioBaseLatencyMs !== null ? `${audioBaseLatencyMs.toFixed(1)} ms` : 'N/D'}`,
+    `Salida AudioContext: ${audioOutputLatencyMs !== null ? `${audioOutputLatencyMs.toFixed(1)} ms` : 'N/D'}`,
+    `Cola anillo RT: ${queueMs !== null ? `${queueMs.toFixed(1)} ms` : 'N/D'}`,
+    `Compensación manual: ${latencyCompMs} ms`,
+    'Nota: valores reportados por WebAudio/cola RT (no roundtrip físico calibrado con loopback).',
+  ].join(' | ');
 
   const statusLabel: Record<TransportStatus, string> = {
     stopped: 'DETENIDO',
@@ -103,7 +121,7 @@ export function AtlasStatusBar({
           {srText} · {blockText}
         </span>
         <span className="atlas-status-sep" aria-hidden="true">|</span>
-        <span className="atlas-status-mono" title="Latencia real, estimada o compensación manual indicando procedencia">
+        <span className="atlas-status-mono" title={latencyTooltip}>
           Latencia: {latencyText}
         </span>
         <span className="atlas-status-sep hidden lg:inline" aria-hidden="true">|</span>

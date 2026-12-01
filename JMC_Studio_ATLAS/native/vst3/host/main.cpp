@@ -347,8 +347,22 @@ static int cmdRender() {
 
 // ---- stream protocol (little-endian):
 //   request : u32 frames | u32 nEvents | u32 nParams | events{u32 off,u32 on,i32 pitch,f32 vel}* | params{u32 id,f64 plain}* | f32 L[frames] | f32 R[frames]
-//   response: u32 frames | u32 latency | f32 L[frames] | f32 R[frames]     (frames==0xFFFFFFFF => shutdown ack / error text follows)
+//   response: u32 frames | u32 latency | f32 L[frames] | f32 R[frames]
+//   error response: u32 0xFFFFFFFF | u32 errByteLen | utf8 JSON error payload
+//   control request: u32 0xFFFFFFFE | u32 playing(0/1) | u32 sigPacked((num<<16)|den) | f64 tempo
 static bool readExact(void* dst, size_t n) { return std::fread(dst, 1, n, stdin) == n; }
+
+static int failStream(const std::string& msg) {
+    JsonValue o = JsonValue::makeObject();
+    o.set("ok", JsonValue::makeBool(false));
+    o.set("error", JsonValue::makeString(msg));
+    std::string payload = o.dump();
+    uint32_t hdr[2] = {0xFFFFFFFFu, static_cast<uint32_t>(payload.size())};
+    std::fwrite(hdr, 1, sizeof(hdr), stdout);
+    if (!payload.empty()) std::fwrite(payload.data(), 1, payload.size(), stdout);
+    std::fflush(stdout);
+    return 1;
+}
 
 static int cmdStream() {
 #if defined(_WIN32)
@@ -360,24 +374,52 @@ static int cmdStream() {
     Hosted h;
     std::string err;
     if (!loadHosted(h, err)) return fail(err);
+    TransportContextState tctx;
+    tctx.playing = arg("playing", "1") != "0";
+    tctx.tempo = argNum("tempo", 120.0);
+    tctx.timeSigNum = static_cast<int32>(argNum("sig-num", 4));
+    tctx.timeSigDen = static_cast<int32>(argNum("sig-den", 4));
+    h.setTransportContext(tctx);
+
     JsonValue ready = JsonValue::makeObject();
     ready.set("ok", JsonValue::makeBool(true));
     ready.set("ready", JsonValue::makeBool(true));
     ready.set("latencySamples", JsonValue::makeInt(static_cast<int64_t>(h.latencySamples())));
+    ready.set("maxBlock", JsonValue::makeInt(static_cast<int64_t>(h.maxBlock())));
     ready.set("instrument", JsonValue::makeBool(h.isInstrument()));
     emit(std::move(ready));
+
+    // Preallocate stream buffers once outside the realtime loop
+    std::vector<float> L(static_cast<size_t>(h.maxBlock()), 0.0f);
+    std::vector<float> R(static_cast<size_t>(h.maxBlock()), 0.0f);
+    std::vector<float> oL(static_cast<size_t>(h.maxBlock()), 0.0f);
+    std::vector<float> oR(static_cast<size_t>(h.maxBlock()), 0.0f);
+    std::vector<ScheduledEvent> evs;
+    evs.reserve(256);
 
     size_t pos = 0;
     for (;;) {
         uint32_t hdr[3];
         if (!readExact(hdr, sizeof(hdr))) break;
+        if (hdr[0] == 0xFFFFFFFFu) break;  // clean shutdown sentinel
+        if (hdr[0] == 0xFFFFFFFEu) {       // transport context update control frame
+            double tempo = 120.0;
+            if (!readExact(&tempo, sizeof(tempo))) return failStream("truncated_transport_ctx");
+            tctx.playing = (hdr[1] != 0);
+            uint32_t packed = hdr[2];
+            tctx.timeSigNum = static_cast<int32>((packed >> 16) & 0xFFFFu);
+            tctx.timeSigDen = static_cast<int32>(packed & 0xFFFFu);
+            tctx.tempo = tempo;
+            h.setTransportContext(tctx);
+            continue;
+        }
         touchDeadline(blockTimeout);
         uint32_t frames = hdr[0], nEv = hdr[1], nPar = hdr[2];
-        if (frames == 0 || frames > 65536 || nEv > 4096 || nPar > 4096) return fail("invalid_stream_header");
-        std::vector<ScheduledEvent> evs;
+        if (frames == 0 || frames > 65536 || nEv > 4096 || nPar > 4096) return failStream("invalid_stream_header");
+        evs.clear();
         for (uint32_t i = 0; i < nEv; ++i) {
             uint32_t rec[4];
-            if (!readExact(rec, sizeof(rec))) return fail("truncated_events");
+            if (!readExact(rec, sizeof(rec))) return failStream("truncated_events");
             float vel;
             std::memcpy(&vel, &rec[3], 4);
             evs.push_back(ScheduledEvent(rec[0], rec[1] == 1, static_cast<int>(static_cast<int32_t>(rec[2])), vel, rec[1]));
@@ -385,12 +427,17 @@ static int cmdStream() {
         for (uint32_t i = 0; i < nPar; ++i) {
             uint32_t id;
             double v;
-            if (!readExact(&id, 4) || !readExact(&v, 8)) return fail("truncated_params");
+            if (!readExact(&id, 4) || !readExact(&v, 8)) return failStream("truncated_params");
             h.setParamPlain(id, v);
         }
-        std::vector<float> L(frames), R(frames), oL(frames), oR(frames);
-        if (!readExact(L.data(), frames * 4) || !readExact(R.data(), frames * 4)) return fail("truncated_audio");
-        if (!h.processBlock(L.data(), R.data(), oL.data(), oR.data(), static_cast<int>(frames), evs, pos, err)) return fail(err);
+        if (L.size() < frames) {
+            L.resize(frames);
+            R.resize(frames);
+            oL.resize(frames);
+            oR.resize(frames);
+        }
+        if (!readExact(L.data(), frames * 4) || !readExact(R.data(), frames * 4)) return failStream("truncated_audio");
+        if (!h.processBlock(L.data(), R.data(), oL.data(), oR.data(), static_cast<int>(frames), evs, pos, err)) return failStream(err);
         pos += frames;
         uint32_t resp[2] = {frames, static_cast<uint32_t>(h.latencySamples())};
         std::fwrite(resp, 1, sizeof(resp), stdout);
@@ -507,7 +554,7 @@ int main(int argc, char** argv) {
         JsonValue o = JsonValue::makeObject();
         o.set("ok", JsonValue::makeBool(true));
         o.set("name", JsonValue::makeString("jmc-vst3-host"));
-        o.set("version", JsonValue::makeString("3.2.0"));
+        o.set("version", JsonValue::makeString("3.5.1"));
         o.set("vst3Interfaces", JsonValue::makeString("v3.8.1_build_84 (MIT)"));
         return emit(std::move(o));
     }

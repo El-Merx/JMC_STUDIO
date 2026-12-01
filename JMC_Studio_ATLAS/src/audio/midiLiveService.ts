@@ -1,12 +1,14 @@
 /**
- * JMC SIGNAL LIVE — Persistent Global Realtime Audio & Physical MIDI Service (REV-01 / RT-01..RT-03).
+ * JMC SIGNAL LIVE — Persistent Global Realtime Audio, Vocal Monitor & Physical MIDI Service (ATLAS 3.5.1 · S03/S04/S10).
  *
  * Mounted once at App root — NEVER unmounts when closing HardwareModal or switching workspaces.
  *  1. Connects physical MIDI controllers via WebMIDI ({ sysex: false }) + hotplug onstatechange.
- *  2. Maintains persistent local binary WebSocket `/ws/signal-live-audio` streaming Float32 PCM
- *     from C++17 VSTi/VST3 workers directly into `live-vst-output-worklet.js` -> AudioContext.destination.
- *  3. Delivers low-latency MIDI events over the same WebSocket so playing a keyboard with transport
- *     STOPPED produces immediate, real, audible VSTi sound!
+ *  2. Maintains persistent local binary WebSocket `/ws/signal-live-audio` streaming framed `JMCP` Float32 PCM
+ *     from C++17 VSTi/VST3 workers directly into `live-vst-output-worklet.js` -> AudioContext.destination
+ *     (respecting user's chosen audio output device via `setSinkId` when supported).
+ *  3. Feeds continuous AudioWorklet `consumer_stats` watermark telemetry back over WS to prevent ring overflow/underrun.
+ *  4. Streams live vocal/audio monitor capture frames (`JMCI`) to persistent VST3 FX chains and returns wet output
+ *     through the single Master bus (Monitor ON/AUTO/OFF, working even with transport stopped, zero double-routing).
  */
 import type { MasterSettings, TrackState } from '../types/studio';
 import { faderToGain } from '../utils/audioMath';
@@ -29,19 +31,35 @@ export interface LiveServiceSnapshot {
   lastError: string;
   pcmBlocksReceived: number;
   workletUnderruns: number;
+  workletOverruns: number;
+  workletSeqGaps: number;
+  bufferedFrames: number;
+  targetFrames: number;
+  sampleRate: number;
+  blockSize: number;
+  baseLatencyMs: number | null;
+  outputLatencyMs: number | null;
+  queueLatencyMs: number;
 }
 
 const H = { 'x-jmc-studio': '1' };
+const JMCI_MAGIC = 0x49434d4a; // "JMCI" LE
+
+interface AudioContextWithSink extends AudioContext {
+  setSinkId?: (sinkId: string) => Promise<void>;
+}
 
 class MidiLiveService {
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private audioCtx: AudioContext | null = null;
+  private audioCtx: AudioContextWithSink | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private workletLoading: Promise<void> | null = null;
   private midiAccess: MIDIAccess | null = null;
   private listeners = new Set<(s: LiveServiceSnapshot) => void>();
   private started = false;
+  private preferredSinkId = '';
+  private activeMonitorKeys = new Map<number, string>(); // trackId -> signature
 
   private state: LiveServiceSnapshot = {
     wsConnected: false,
@@ -52,6 +70,15 @@ class MidiLiveService {
     lastError: '',
     pcmBlocksReceived: 0,
     workletUnderruns: 0,
+    workletOverruns: 0,
+    workletSeqGaps: 0,
+    bufferedFrames: 0,
+    targetFrames: 512,
+    sampleRate: 48000,
+    blockSize: 256,
+    baseLatencyMs: null,
+    outputLatencyMs: null,
+    queueLatencyMs: 0,
   };
 
   public getSnapshot(): LiveServiceSnapshot {
@@ -69,12 +96,22 @@ class MidiLiveService {
     for (const fn of this.listeners) fn(snap);
   }
 
+  private updateAudioContextLatencies() {
+    if (!this.audioCtx) return;
+    const base = Number.isFinite(this.audioCtx.baseLatency) ? Math.round(this.audioCtx.baseLatency * 10000) / 10 : null;
+    const rawOut = (this.audioCtx as AudioContext & { outputLatency?: number }).outputLatency;
+    const out = typeof rawOut === 'number' && Number.isFinite(rawOut) ? Math.round(rawOut * 10000) / 10 : null;
+    this.state.baseLatencyMs = base;
+    this.state.outputLatencyMs = out;
+    this.state.sampleRate = this.audioCtx.sampleRate || this.state.sampleRate;
+    this.state.queueLatencyMs = Math.round((this.state.bufferedFrames / Math.max(1, this.state.sampleRate)) * 10000) / 10;
+  }
+
   public start() {
     if (this.started) return;
     this.started = true;
     this.connectWebSocket();
     void this.connectPhysicalMidi({ silent: true });
-    // Resume WebAudio output automatically on first user gesture so live VSTi monitoring works immediately
     if (typeof window !== 'undefined') {
       const unlock = () => {
         void this.ensureAudioOutput();
@@ -84,15 +121,76 @@ class MidiLiveService {
     }
   }
 
+  public async configureOutputProfile({
+    sampleRate,
+    blockSize,
+    sinkId,
+  }: {
+    sampleRate?: number;
+    blockSize?: number;
+    sinkId?: string;
+  }): Promise<void> {
+    if (typeof sinkId === 'string') {
+      this.preferredSinkId = sinkId;
+      await this.applyOutputSink(sinkId);
+    }
+    if (Number.isFinite(Number(blockSize)) && [128, 256, 512, 1024].includes(Number(blockSize))) {
+      this.state.blockSize = Number(blockSize);
+      this.state.targetFrames = Math.max(256, Math.min(2048, this.state.blockSize * 2));
+      this.workletNode?.port.postMessage({ type: 'configure', targetFrames: this.state.targetFrames });
+    }
+    if (Number.isFinite(Number(sampleRate)) && [44100, 48000, 96000].includes(Number(sampleRate))) {
+      this.state.sampleRate = Number(sampleRate);
+    }
+    try {
+      const r = await fetch('/api/live/output', {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sampleRate: this.audioCtx?.sampleRate || this.state.sampleRate,
+          blockSize: this.state.blockSize,
+        }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        this.state.lastError = d?.message || `Error configurando salida RT (${r.status})`;
+      }
+    } catch (e) {
+      this.state.lastError = e instanceof Error ? e.message : 'Error de red configurando salida RT.';
+    }
+    this.updateAudioContextLatencies();
+    this.emit();
+  }
+
+  public async applyOutputSink(deviceId: string): Promise<boolean> {
+    this.preferredSinkId = deviceId;
+    if (!this.audioCtx || typeof this.audioCtx.setSinkId !== 'function') return !deviceId;
+    try {
+      await this.audioCtx.setSinkId(deviceId);
+      return true;
+    } catch (e) {
+      this.state.lastError = e instanceof Error ? `Salida RT: ${e.message}` : 'No se pudo aplicar dispositivo de salida RT.';
+      this.emit();
+      return false;
+    }
+  }
+
   public async ensureAudioOutput(): Promise<boolean> {
     if (typeof window === 'undefined' || typeof AudioContext === 'undefined') return false;
     try {
       if (!this.audioCtx) {
-        this.audioCtx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+        this.audioCtx = new AudioContext({
+          latencyHint: 'interactive',
+          sampleRate: this.state.sampleRate || 48000,
+        }) as AudioContextWithSink;
+        if (this.preferredSinkId && typeof this.audioCtx.setSinkId === 'function') {
+          await this.audioCtx.setSinkId(this.preferredSinkId).catch(() => {});
+        }
       }
       if (this.audioCtx.state === 'suspended') {
         await this.audioCtx.resume();
       }
+      this.updateAudioContextLatencies();
       if (!this.workletNode && this.audioCtx.audioWorklet) {
         if (!this.workletLoading) {
           this.workletLoading = this.audioCtx.audioWorklet
@@ -105,9 +203,31 @@ class MidiLiveService {
                 outputChannelCount: [2],
               });
               node.connect(this.audioCtx.destination);
+              node.port.postMessage({ type: 'configure', targetFrames: this.state.targetFrames });
               node.port.onmessage = (ev) => {
                 if (ev.data?.type === 'stats') {
                   this.state.workletUnderruns = Number(ev.data.underruns || 0);
+                  this.state.workletOverruns = Number(ev.data.overruns || 0);
+                  this.state.workletSeqGaps = Number(ev.data.seqGaps || 0);
+                  this.state.bufferedFrames = Number(ev.data.bufferedFrames ?? ev.data.available ?? 0);
+                  this.state.targetFrames = Number(ev.data.targetFrames || this.state.targetFrames);
+                  this.updateAudioContextLatencies();
+                  if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    try {
+                      this.ws.send(
+                        JSON.stringify({
+                          type: 'consumer_stats',
+                          bufferedFrames: this.state.bufferedFrames,
+                          targetFrames: this.state.targetFrames,
+                          underruns: this.state.workletUnderruns,
+                          overruns: this.state.workletOverruns,
+                          seqGaps: this.state.workletSeqGaps,
+                        })
+                      );
+                    } catch {
+                      /* ignore ws send race */
+                    }
+                  }
                 }
               };
               this.workletNode = node;
@@ -122,9 +242,9 @@ class MidiLiveService {
         }
         await this.workletLoading;
       }
-      return Boolean(this.workletNode);
+      return Boolean(this.workletNode && this.audioCtx?.state === 'running');
     } catch (e) {
-      this.state.lastError = e instanceof Error ? e.message : 'No se pudo iniciar la salida de audio realtime.';
+      this.state.lastError = e instanceof Error ? e.message : 'No se pudo inicializar salida AudioContext.';
       this.emit();
       return false;
     }
@@ -138,19 +258,34 @@ class MidiLiveService {
       const wsUrl = `${proto}//${window.location.host}/ws/signal-live-audio`;
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
-      this.ws = ws;
 
       ws.onopen = () => {
         this.state.wsConnected = true;
         this.state.lastError = '';
         this.emit();
+        void this.ensureAudioOutput();
+        void this.configureOutputProfile({
+          sampleRate: this.audioCtx?.sampleRate || this.state.sampleRate,
+          blockSize: this.state.blockSize,
+        });
       };
 
       ws.onmessage = (ev) => {
-        if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 0) {
+        if (ev.data instanceof ArrayBuffer) {
           this.state.pcmBlocksReceived++;
           if (this.workletNode) {
             this.workletNode.port.postMessage(ev.data, [ev.data]);
+          }
+        } else if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg?.type === 'ready') {
+              if (Number.isFinite(msg.sampleRate)) this.state.sampleRate = Number(msg.sampleRate);
+              if (Number.isFinite(msg.blockSize)) this.state.blockSize = Number(msg.blockSize);
+              this.emit();
+            }
+          } catch {
+            /* ignore */
           }
         }
       };
@@ -159,88 +294,83 @@ class MidiLiveService {
         this.state.wsConnected = false;
         this.ws = null;
         this.emit();
-        if (this.started && !this.reconnectTimer) {
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = null;
-            this.connectWebSocket();
-          }, 2000);
-        }
+        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => this.connectWebSocket(), 1500);
       };
 
       ws.onerror = () => {
-        // onclose will handle reconnect cleanly
+        this.state.wsConnected = false;
+        this.emit();
       };
-    } catch { /* ignore in non-browser tests */ }
-  }
 
-  public sendMidiEvent(payload: Record<string, unknown>) {
-    // Ensure output AudioContext is running when user plays a key
-    if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
-      return;
+      this.ws = ws;
+    } catch {
+      this.state.wsConnected = false;
     }
-    void fetch('/api/live/midi/event', {
-      method: 'POST',
-      headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).catch(() => {});
   }
 
-  public async connectPhysicalMidi({ silent = false } = {}): Promise<{ ok: boolean; count: number; message: string }> {
-    if (typeof navigator === 'undefined' || !('requestMIDIAccess' in navigator)) {
+  public async connectPhysicalMidi({ silent = false } = {}): Promise<{ ok: boolean; message: string }> {
+    if (typeof navigator === 'undefined' || typeof (navigator as Navigator & { requestMIDIAccess?: unknown }).requestMIDIAccess !== 'function') {
       const msg = 'WebMIDI no está disponible en este entorno.';
       if (!silent) {
         this.state.lastError = msg;
         this.emit();
       }
-      return { ok: false, count: 0, message: msg };
+      return { ok: false, message: msg };
     }
     try {
-      const access = await (
-        navigator as unknown as { requestMIDIAccess: (o: { sysex: boolean }) => Promise<MIDIAccess> }
-      ).requestMIDIAccess({ sysex: false });
+      const access = await (navigator as Navigator & {
+        requestMIDIAccess: (opts?: { sysex?: boolean }) => Promise<MIDIAccess>;
+      }).requestMIDIAccess({ sysex: false });
       this.midiAccess = access;
+      this.state.webMidiActive = true;
+      this.state.lastError = '';
 
-      const bindInputs = async () => {
-        const registered: LiveMidiPortSummary[] = [];
+      const bindInputs = () => {
+        const list: LiveMidiPortSummary[] = [];
         for (const input of access.inputs.values()) {
-          const id = input.id || input.name || 'midi-in';
-          const name = input.name || 'Controlador MIDI USB';
-          registered.push({
-            id,
-            name,
+          const portId = input.id;
+          const portName = input.name || `Controlador MIDI ${portId.slice(0, 6)}`;
+          list.push({
+            id: portId,
+            name: portName,
             direction: 'input',
             physical: true,
             connected: input.state === 'connected',
-            lastActivityAt: 0,
+            lastActivityAt: Date.now(),
           });
-          await fetch('/api/live/midi/ports', {
+          void fetch('/api/live/midi/ports', {
             method: 'POST',
             headers: { ...H, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id, name, direction: 'input', physical: true, connected: input.state === 'connected' }),
+            body: JSON.stringify({
+              id: portId,
+              name: portName,
+              direction: 'input',
+              physical: true,
+              connected: input.state === 'connected',
+            }),
           }).catch(() => {});
 
-          // Single handler per port (never duplicates on hotplug!)
           input.onmidimessage = (ev: MIDIMessageEvent) => {
-            const data = ev.data;
-            if (!data || data.length < 2) return;
-            const cmd = data[0] & 0xf0;
-            const channel = data[0] & 0x0f;
+            const d = ev.data;
+            if (!d || d.length < 2) return;
+            void this.ensureAudioOutput();
+            const status = d[0] & 0xf0;
+            const channel = d[0] & 0x0f;
             let payload: Record<string, unknown> | null = null;
-            if (cmd === 0x90 && data[2] > 0) {
-              payload = { deviceId: id, type: 'noteOn', pitch: data[1], velocity: data[2], channel };
-              this.state.lastEvent = `${name}: NoteOn #${data[1]} vel=${data[2]} ch=${channel + 1}`;
-            } else if (cmd === 0x80 || (cmd === 0x90 && data[2] === 0)) {
-              payload = { deviceId: id, type: 'noteOff', pitch: data[1], velocity: 0, channel };
-              this.state.lastEvent = `${name}: NoteOff #${data[1]} ch=${channel + 1}`;
-            } else if (cmd === 0xb0) {
-              payload = { deviceId: id, type: 'cc', controller: data[1], value: data[2], channel };
-              this.state.lastEvent = `${name}: CC${data[1]}=${data[2]} ch=${channel + 1}`;
-            } else if (cmd === 0xe0) {
-              const bend = ((data[2] << 7) | data[1]) - 8192;
-              payload = { deviceId: id, type: 'pitch_bend', value: bend, channel };
-              this.state.lastEvent = `${name}: PitchBend ${bend}`;
+            if (status === 0x90 && d[2] > 0) {
+              payload = { type: 'noteOn', deviceId: portId, channel, pitch: d[1], velocity: d[2] };
+              this.state.lastEvent = `${portName} · Ch ${channel + 1} · Nota ${d[1]} (vel ${d[2]})`;
+            } else if (status === 0x80 || (status === 0x90 && d[2] === 0)) {
+              payload = { type: 'noteOff', deviceId: portId, channel, pitch: d[1], velocity: 0 };
+            } else if (status === 0xb0) {
+              payload = { type: 'cc', deviceId: portId, channel, controller: d[1], value: d[2] };
+              this.state.lastEvent = `${portName} · Ch ${channel + 1} · CC${d[1]}=${d[2]}`;
+            } else if (status === 0xe0 && d.length >= 3) {
+              const bend = ((d[2] << 7) | d[1]) - 8192;
+              payload = { type: 'pitch_bend', deviceId: portId, channel, value: bend };
+            } else if (status === 0xd0) {
+              payload = { type: 'channel_pressure', deviceId: portId, channel, value: d[1] };
             }
             if (payload) {
               this.sendMidiEvent(payload);
@@ -248,81 +378,267 @@ class MidiLiveService {
             }
           };
         }
-        this.state.ports = registered;
-        this.state.webMidiActive = true;
-        this.state.lastError = '';
+        this.state.ports = list;
         this.emit();
-        return registered.length;
       };
 
-      const count = await bindInputs();
-      access.onstatechange = () => {
-        void bindInputs();
+      bindInputs();
+      access.onstatechange = () => bindInputs();
+      const n = this.state.ports.length;
+      return {
+        ok: true,
+        message: n > 0 ? `${n} controlador(es) MIDI conectado(s).` : 'WebMIDI activo; conecta un teclado o controlador USB/BLE.',
       };
-      return { ok: true, count, message: `${count} controlador(es) MIDI físico(s) conectado(s) sin SysEx.` };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : 'No se pudo abrir acceso MIDI físico.';
+      const msg = e instanceof Error ? e.message : 'No se pudo acceder a los controladores MIDI.';
       if (!silent) {
         this.state.lastError = msg;
         this.emit();
       }
-      return { ok: false, count: 0, message: msg };
+      return { ok: false, message: msg };
     }
   }
 
-  public async syncTrackToEngine(track: TrackState, isArmed: boolean) {
-    const vsti = track.mix.vstiInstrument;
-    if (!track.isInstrumentTrack && !track.midiClip && !vsti) return;
-    await this.ensureAudioOutput();
-    const classIndexMatch = vsti?.pluginUid?.match(/#(\d+)$/);
-    const vstiClassIndex = classIndexMatch ? Number(classIndexMatch[1]) : 0;
-    await fetch('/api/live/midi/route', {
+  public async triggerPanic(trackId: number | null = null): Promise<{ ok: boolean; clearedNotes: number }> {
+    const r = await fetch('/api/live/midi/panic', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        trackId: track.id,
-        deviceId: track.mix.midiInputDeviceId ?? 'all',
-        channel: track.mix.midiInputChannel ?? 0,
-        vstiPluginPath: vsti?.pluginPath ?? null,
-        vstiClassIndex,
-        armed: isArmed || track.mix.monitorMode === 'on',
-        monitorMode: track.mix.monitorMode ?? 'auto',
-      }),
-    }).catch(() => {});
-    await fetch('/api/live/mix', {
+      body: JSON.stringify({ trackId }),
+    });
+    const d = await r.json().catch(() => ({ ok: false, clearedNotes: 0 }));
+    if (!r.ok) throw new Error(d?.message || 'Error enviando Panic MIDI.');
+    return { ok: Boolean(d.ok), clearedNotes: Number(d.clearedNotes || 0) };
+  }
+
+  public sendMidiEvent(ev: Record<string, unknown>) {
+    if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(ev));
+      return;
+    }
+    void fetch('/api/live/midi/event', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        trackId: track.id,
-        gain: faderToGain(track.mix.volume),
-        pan: track.mix.pan,
-        muted: track.mix.muted,
-        solo: track.mix.solo,
-        monitorMode: track.mix.monitorMode ?? 'auto',
-        armed: isArmed || track.mix.monitorMode === 'on',
-      }),
+      body: JSON.stringify(ev),
     }).catch(() => {});
+  }
+
+  /**
+   * S10: Stream a live stereo Float32 audio input block (microphone / UMC1820) over `/ws/signal-live-audio`
+   * using the compact `JMCI` binary frame for real VST3 vocal monitoring.
+   */
+  public sendMonitorAudioBlock(trackId: number, left: Float32Array, right: Float32Array): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const frames = Math.min(left.length, right.length);
+    if (frames <= 0 || frames > 8192) return false;
+    const buf = new ArrayBuffer(12 + frames * 8);
+    const dv = new DataView(buf);
+    dv.setUint32(0, JMCI_MAGIC, true);
+    dv.setUint32(4, trackId >>> 0, true);
+    dv.setUint32(8, frames >>> 0, true);
+    const f32 = new Float32Array(buf, 12, frames * 2);
+    for (let i = 0; i < frames; i++) {
+      f32[i * 2] = left[i];
+      f32[i * 2 + 1] = right[i];
+    }
+    try {
+      this.ws.send(buf);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async syncTrackToEngine(track: TrackState, isArmed: boolean): Promise<boolean> {
+    const vsti = track.mix.vstiInstrument ?? track.mix.vstInserts?.find((v) => v.isInstrument && v.enabled && !v.bypassed);
+    const classIdx = vsti?.pluginUid?.includes('#') ? Number(vsti.pluginUid.split('#').pop()) || 0 : 0;
+    const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'auto');
+    const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
+    const effBlock = this.state.blockSize || 256;
+    try {
+      const r1 = await fetch('/api/live/midi/route', {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trackId: track.id,
+          deviceId: track.mix.midiInputDeviceId || 'all',
+          channel: Number(track.mix.midiInputChannel ?? 0),
+          vstiPluginPath: vsti?.pluginPath || null,
+          vstiClassIndex: classIdx,
+          sampleRate: effSr,
+          blockSize: effBlock,
+          armed: isArmed,
+          monitorMode: monMode,
+        }),
+      });
+      if (!r1.ok) {
+        const d = await r1.json().catch(() => null);
+        this.state.lastError = d?.message || `Error configurando VSTi en ${track.name} (${r1.status})`;
+        this.emit();
+        return false;
+      }
+      const r2 = await fetch('/api/live/mix', {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trackId: track.id,
+          gain: faderToGain(track.mix.volume),
+          pan: track.mix.pan / 100,
+          muted: track.mix.muted,
+          solo: track.mix.solo,
+          monitorMode: monMode,
+          armed: isArmed,
+        }),
+      });
+      if (!r2.ok) {
+        const d = await r2.json().catch(() => null);
+        this.state.lastError = d?.message || `Error sincronizando mezcla de ${track.name} (${r2.status})`;
+        this.emit();
+        return false;
+      }
+      return true;
+    } catch (e) {
+      this.state.lastError = e instanceof Error ? e.message : `Error sincronizando ruta MIDI de ${track.name}`;
+      this.emit();
+      return false;
+    }
+  }
+
+  /**
+   * S10: Synchronize an audio/vocal track's persistent VST3 FX monitor session so microphone input
+   * routes through real VST3 inserts -> Master -> headphones (even when transport is stopped!).
+   */
+  public async syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
+    const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
+    const fx = track.mix.vstInserts?.find((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath);
+    const shouldMonitorViaHost =
+      !track.isInstrumentTrack &&
+      Boolean(fx) &&
+      (monMode === 'on' || (monMode === 'auto' && isArmed));
+
+    const prevSig = this.activeMonitorKeys.get(track.id);
+    if (!shouldMonitorViaHost) {
+      if (prevSig) {
+        this.activeMonitorKeys.delete(track.id);
+        await fetch('/api/live/monitor/stop', {
+          method: 'POST',
+          headers: { ...H, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trackId: track.id }),
+        }).catch(() => {});
+      }
+      return true;
+    }
+
+    const classIdx = fx!.pluginUid?.includes('#') ? Number(fx!.pluginUid.split('#').pop()) || 0 : 0;
+    const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
+    const effBlock = this.state.blockSize || 256;
+    const sig = `${fx!.pluginPath}#${classIdx}@${effSr}/${effBlock}`;
+    try {
+      if (prevSig !== sig) {
+        const r = await fetch('/api/live/monitor/start', {
+          method: 'POST',
+          headers: { ...H, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            trackId: track.id,
+            pluginPath: fx!.pluginPath,
+            classIndex: classIdx,
+            sampleRate: effSr,
+            blockSize: effBlock,
+            params: fx!.parameters || {},
+            dryRecord: false,
+            monitorMode: monMode,
+            armed: isArmed,
+            gain: faderToGain(track.mix.volume),
+            pan: track.mix.pan / 100,
+            muted: track.mix.muted,
+            solo: track.mix.solo,
+          }),
+        });
+        if (!r.ok) {
+          const d = await r.json().catch(() => null);
+          this.state.lastError = d?.message || `Error iniciando monitor VST3 en ${track.name} (${r.status})`;
+          this.emit();
+          return false;
+        }
+        this.activeMonitorKeys.set(track.id, sig);
+      } else {
+        await fetch('/api/live/monitor/params', {
+          method: 'POST',
+          headers: { ...H, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            trackId: track.id,
+            params: fx!.parameters || {},
+            bypassed: Boolean(fx!.bypassed),
+            monitorMode: monMode,
+            armed: isArmed,
+            gain: faderToGain(track.mix.volume),
+            pan: track.mix.pan / 100,
+            muted: track.mix.muted,
+            solo: track.mix.solo,
+          }),
+        });
+      }
+      return true;
+    } catch (e) {
+      this.state.lastError = e instanceof Error ? e.message : `Error sincronizando monitor vocal en ${track.name}`;
+      this.emit();
+      return false;
+    }
   }
 
   public syncMasterToEngine(master: MasterSettings) {
     void fetch('/api/live/master', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gain: faderToGain(master.volume), muted: false }),
+      body: JSON.stringify({
+        gain: faderToGain(master.volume),
+        muted: false,
+      }),
     }).catch(() => {});
   }
 
-  public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number) {
-    const midiTracks = tracks.filter((t) => (t.midiClip?.notes?.length ?? 0) > 0 && t.mix.vstiInstrument);
-    if (midiTracks.length === 0) return;
+  public syncTransportToEngine({ playing, tempo, sigNum, sigDen }: { playing: boolean; tempo: number; sigNum: number; sigDen: number }) {
+    void fetch('/api/live/transport', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playing, tempo, sigNum, sigDen }),
+    }).catch(() => {});
+  }
+
+  public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number): Promise<{ started: number; missingVstiTracks: string[] }> {
     await this.ensureAudioOutput();
-    for (const tr of midiTracks) {
-      await fetch('/api/live/midi/playback/set', {
-        method: 'POST',
-        headers: { ...H, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trackId: tr.id, clip: tr.midiClip, startSec, playing: true }),
-      }).catch(() => {});
+    let started = 0;
+    const missingVstiTracks: string[] = [];
+    for (const t of tracks) {
+      if (!t.midiClip?.notes?.length) continue;
+      const hasVsti = Boolean(t.mix.vstiInstrument || t.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed));
+      if (!hasVsti) {
+        missingVstiTracks.push(t.name);
+        continue;
+      }
+      try {
+        const r = await fetch('/api/live/midi/playback/set', {
+          method: 'POST',
+          headers: { ...H, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            trackId: t.id,
+            clip: t.midiClip,
+            startSec: Math.max(0, startSec - (t.startSec ?? 0)),
+            playing: true,
+          }),
+        });
+        if (r.ok) started++;
+        else {
+          const d = await r.json().catch(() => null);
+          this.state.lastError = d?.message || `Error reproduciendo MIDI en ${t.name}`;
+          this.emit();
+        }
+      } catch (e) {
+        this.state.lastError = e instanceof Error ? e.message : `Error reproduciendo MIDI en ${t.name}`;
+        this.emit();
+      }
     }
+    return { started, missingVstiTracks };
   }
 
   public stopRealtimeMidiPlayback() {
@@ -331,17 +647,14 @@ class MidiLiveService {
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
     }).catch(() => {});
-    this.workletNode?.port.postMessage({ type: 'clear' });
   }
 
-  public async triggerPanic() {
-    const r = await fetch('/api/live/midi/panic', {
-      method: 'POST',
-      headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    this.workletNode?.port.postMessage({ type: 'clear' });
-    return r.json();
+  public triggerTestNote(pitch = 60, velocity = 100) {
+    void this.ensureAudioOutput();
+    this.sendMidiEvent({ type: 'noteOn', deviceId: 'virtual-test', channel: 0, pitch, velocity });
+    setTimeout(() => {
+      this.sendMidiEvent({ type: 'noteOff', deviceId: 'virtual-test', channel: 0, pitch, velocity: 0 });
+    }, 320);
   }
 }
 

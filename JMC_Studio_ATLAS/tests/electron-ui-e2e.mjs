@@ -213,10 +213,10 @@ try {
     (Math.abs(homeInfo.sidebarW - 56) > 2 && Math.abs(homeInfo.sidebarW - 184) > 2) ||
     Math.abs(homeInfo.shellLeft - homeInfo.sidebarW) > 2
   ) {
-    throw new Error('3.5.0 Precision Shell geometry regression detected: ' + JSON.stringify(homeInfo));
+    throw new Error('3.5.1 Precision Shell geometry regression detected: ' + JSON.stringify(homeInfo));
   }
-  recordStep('home_render_precision_350', homeInfo);
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  recordStep('home_render_precision_351', homeInfo);
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   // Test collapsible sidebar toggle (56px <-> 184px)
   await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-sidebar"]')?.click(); true;`);
@@ -231,18 +231,17 @@ try {
   if (Math.abs(sidebarToggledW - 184) > 2 && Math.abs(sidebarToggledW - 56) > 2) {
     throw new Error('Unexpected sidebar toggled width: ' + sidebarToggledW);
   }
-  // Keep expanded (184px) for clear workspace labeling in screenshots if needed, or restore collapsed 56px for max stage
   if (sidebarToggledW === 184) {
-    fs.writeFileSync(path.join(evidenceDir, 'e2e-350-home-expanded-sidebar.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+    fs.writeFileSync(path.join(evidenceDir, 'e2e-351-home-expanded-sidebar.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
     await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-sidebar"]')?.click(); true;`);
   }
 
-  // 1b. Open Bottom Dock -> SIGNAL TRACE via 28px Status Bar toggle, verify live WebSocket PCM sink (RT-01)
+  // 1b. Open Bottom Dock -> SIGNAL TRACE via 28px Status Bar toggle, verify live WebSocket PCM sink (RT-01 + S01/S03 metrics)
   await cdp.eval(`document.querySelector('[data-testid="status-toggle-trace"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-trace-panel"]'))`, 'SIGNAL TRACE panel in Bottom Dock');
   const homeDockShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e-revolution-home.png'), Buffer.from(homeDockShot.data, 'base64'));
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-dock-trace.png'), Buffer.from(homeDockShot.data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-dock-trace.png'), Buffer.from(homeDockShot.data, 'base64'));
 
   const rtSinkCheck = await cdp.eval(`(async () => {
     const H = { 'x-jmc-studio': '1', 'Content-Type': 'application/json' };
@@ -255,6 +254,9 @@ try {
       outputSinksConnected: trace.outputSinksConnected,
       blocksRendered: trace.blocksRendered,
       masterPeak: trace.masterPeak,
+      blockPeriodMs: trace.metrics?.blockPeriodMs ?? null,
+      skippedTicks: trace.metrics?.skippedTicks ?? null,
+      wsDroppedFrames: trace.metrics?.wsDroppedFrames ?? null,
     };
   })()`);
   if (!rtSinkCheck.engineRunning || rtSinkCheck.outputSinksConnected < 1 || rtSinkCheck.blocksRendered < 1 || rtSinkCheck.masterPeak <= 0.005) {
@@ -265,22 +267,28 @@ try {
   await cdp.eval(`document.querySelector('[data-testid="status-toggle-trace"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-bottom-dock"]')`, 'Bottom dock closed cleanly (0px)');
 
-  // 1c. Verify Grabación, Edición (clean + horizontal side-by-side Browser/Inspector geometry!), Smart Session (4 stages), Exportación, and Sistema (10 sections)
+  // 1c. Verify Grabación (S11: recordInspector MUST start false!), Edición (clean + horizontal Browser/Inspector), Smart Session, Exportación, Sistema
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
   const recordGeo = await waitUntil(cdp, `(() => {
     const st = document.querySelector('.jmc-stage');
     if (!st) return null;
     const r = st.getBoundingClientRect();
-    return { width: Math.round(r.width), height: Math.round(r.height), dupInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')) };
+    const shell = document.querySelector('[data-record-inspector]');
+    return {
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      dupInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
+      recordInspectorAttr: shell?.getAttribute('data-record-inspector'),
+    };
   })()`, 'Grabación stage geometry');
-  if (recordGeo.width < 600 || recordGeo.height < 280 || recordGeo.dupInspector) {
-    throw new Error('Grabación layout regression: ' + JSON.stringify(recordGeo));
+  if (recordGeo.width < 600 || recordGeo.height < 280 || recordGeo.dupInspector || recordGeo.recordInspectorAttr !== 'false') {
+    throw new Error('Grabación layout or S11 default inspector regression: ' + JSON.stringify(recordGeo));
   }
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('.jmc-editor-workspace'))`, 'Edición workspace');
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-edit-clean.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-edit-clean.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   // Open Browser + Inspector in Edición and prove mathematically they sit HORIZONTALLY side-by-side (never stacked vertically!)
   await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]')?.click(); document.querySelector('[data-testid="toggle-atlas-inspector"]')?.click(); true;`);
@@ -428,6 +436,15 @@ try {
     throw new Error('Redundant mixer tabs still present: ' + tabAudit.forbidden.join(', '));
   }
 
+  // S11: On entering Mezcla, right dock & Inspector MUST start CLOSED by default
+  const initialMixInspector = await cdp.eval(`({
+    rightDockOpen: Boolean(document.querySelector('[data-testid="console-right-dock"]')),
+    mixInspectorOpen: Boolean(document.querySelector('.atlas-mix-inspector')),
+  })`);
+  if (initialMixInspector.rightDockOpen || initialMixInspector.mixInspectorOpen) {
+    throw new Error('S11 violated: Mezcla opened with Right Dock or Inspector visible by default: ' + JSON.stringify(initialMixInspector));
+  }
+
   // Click + Bus and + Pista VSTi directly from the unified console toolbar
   await cdp.eval(`(() => {
     const nav = document.querySelector('nav.jmc-fx-nav');
@@ -440,7 +457,7 @@ try {
     return true;
   })()`);
 
-  // Verify editable MIDI Piano Roll opens on the created instrument track (MIDI-04)
+  // Verify editable MIDI Piano Roll opens on the created instrument track (MIDI-04) and adds a note
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid^="open-piano-roll-"]'))`, 'Piano Roll button on VSTi track');
   await cdp.eval(`document.querySelector('[data-testid^="open-piano-roll-"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="midi-piano-roll-modal"]'))`, 'MidiPianoRollModal open');
@@ -451,6 +468,31 @@ try {
     return true;
   })()`);
   recordStep('midi_piano_roll_ui', { opened: true, addedNote: true, quantized: true });
+
+  // S09: With ONLY MIDI notes (0 camera takes, 0 WAVs), Play button MUST be enabled AND Edición must show a visible MIDI clip (NOT 'Sin toma')!
+  const midiPlayCheck = await waitUntil(cdp, `(() => {
+    const playBtn = document.querySelector('button[aria-label="Reproducir"], button[aria-label="Pausar"]');
+    return playBtn && !playBtn.disabled ? { playEnabled: true } : null;
+  })()`, 'S09 Play button enabled for MIDI-only session');
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
+  const midiClipTimeline = await waitUntil(cdp, `(() => {
+    const clip = document.querySelector('[data-testid^="timeline-midi-clip-"]');
+    if (!clip) return null;
+    return { clipVisible: true, clipText: clip.textContent?.trim() || '' };
+  })()`, 'S09 MIDI clip visible in Edición timeline (not Sin toma)');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-edit-midi.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  recordStep('s09_midi_first_class_timeline_and_play', { ...midiPlayCheck, ...midiClipTimeline });
+
+  // Return to Mezcla and explicitly open Plugins drawer (S11: Inspector still closed!)
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-mix"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-console"]'))`, 'Return to Mezcla');
+  await cdp.eval(`(() => {
+    const nav = document.querySelector('nav.jmc-fx-nav');
+    const pluginsBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Plugins');
+    pluginsBtn?.click();
+    return true;
+  })()`);
+  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'PluginBrowserDrawer opened explicitly');
 
   // Scan plugins in the single PluginBrowserDrawer
   await cdp.eval(`(() => {
@@ -484,15 +526,10 @@ try {
     `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('ChannelFX')`,
     'VST3 ChannelFX mounted directly in console strip'
   );
-  // Switch shared right dock back to Plugins tab for DSP insert
-  await cdp.eval(`(() => {
-    if (!document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')) {
-      const btn = [...document.querySelectorAll('nav.jmc-fx-nav button')].find(b => b.textContent?.includes('Plugins'));
-      btn?.click();
-    }
-    return true;
-  })()`);
-  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'Browser drawer visible for DSP insert');
+  // S11: Assert Inspector did NOT auto-open after inserting ChannelFX!
+  const inspectorAfterVst = await cdp.eval(`Boolean(document.querySelector('.atlas-mix-inspector'))`);
+  if (inspectorAfterVst) throw new Error('S11 violated: Inspector auto-opened after inserting VST3 plugin!');
+
   await cdp.eval(`(() => {
     const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
     const dspTab = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'JMC DSP');
@@ -517,8 +554,24 @@ try {
     `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('Insertos (2)')`,
     'Both VST3 and DSP inserts mounted in exact order on Track 1'
   );
-  recordStep('signal_console_350', {
+  const inspectorAfterDsp = await cdp.eval(`Boolean(document.querySelector('.atlas-mix-inspector'))`);
+  if (inspectorAfterDsp) throw new Error('S11 violated: Inspector auto-opened after inserting DSP effect!');
+
+  // Verify explicit Inspector toggle works on demand and closes cleanly
+  await cdp.eval(`(() => {
+    const nav = document.querySelector('nav.jmc-fx-nav');
+    const inspBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Inspector');
+    inspBtn?.click();
+    return true;
+  })()`);
+  await waitUntil(cdp, `Boolean(document.querySelector('.atlas-mix-inspector'))`, 'S11 Inspector opens on explicit user click');
+  await cdp.eval(`document.querySelector('.atlas-rightdock-close')?.click(); true;`);
+  await waitUntil(cdp, `!document.querySelector('[data-testid="console-right-dock"]')`, 'Right dock closes cleanly');
+
+  recordStep('signal_console_351', {
     redundantTabsRemoved: true,
+    s11InspectorClosedByDefault: true,
+    s11NoAutoOpenOnInserts: true,
     ...stripMetrics,
     stripCompactW,
     busCreated: true,
@@ -548,7 +601,7 @@ try {
   })()`);
   recordStep('vst3_native_gui_win32_handshake', guiCheck);
 
-  // Capture screenshot of SIGNAL CONSOLE + shared Right Dock and assert tall visible channel strips & anchored Master
+  // Capture screenshot of SIGNAL CONSOLE (clean, Inspector hidden!) and assert tall visible channel strips & anchored Master
   const mixGeo = await cdp.eval(`(() => {
     const mixer = document.querySelector('.jmc-pro-mixer');
     const scroll = document.querySelector('.p2-channel-scroll');
@@ -570,8 +623,8 @@ try {
   }
   const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
   fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.png'), Buffer.from(shot.data, 'base64'));
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-350-mix.png'), Buffer.from(shot.data, 'base64'));
-  recordStep('screenshot_captured', { file: 'e2e-350-mix.png', mixGeo });
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-351-mix.png'), Buffer.from(shot.data, 'base64'));
+  recordStep('screenshot_captured', { file: 'e2e-351-mix.png', mixGeo });
 
   // 5. Save project via ProjectsModal (IndexedDB + SQLite WAL)
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-home"]')?.click(); true;`);
@@ -585,7 +638,7 @@ try {
   await cdp.eval(`(() => {
     const inp = document.querySelector('#session-name-input');
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-    setter.call(inp, 'E2E Electron 3.5.0');
+    setter.call(inp, 'E2E Electron 3.5.1');
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     const save = [...document.querySelectorAll('button')].find(b => b.textContent?.includes('Guardar sesión') || b.textContent?.includes('Guardar cambios'));
     save.click();
@@ -593,16 +646,16 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.0')`,
+    `document.querySelector('.atlas-project-list')?.textContent?.includes('E2E Electron 3.5.1')`,
     'Saved project appears in ProjectsModal list'
   );
   const sqliteVerify = await cdp.eval(`(async () => {
     const r = await fetch('/api/storage/projects', { headers: { 'x-jmc-studio': '1' } });
     const d = await r.json();
-    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.0');
+    return (d.projects || []).some(p => p.name === 'E2E Electron 3.5.1');
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
-  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.0', sqliteVerified: true });
+  recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.1', sqliteVerified: true });
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

@@ -126,37 +126,117 @@ export async function renderThroughPlugin({
  * Persistent block stream for live use. `process(L, R, {events, params})` resolves processed stereo blocks.
  * If the plugin dies or hangs the session reports `faulted` and the caller must bypass it (isolation).
  */
-export function openPluginStream({ pluginPath, classIndex = 0, sampleRate = 48000, block = 512, params, timeoutMs = 2000 }) {
+export function openPluginStream({
+  pluginPath,
+  classIndex = 0,
+  sampleRate = 48000,
+  block = 512,
+  params,
+  timeoutMs = 2000,
+  startupTimeoutMs = 15000,
+  tempo = 120,
+  sigNum = 4,
+  sigDen = 4,
+  playing = true,
+}) {
   const bin = hostBinaryPath();
   if (!bin) return Promise.reject(new Error('jmc-vst3-host no esta compilado.'));
-  const args = ['stream', '--plugin', pluginPath, '--class', String(classIndex), '--sr', String(sampleRate),
-    '--block', String(block), '--mode', 'realtime', '--timeout-ms', String(timeoutMs)];
+  const effStartupTimeout = Math.max(2000, Math.min(30000, Number(startupTimeoutMs) || 15000));
+  const effBlockTimeout = Math.max(250, Math.min(15000, Number(timeoutMs) || 2000));
+  const args = [
+    'stream', '--plugin', pluginPath, '--class', String(classIndex),
+    '--sr', String(sampleRate), '--block', String(block),
+    '--mode', 'realtime', '--timeout-ms', String(effBlockTimeout),
+    '--tempo', String(tempo), '--sig-num', String(sigNum), '--sig-den', String(sigDen),
+    '--playing', playing ? '1' : '0',
+  ];
   if (params && Object.keys(params).length) args.push('--params', Object.entries(params).map(([k, v]) => `${k}=${v}`).join(','));
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, JMC_DESKTOP_TOKEN: '' } });
     let buf = Buffer.alloc(0);
+    let stderrTail = '';
     let ready = null;
+    let settledReady = false;
     let faulted = null;
     let pending = null;
     let closed = false;
 
-    const fault = (info) => {
-      if (!faulted) faulted = info;
-      if (pending) { pending.reject(Object.assign(new Error(info.error), { info })); pending = null; }
+    // Drain stderr continuously into a bounded 8 KiB ring so pipe buffers never deadlock the plugin process (S07)
+    child.stderr.on('data', (chunk) => {
+      stderrTail += chunk.toString('utf8');
+      if (stderrTail.length > 8192) stderrTail = stderrTail.slice(stderrTail.length - 8192);
+    });
+
+    const startupGuard = setTimeout(() => {
+      if (!settledReady) {
+        settledReady = true;
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        reject(Object.assign(new Error(`plugin_startup_timeout (${effStartupTimeout} ms)`), {
+          stage: 'startup',
+          startupTimeoutMs: effStartupTimeout,
+          stderrTail: stderrTail.trim(),
+        }));
+      }
+    }, effStartupTimeout);
+    startupGuard.unref?.();
+
+    const finishReady = (ok, errOrApi) => {
+      if (settledReady) return;
+      settledReady = true;
+      clearTimeout(startupGuard);
+      if (ok) resolve(errOrApi);
+      else reject(errOrApi);
     };
+
+    const fault = (info) => {
+      const enriched = { ...info, stderrTail: stderrTail.trim() || undefined };
+      if (!faulted) faulted = enriched;
+      if (pending) {
+        const p = pending;
+        pending = null;
+        p.reject(Object.assign(new Error(enriched.error || 'plugin_fault'), { info: enriched }));
+      }
+    };
+
     const pump = () => {
       if (!ready) {
         const nl = buf.indexOf(0x0a);
         if (nl < 0) return;
         const line = buf.subarray(0, nl).toString('utf8');
         buf = buf.subarray(nl + 1);
-        try { ready = JSON.parse(line); } catch { ready = { ok: false, error: 'bad_ready' }; }
-        if (!ready.ok) { reject(new Error(ready.error || 'stream_failed')); child.kill(); return; }
-        resolve(api);
+        try { ready = JSON.parse(line); } catch { ready = { ok: false, error: 'bad_ready', raw: line.slice(0, 200) }; }
+        if (!ready.ok) {
+          finishReady(false, Object.assign(new Error(ready.error || 'stream_failed'), { stage: 'ready', stderrTail: stderrTail.trim() }));
+          try { child.kill(); } catch { /* ignore */ }
+          return;
+        }
+        finishReady(true, api);
       }
       while (pending) {
         if (buf.length < 8) return;
         const frames = buf.readUInt32LE(0);
+        // S07: Clean binary error sentinel (0xFFFFFFFF | u32 errByteLen | utf8 JSON error)
+        if (frames === 0xffffffff) {
+          const errLen = buf.readUInt32LE(4);
+          if (errLen > 65536) {
+            buf = Buffer.alloc(0);
+            fault({ error: 'corrupt_error_sentinel', isolated: true });
+            return;
+          }
+          if (buf.length < 8 + errLen) return;
+          const payloadStr = buf.subarray(8, 8 + errLen).toString('utf8');
+          buf = buf.subarray(8 + errLen);
+          let parsed = null;
+          try { parsed = JSON.parse(payloadStr); } catch { /* raw text */ }
+          fault({ error: parsed?.error || payloadStr || 'stream_error_sentinel', isolated: true });
+          return;
+        }
+        if (frames === 0 || frames > 65536) {
+          buf = Buffer.alloc(0);
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          fault({ error: `corrupt_stream_frames(${frames})`, isolated: true });
+          return;
+        }
         const need = 8 + frames * 8;
         if (buf.length < need) return;
         const latency = buf.readUInt32LE(4);
@@ -165,24 +245,51 @@ export function openPluginStream({ pluginPath, classIndex = 0, sampleRate = 4800
         for (let i = 0; i < frames; i++) L[i] = buf.readFloatLE(8 + i * 4);
         for (let i = 0; i < frames; i++) R[i] = buf.readFloatLE(8 + frames * 4 + i * 4);
         buf = buf.subarray(need);
-        const p = pending; pending = null;
+        const p = pending;
+        pending = null;
         p.resolve({ L, R, latency });
       }
     };
+
     child.stdout.on('data', (d) => { buf = Buffer.concat([buf, d]); pump(); });
-    child.on('error', (e) => { if (!ready) reject(e); fault({ error: 'spawn_failed', message: e.message }); });
+    child.on('error', (e) => {
+      finishReady(false, e);
+      fault({ error: 'spawn_failed', message: e.message });
+    });
     child.on('close', (code, signal) => {
       closed = true;
-      if (!ready) reject(new Error('stream_closed_before_ready'));
-      // The host prints one JSON error line before exiting on crash/timeout; frames never start a JSON line.
       const tail = parseLastJson(buf.toString('latin1'));
-      fault({ error: tail?.error || (signal || code ? 'plugin_crashed' : 'closed'), code, signal, isolated: true });
+      const reason = tail?.error || (signal || code ? 'plugin_crashed' : 'closed');
+      if (!settledReady) {
+        finishReady(false, Object.assign(new Error(reason === 'closed' ? 'stream_closed_before_ready' : reason), {
+          code,
+          signal,
+          stderrTail: stderrTail.trim(),
+        }));
+      }
+      fault({ error: reason, code, signal, isolated: true });
     });
 
     const api = {
       get latencySamples() { return ready?.latencySamples ?? 0; },
+      get maxBlock() { return ready?.maxBlock ?? block; },
       get instrument() { return !!ready?.instrument; },
       get faulted() { return faulted; },
+      get stderrTail() { return stderrTail.trim(); },
+      setTransport({ playing: isPlaying = true, tempo: bpm = 120, sigNum: num = 4, sigDen: den = 4 } = {}) {
+        if (faulted || closed) return false;
+        const ctrlBuf = Buffer.allocUnsafe(20);
+        ctrlBuf.writeUInt32LE(0xfffffffe, 0);
+        ctrlBuf.writeUInt32LE(isPlaying ? 1 : 0, 4);
+        ctrlBuf.writeUInt32LE((((num & 0xffff) << 16) | (den & 0xffff)) >>> 0, 8);
+        ctrlBuf.writeDoubleLE(Number(bpm) || 120, 12);
+        try {
+          child.stdin.write(ctrlBuf);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       process(L, R, { events = [], params: pr = {} } = {}) {
         if (faulted) return Promise.reject(Object.assign(new Error(faulted.error), { info: faulted }));
         if (pending) return Promise.reject(new Error('block_in_flight'));
@@ -199,12 +306,16 @@ export function openPluginStream({ pluginPath, classIndex = 0, sampleRate = 4800
           o += 16;
         }
         for (const [id, v] of pEntries) { head.writeUInt32LE(Number(id) >>> 0, o); head.writeDoubleLE(Number(v), o + 4); o += 12; }
-        const audio = Buffer.alloc(frames * 8);
+        const audio = Buffer.allocUnsafe(frames * 8);
         for (let i = 0; i < frames; i++) audio.writeFloatLE(L[i], i * 4);
         for (let i = 0; i < frames; i++) audio.writeFloatLE(R[i], frames * 4 + i * 4);
         return new Promise((resolve2, reject2) => {
           pending = { resolve: resolve2, reject: reject2 };
-          const guard = setTimeout(() => { child.kill('SIGKILL'); fault({ error: 'plugin_timeout', hardKill: true }); }, timeoutMs + 500);
+          const guard = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
+            fault({ error: 'plugin_timeout', hardKill: true });
+          }, effBlockTimeout + 500);
+          guard.unref?.();
           const clear = () => clearTimeout(guard);
           pending.resolve = (v) => { clear(); resolve2(v); };
           pending.reject = (e) => { clear(); reject2(e); };
@@ -212,7 +323,15 @@ export function openPluginStream({ pluginPath, classIndex = 0, sampleRate = 4800
         });
       },
       close() {
-        if (!closed) { try { child.stdin.end(); } catch { /* already closed */ } setTimeout(() => { if (!closed) child.kill('SIGKILL'); }, 500).unref(); }
+        if (!closed) {
+          try {
+            const bye = Buffer.alloc(12);
+            bye.writeUInt32LE(0xffffffff, 0);
+            child.stdin.write(bye);
+            child.stdin.end();
+          } catch { /* already closed */ }
+          setTimeout(() => { if (!closed) try { child.kill('SIGKILL'); } catch { /* ignore */ } }, 500).unref();
+        }
       },
     };
   });

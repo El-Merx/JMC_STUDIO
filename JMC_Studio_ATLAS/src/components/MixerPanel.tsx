@@ -609,7 +609,7 @@ export function MixerPanel(props: MixerPanelProps) {
       return 'standard';
     }
   });
-  const [rightDock, setRightDock] = useState<RightDockMode>('browser');
+  const [rightDock, setRightDock] = useState<RightDockMode>('closed');
   const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
   const [targetScope, setTargetScope] = useState<string>(`track:${props.armedTrackId}`);
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
@@ -675,7 +675,7 @@ export function MixerPanel(props: MixerPanelProps) {
     const item: ChannelInsertItem = { id: slot.id, kind: 'dsp', dsp: slot };
     commitTargetInserts(targetScope, [...prev, item]);
     setSelectedInsert({ scopeKey: targetScope, id: item.id });
-    setRightDock('inspector');
+    // S11: Never auto-open Inspector when adding an insert; user toggles Inspector explicitly.
     setStatusMsg(`${SIGNAL_DSP_CATALOG[type]?.label || type} insertado en ${targetLabel}.`);
   }
 
@@ -708,7 +708,7 @@ export function MixerPanel(props: MixerPanelProps) {
       commitTargetInserts(targetScope, [...prev, item]);
       setSelectedInsert({ scopeKey: targetScope, id: item.id });
       setVstLiveInfo(i);
-      setRightDock('inspector');
+      // S11: Never auto-open Inspector when inserting a plugin; user opens Inspector explicitly if desired.
       setStatusMsg(`${i.name} insertado en ${targetLabel}.`);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : 'Error insertando plugin VST3.');
@@ -718,7 +718,7 @@ export function MixerPanel(props: MixerPanelProps) {
   function handleSelectInsert(scopeKey: string, item: ChannelInsertItem) {
     setTargetScope(scopeKey);
     setSelectedInsert({ scopeKey, id: item.id });
-    setRightDock('inspector');
+    // S11: Selecting an insert updates the Inspector target silently without auto-opening it.
   }
 
   function handleFocusBrowser(scopeKey: string, slotLabel?: string) {

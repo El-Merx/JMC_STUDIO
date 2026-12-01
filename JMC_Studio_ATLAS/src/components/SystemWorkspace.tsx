@@ -9,6 +9,7 @@ import {
   Activity,
   Camera,
   Cpu,
+  Download,
   HardDrive,
   Info,
   Mic,
@@ -26,6 +27,7 @@ import type {
   TransportStatus,
 } from '../types/studio';
 import type { StudioAudioEngine } from '../audio/StudioAudioEngine';
+import { midiLiveService } from '../audio/midiLiveService';
 import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
 import { StorageManagerPanel } from './StorageManagerPanel';
@@ -114,6 +116,8 @@ export function SystemWorkspace({
   const [section, setSection] = useState<SystemSectionId>(initialSection);
   const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
   const [backendStatus, setBackendStatus] = useState<{ version?: string; commit?: string; pid?: number } | null>(null);
+  const [rtBlockSize, setRtBlockSize] = useState<number>(() => midiLiveService.getSnapshot().blockSize || 256);
+  const [diagExportStatus, setDiagExportStatus] = useState<string>('');
 
   useEffect(() => {
     setSection(initialSection);
@@ -126,6 +130,106 @@ export function SystemWorkspace({
       .then((d) => { if (d) setBackendStatus(d); })
       .catch(() => {});
   }, []);
+
+  const sanitizeLabel = (s: unknown) =>
+    String(s ?? '')
+      .replace(/[A-Za-z]:\\Users\\[^\\]+/gi, '<USER_DIR>')
+      .replace(/\/home\/[^/]+/gi, '<USER_DIR>');
+
+  const exportDiagnosticReport = async (format: 'json' | 'txt') => {
+    try {
+      const liveTrace = await fetch('/api/live/trace', { headers: { 'x-jmc-studio': '1' } })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const audioDiag = engine.readDiagnostics();
+      const liveSnap = midiLiveService.getSnapshot();
+      const report = {
+        app: 'JMC Studio ATLAS Native Engine',
+        version: backendStatus?.version || '3.5.1',
+        commit: backendStatus?.commit || import.meta.env.VITE_JMC_COMMIT || 'local',
+        generatedAt: new Date().toISOString(),
+        audio: {
+          contextState: audioDiag.state,
+          effectiveSampleRateHz: audioDiag.sampleRate,
+          rtSampleRateHz: liveTrace?.sampleRate ?? liveSnap.sampleRate,
+          rtBlockSizeFrames: liveTrace?.blockSize ?? rtBlockSize,
+          latencyBreakdownMs: {
+            audioContextBaseMs: audioDiag.baseLatencyMs,
+            audioContextOutputMs: audioDiag.outputLatencyMs,
+            rtRingQueueMs: liveTrace?.metrics?.queueLatencyMs ?? liveSnap.queueLatencyMs,
+            manualRecordingCompMs: settings.recordingLatencyCompMs,
+            note: 'Valores reportados por WebAudio y cola RT; no equivale a calibración loopback física.',
+          },
+          pcmCaptureEngine: audioDiag.pcm,
+          gateDsp: audioDiag.gateDSP,
+          musicMode: settings.musicMode,
+        },
+        realtimeMetrics: liveTrace?.metrics ?? {
+          workletUnderruns: liveSnap.workletUnderruns,
+          workletOverruns: liveSnap.workletOverruns,
+          workletSeqGaps: liveSnap.workletSeqGaps,
+          bufferedFrames: liveSnap.bufferedFrames,
+          targetFrames: liveSnap.targetFrames,
+        },
+        midi: {
+          webMidiActive: liveSnap.webMidiActive,
+          portsConnected: liveSnap.ports.filter((p) => p.connected).map((p) => sanitizeLabel(p.name)),
+          eventsReceived: liveTrace?.midiEventsReceived ?? 0,
+          eventsDelivered: liveTrace?.midiEventsDelivered ?? 0,
+          routes: (liveTrace?.routes ?? []).map((r: Record<string, unknown>) => ({
+            trackId: r.trackId,
+            monitorMode: r.monitorMode,
+            hasVstiStream: r.hasVstiStream,
+            vstiPluginName: sanitizeLabel(r.vstiPluginName || ''),
+            latencySamples: r.latencySamples ?? 0,
+            diagnosis: r.diagnosis,
+          })),
+        },
+        vocalMonitorRoutes: (liveTrace?.audioMonitorRoutes ?? []).map((m: Record<string, unknown>) => ({
+          trackId: m.trackId,
+          pluginName: sanitizeLabel(m.pluginName || ''),
+          monitorMode: m.monitorMode,
+          faulted: m.faulted,
+          faultReason: sanitizeLabel(m.faultReason || ''),
+          latencySamples: m.latencySamples ?? 0,
+          blocksProcessed: m.blocksProcessed ?? 0,
+        })),
+        vstCatalogSummary: {
+          totalPlugins: catalog?.plugins?.length ?? 0,
+          instruments: (catalog?.plugins ?? []).flatMap((p) => p.classes ?? []).filter((c) => c.instrument).length,
+          effects: (catalog?.plugins ?? []).flatMap((p) => p.classes ?? []).filter((c) => !c.instrument).length,
+        },
+        lastEngineError: sanitizeLabel(liveTrace?.lastEngineError || liveSnap.lastError || ''),
+      };
+
+      const content =
+        format === 'json'
+          ? JSON.stringify(report, null, 2)
+          : [
+              `JMC STUDIO · ATLAS ${report.version} — INFORME TÉCNICO DE DIAGNÓSTICO`,
+              `Fecha: ${report.generatedAt} | Commit: ${report.commit}`,
+              '--------------------------------------------------------------------',
+              `AudioContext: ${report.audio.contextState} @ ${report.audio.effectiveSampleRateHz ?? 'N/D'} Hz`,
+              `Motor RT: ${report.audio.rtSampleRateHz} Hz · Bloque ${report.audio.rtBlockSizeFrames} frames`,
+              `Latencia desglosada: Base=${report.audio.latencyBreakdownMs.audioContextBaseMs ?? 'N/D'} ms | Salida=${report.audio.latencyBreakdownMs.audioContextOutputMs ?? 'N/D'} ms | Cola RT=${report.audio.latencyBreakdownMs.rtRingQueueMs} ms | Comp. manual=${report.audio.latencyBreakdownMs.manualRecordingCompMs} ms`,
+              `Métricas RT: p50=${report.realtimeMetrics.p50Ms ?? 'N/D'} ms | p95=${report.realtimeMetrics.p95Ms ?? 'N/D'} ms | p99=${report.realtimeMetrics.p99Ms ?? 'N/D'} ms | xruns=${report.realtimeMetrics.xruns ?? 0} | underruns=${report.realtimeMetrics.underruns ?? 0} | overruns=${report.realtimeMetrics.overruns ?? 0} | wsDrops=${report.realtimeMetrics.wsDroppedFrames ?? 0} | seqGaps=${report.realtimeMetrics.consumerSeqGaps ?? 0} | clippedBeforeLimit=${report.realtimeMetrics.clippedSamplesBeforeLimit ?? 0}`,
+              `MIDI conectado: ${report.midi.portsConnected.join(', ') || 'Ninguno'} (recibidos=${report.midi.eventsReceived}, entregados=${report.midi.eventsDelivered})`,
+              `Plugins VST3 escaneados: ${report.vstCatalogSummary.totalPlugins} (${report.vstCatalogSummary.instruments} VSTi, ${report.vstCatalogSummary.effects} FX)`,
+              `Último error de motor: ${report.lastEngineError || 'Ninguno'}`,
+            ].join('\n');
+
+      const blob = new Blob([content], { type: format === 'json' ? 'application/json' : 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `jmc-atlas-${report.version}-diagnostico.${format}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setDiagExportStatus(`Informe de diagnóstico .${format.toUpperCase()} exportado (sin secretos ni rutas privadas).`);
+    } catch (e) {
+      setDiagExportStatus(e instanceof Error ? e.message : 'No se pudo exportar el diagnóstico.');
+    }
+  };
 
   const isIdle = status === 'stopped' || status === 'paused';
 
@@ -215,6 +319,25 @@ export function SystemWorkspace({
                         {d.label || `Salida ${d.deviceId.slice(0, 6)}`}
                       </option>
                     ))}
+                  </select>
+                </label>
+
+                <label className="atlas-field">
+                  <span>Perfil de buffer en tiempo real (SIGNAL RT)</span>
+                  <select
+                    aria-label="Sistema: tamaño de buffer en tiempo real"
+                    data-testid="system-rt-buffer-select"
+                    value={rtBlockSize}
+                    onChange={(e) => {
+                      const next = Number(e.target.value) || 256;
+                      setRtBlockSize(next);
+                      void midiLiveService.configureOutputProfile({ blockSize: next });
+                    }}
+                  >
+                    <option value={128}>128 frames (~2.7 ms · baja latencia)</option>
+                    <option value={256}>256 frames (~5.3 ms · equilibrado recomendado)</option>
+                    <option value={512}>512 frames (~10.7 ms · alta estabilidad)</option>
+                    <option value={1024}>1024 frames (~21.3 ms · sesiones pesadas)</option>
                   </select>
                 </label>
 
@@ -391,9 +514,32 @@ export function SystemWorkspace({
             <header className="atlas-sys-header">
               <div>
                 <h2>Diagnóstico de Cadena de Señal</h2>
-                <p>Trazado en vivo de 5 etapas (SIGNAL TRACE), prueba segura -18 dBFS y diagnóstico audiovisual.</p>
+                <p>Trazado en vivo de 5 etapas (SIGNAL TRACE), prueba segura -18 dBFS, latencia desglosada y exportación técnica sanitizada.</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="export-diagnostics-txt"
+                  onClick={() => void exportDiagnosticReport('txt')}
+                  className="atlas-btn-secondary"
+                >
+                  <Download className="w-3.5 h-3.5" /> Exportar TXT
+                </button>
+                <button
+                  type="button"
+                  data-testid="export-diagnostics-json"
+                  onClick={() => void exportDiagnosticReport('json')}
+                  className="atlas-btn-primary"
+                >
+                  <Download className="w-3.5 h-3.5" /> Exportar JSON
+                </button>
               </div>
             </header>
+            {diagExportStatus && (
+              <div role="status" className="px-3 py-1.5 text-xs bg-[#132629] text-[#52D9C7] border border-[#52D9C7]/35 rounded">
+                {diagExportStatus}
+              </div>
+            )}
             <div className="atlas-sys-card">
               <SignalTracePanel />
             </div>
@@ -510,7 +656,7 @@ export function SystemWorkspace({
                 </div>
                 <div>
                   <dt>Versión</dt>
-                  <dd>{backendStatus?.version || '3.5.0'}</dd>
+                  <dd>{backendStatus?.version || '3.5.1'}</dd>
                 </div>
                 <div>
                   <dt>Edición UI</dt>

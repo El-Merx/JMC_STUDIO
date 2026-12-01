@@ -21,7 +21,7 @@ export interface WorkspaceLayoutPolicy {
   allowDock: boolean;
 }
 
-export const WORKSPACE_LAYOUT_STORAGE_KEY = 'jmc.atlas.workspaceLayouts.v350';
+export const WORKSPACE_LAYOUT_STORAGE_KEY = 'jmc.atlas.workspaceLayouts.v351';
 export const SIDEBAR_STORAGE_KEY = 'jmc.atlas.sidebarExpanded.v350';
 
 export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolicy> = {
@@ -119,7 +119,8 @@ export function loadWorkspaceLayouts(): WorkspaceLayoutMap {
     const result = createDefaultWorkspaceLayouts();
     for (const id of Object.keys(WORKSPACE_LAYOUT_POLICIES) as WorkspaceId[]) {
       if (parsed && parsed[id]) {
-        result[id] = sanitizeWorkspacePanelState(id, parsed[id]);
+        // S11: Inspector always starts hidden on startup/load; user toggles it explicitly.
+        result[id] = sanitizeWorkspacePanelState(id, { ...parsed[id], inspector: false });
       }
     }
     return result;

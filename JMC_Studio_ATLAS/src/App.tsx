@@ -89,9 +89,11 @@ import {
 } from './types/studio';
 import {
   computeEffectiveAudible,
+  computeMidiClipDurationSec,
   computePlaybackStartOffset,
   computeProjectDuration, formatTimecode,
   computeVideoDriftCorrection,
+  faderToGain,
 } from './utils/audioMath';
 import { getGridSpec } from './utils/gridLayout';
 import {
@@ -214,7 +216,7 @@ export default function App() {
   useEffect(()=>{const changed=()=>{const active=document.fullscreenElement===stageRef.current&&!!stageRef.current;if(wasFullPreview.current&&!active)fullscreenExitAt.current=performance.now();wasFullPreview.current=active;setFullPreview(active);if(active)revealPreviewControls();else{window.clearTimeout(previewTimer.current);setPreviewControls(true);}};document.addEventListener('fullscreenchange',changed);return()=>{document.removeEventListener('fullscreenchange',changed);window.clearTimeout(previewTimer.current);};},[revealPreviewControls]);
   const toggleFullPreview=useCallback(async()=>{try{if(!stageRef.current)return;if(document.fullscreenElement===stageRef.current){await document.exitFullscreen();return;}if(document.fullscreenElement)return;await stageRef.current.requestFullscreen();}catch{setBannerNotice('No se pudo abrir pantalla completa en este entorno.');}},[]);
   const [editCamera,setEditCamera]=useState<number|null>(null);
-  const [recordInspector,setRecordInspector]=useState(true);
+  const [recordInspector,setRecordInspector]=useState(false);
   const [imageInspector,setImageInspector]=useState(false);
   const selectImageTake=useCallback((id:number)=>{if(['recording','counting_in','exporting'].includes(statusRef.current)||document.fullscreenElement)return;setEditCamera(id);setImageInspector(true);},[]);
   useEffect(()=>{if(workspace!=='edit'||editMode!=='video')setImageInspector(false);},[workspace,editMode]);
@@ -351,12 +353,25 @@ export default function App() {
   }, [template, armedTrackId]);
 
   const totalDurationSec = useMemo(
-    () => {const guide=masterGuide(activeTracks) ?? activeTracks.find(t=>t.audioOnly) ?? chooseTempoTrack(activeTracks); const base=durationMode==='reference'&&guide ? trackEnd(guide) : computeProjectDuration(activeTracks, durationMode, fixedDurationSec);return Math.max(base,...activeTracks.filter(hasMovedClips).map(t=>(t.startSec??0)+t.mix.syncOffsetMs/1000+clipExtent(t)));},
+    () => {
+      const guide = masterGuide(activeTracks) ?? activeTracks.find((t) => t.audioOnly) ?? chooseTempoTrack(activeTracks);
+      const base =
+        durationMode === 'reference' && guide
+          ? trackEnd(guide)
+          : computeProjectDuration(activeTracks, durationMode, fixedDurationSec);
+      const movedMax = activeTracks
+        .filter(hasMovedClips)
+        .map((t) => (t.startSec ?? 0) + t.mix.syncOffsetMs / 1000 + clipExtent(t));
+      const midiMax = activeTracks
+        .filter((t) => Boolean(t.midiClip?.notes?.length))
+        .map((t) => (t.startSec ?? 0) + Math.max(t.durationSec || 0, computeMidiClipDurationSec(t.midiClip)));
+      return Math.max(base, ...movedMax, ...midiMax);
+    },
     [activeTracks, durationMode, fixedDurationSec]
   );
 
   const hasAnyTakes = useMemo(
-    () => activeTracks.some((t) => Boolean(t.videoUrl)),
+    () => activeTracks.some((t) => Boolean(t.videoUrl || t.audioBuffer || (t.midiClip && t.midiClip.notes.length > 0))),
     [activeTracks]
   );
 
@@ -606,19 +621,95 @@ export default function App() {
     for (const t of activeTracks) {
       if (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument) {
         void midiLiveService.syncTrackToEngine(t, t.id === armedTrackId);
+      } else {
+        void midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId);
+      }
+    }
+    // S10: Configure live vocal/audio input monitor (mutually exclusive: off | direct | vst3; never double-routed)
+    const monitoredAudioTrack =
+      activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && (t.mix.monitorMode === 'on' || (!t.mix.monitorMode && t.mix.inputMonitorEnabled))) ??
+      activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && t.id === armedTrackId && t.mix.monitorMode === 'auto');
+
+    if (!monitoredAudioTrack) {
+      studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
+    } else {
+      const hasVstFx = Boolean(
+        monitoredAudioTrack.mix.vstInserts?.some((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath)
+      );
+      if (hasVstFx) {
+        void midiLiveService.ensureAudioOutput();
+        studioAudioEngine.configureLiveInputMonitor({
+          mode: 'vst3',
+          gain: 0, // Zero dry pass-through in WebAudio when VST3 host returns wet signal
+          trackId: monitoredAudioTrack.id,
+          onBlock: (tid, l, r) => {
+            midiLiveService.sendMonitorAudioBlock(tid, l, r);
+          },
+        });
+      } else {
+        const effGain = monitoredAudioTrack.mix.muted && monitoredAudioTrack.mix.monitorMode !== 'on'
+          ? 0
+          : faderToGain(monitoredAudioTrack.mix.volume);
+        studioAudioEngine.configureLiveInputMonitor({
+          mode: 'direct',
+          gain: effGain,
+          trackId: monitoredAudioTrack.id,
+        });
       }
     }
   }, [activeTracks, armedTrackId]);
+
+  useEffect(() => {
+    if (hardware.settings.audioOutputDeviceId) {
+      void midiLiveService.applyOutputSink(hardware.settings.audioOutputDeviceId);
+    }
+  }, [hardware.settings.audioOutputDeviceId]);
 
   useEffect(() => {
     midiLiveService.syncMasterToEngine(master);
   }, [master]);
 
   useEffect(() => {
+    const [numStr, denStr] = String(metronome.timeSignature || '4/4').split('/');
+    midiLiveService.syncTransportToEngine({
+      playing: status === 'playing' || status === 'recording',
+      tempo: metronome.bpm || 120,
+      sigNum: Number(numStr) || 4,
+      sigDen: Number(denStr) || 4,
+    });
     if (status === 'stopped' || status === 'paused') {
       midiLiveService.stopRealtimeMidiPlayback();
     }
-  }, [status]);
+  }, [status, metronome.bpm, metronome.timeSignature]);
+
+  // S09: Optional reversible Freeze/Bounce of a MIDI+VSTi track to WAV while preserving original midiClip
+  const handleBounceMidiTrackToWav = useCallback(async (trackId: number) => {
+    if (!['stopped', 'paused'].includes(statusRef.current)) return;
+    const tr = activeTracksRef.current.find((t) => t.id === trackId);
+    if (!tr?.midiClip?.notes?.length) return;
+    const hasVsti = Boolean(tr.mix.vstiInstrument || tr.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed));
+    if (!hasVsti) {
+      setBannerNotice(`Asigna primero un instrumento VSTi a "${tr.name}" en Mezcla antes de congelar a WAV.`);
+      return;
+    }
+    try {
+      setBannerNotice(`Renderizando pista MIDI "${tr.name}" a WAV (conservando clip MIDI reversible)…`);
+      const dur = Math.max(0.5, computeMidiClipDurationSec(tr.midiClip) + 0.5);
+      const rendered = await studioAudioEngine.renderOfflineSignalMix([tr], 0, dur, { masterVolume: 1 });
+      const blob = wavBlob(rendered);
+      const url = URL.createObjectURL(blob);
+      setTracks((prev) =>
+        prev.map((t) =>
+          t.id === trackId
+            ? { ...t, audioBuffer: rendered, blob, videoUrl: url, durationSec: rendered.duration }
+            : t
+        )
+      );
+      setBannerNotice(`Pista "${tr.name}" congelada a WAV (${rendered.duration.toFixed(1)} s). El clip MIDI original se conserva intacto.`);
+    } catch (e) {
+      setBannerNotice(e instanceof Error ? e.message : `No se pudo congelar la pista MIDI "${tr.name}".`);
+    }
+  }, []);
 
   const scheduleAllTrackAudio = useCallback(
     (
@@ -628,7 +719,14 @@ export default function App() {
     ) => {
       const candidates = activeTracksRef.current.filter((t) => t.id !== excludeTrackId);
       // Fire realtime blockwise VSTi MIDI clip playback immediately (zero offline prerender wait!)
-      void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec);
+      void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec).then((res) => {
+        const hasOtherAudio = candidates.some((t) => Boolean(t.audioBuffer || t.videoUrl));
+        if (res.missingVstiTracks.length > 0 && res.started === 0 && !hasOtherAudio) {
+          const preview = res.missingVstiTracks.slice(0, 3).join(', ');
+          const extra = res.missingVstiTracks.length > 3 ? ` (+${res.missingVstiTracks.length - 3})` : '';
+          setBannerNotice(`Transporte MIDI activo · Asigna un instrumento VSTi en Mezcla para escuchar: ${preview}${extra}.`);
+        }
+      });
 
       const audioOnlySignalTracks = candidates.filter((t) => Boolean(t.audioBuffer) && (t.mix.vstInserts?.length || t.mix.dspChain?.length));
       if (audioOnlySignalTracks.length > 0 && studioAudioEngine.usesSignalGraph(audioOnlySignalTracks)) {
@@ -2793,7 +2891,7 @@ export default function App() {
 
       {workspace==='edit'&&editMode==='video'&&imageInspector&&(()=>{const selected=visualTrack;return <aside className="reset-image-inspector" aria-label="Inspector de imagen"><header><strong>Imagen</strong><span>Vista previa en directo</span></header><div className="comfort-image-target"><label>Toma <select aria-label="Toma para efectos visuales" value={selected?.id??''} onChange={e=>selectImageTake(Number(e.target.value))}><option value="" disabled>Selecciona una toma</option>{cameraTracks.filter(t=>t.videoUrl).map(t=><option key={t.id} value={t.id}>{t.id+1} · {t.name}</option>)}</select></label>{selected&&<button type="button" disabled={status!=='stopped'&&status!=='paused'} onClick={()=>handleSeek(Math.max(0,(selected.startSec??0)+selected.mix.syncOffsetMs/1000+(selected.clipRegions?.[0]?regionStart(selected.clipRegions[0]):0)+.02))} title="Buscar el primer fotograma visible de la toma">Ver inicio</button>}</div><VisualInspector track={selected} locked={status==='recording'||status==='counting_in'||status==='exporting'} onChange={(id,visualFx)=>setTracks(prev=>prev.map(t=>t.id===id&&!t.audioOnly?{...t,visualFx}:t))}/></aside>;})()}
 
-      {editorVisited && <div className="jmc-editor-workspace" hidden={workspace!=='edit'||editMode==='video'}><TrackTimeline syncMode={editMode==='sync'} onInspect={id=>{if(cameraTracks.some(t=>t.id===id&&t.videoUrl))setEditCamera(id);}} onRemoveTrack={id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=tracks.find(x=>x.id===id);if(!t||!(t.blob||t.videoUrl||t.audioBuffer)||!window.confirm(`¿Eliminar ${t.name} de la sesión? Guarda una copia del proyecto antes de eliminar una toma completa.`))return;if(t.audioOnly){studioAudioEngine.releaseTrackGraph(id);if(t.videoUrl)URL.revokeObjectURL(t.videoUrl);setTracks(prev=>prev.filter(x=>x.id!==id));referenceBeatGridRef.current=null;setBannerNotice(`Pista ${t.name} eliminada de la sesión.`);}else handleDeleteTake(id);}} tracks={activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
+      {editorVisited && <div className="jmc-editor-workspace" hidden={workspace!=='edit'||editMode==='video'}><TrackTimeline syncMode={editMode==='sync'} onInspect={id=>{if(cameraTracks.some(t=>t.id===id&&t.videoUrl))setEditCamera(id);}} onOpenPianoRoll={(tid)=>setPianoRollTrackId(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=tracks.find(x=>x.id===id);if(!t||!(t.blob||t.videoUrl||t.audioBuffer||(t.midiClip?.notes.length??0)>0)||!window.confirm(`¿Eliminar ${t.name} de la sesión? Guarda una copia del proyecto antes de eliminar una pista completa.`))return;if(t.audioOnly||t.isInstrumentTrack){studioAudioEngine.releaseTrackGraph(id);if(t.videoUrl)URL.revokeObjectURL(t.videoUrl);setTracks(prev=>prev.filter(x=>x.id!==id));referenceBeatGridRef.current=null;setBannerNotice(`Pista ${t.name} eliminada de la sesión.`);}else handleDeleteTake(id);}} tracks={activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={handleSelectArm}
         clipLocked={status!=='stopped'&&status!=='paused'} onClips={(id,regions)=>{if(statusRef.current!=='stopped'&&statusRef.current!=='paused')return false;const t=tracks.find(t=>t.id===id);if(!t?.audioBuffer)return false;try{const next=regions===undefined?undefined:clipRegions(originalClipAudio(t.audioBuffer).duration,regions);renderClipAudio(t.audioBuffer,next);setTracks(prev=>prev.map(p=>p.id===id?{...p,clipRegions:next}:p));const el=videoElementsRef.current.get(id);if(el&&t.videoUrl){const p=visualPlan(playbackBaseOffsetRef.current,{...t,clipRegions:next});try{el.currentTime=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);}catch{}}return true;}catch(e){setBannerNotice(e instanceof Error?e.message:'No se pudo aplicar el clip.');return false;}}} onOffset={(id,ms)=>handleUpdateTrackMix(id,{syncOffsetMs:ms})} onUpdateMix={handleUpdateTrackMix} onAlign={async id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=activeTracksRef.current.find(x=>x.id===id);if(!t?.blob||!t.audioBuffer||t.audioOnly)return;const encoded=await studioAudioEngine.decodeAudioBlob(t.blob);const m=encoded?plausibleAvMatch(matchRecordedAudio(originalClipAudio(t.audioBuffer),encoded),t.trimStartSec||0):null;if(!m){setBannerNotice('No hay coincidencia clara o el desplazamiento difiere demasiado de la estimación. Conservé el ajuste anterior.');return;}if(!['stopped','paused'].includes(statusRef.current))return;setTracks(prev=>prev.map(x=>x.id===id&&x.blob===t.blob?{...x,trimStartSec:m.offsetSec,mix:{...x.mix,videoAdvanceMs:0}}:x));const el=videoElementsRef.current.get(id);if(el){const plan=visualPlan(playbackBaseOffsetRef.current,{...t,trimStartSec:m.offsetSec,mix:{...t.mix,videoAdvanceMs:0}});try{el.currentTime=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));}catch{}}setBannerNotice(`Imagen recalibrada: ${Math.round(m.offsetSec*1000)} ms. Comprueba la sincronía.`);}} mixDisabled={status==='exporting'} markers={markers} onMarkers={setMarkers} loopRange={loopRange} onLoop={setLoopRange}/></div>}
 
@@ -3014,7 +3112,7 @@ export default function App() {
             }),
           }).catch(() => {});
         }}
-        buildLabel={`ATLAS 3.5.0 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
+        buildLabel={`ATLAS 3.5.1 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
       />
       </div>
 
@@ -3027,7 +3125,9 @@ export default function App() {
         transportStatus={status}
         latencyCompMs={hardware.settings.recordingLatencyCompMs}
         audioLatencyMs={realAudioLatencyMs}
-        audioLatencySource={audioDiag.outputLatencyMs !== null ? 'AudioContext real' : 'AudioContext base'}
+        audioBaseLatencyMs={audioDiag.baseLatencyMs}
+        audioOutputLatencyMs={audioDiag.outputLatencyMs}
+        audioLatencySource={audioDiag.outputLatencyMs !== null ? 'AudioContext base+salida' : 'AudioContext base'}
         sampleRateHz={audioDiag.sampleRate}
         dockOpen={activePanels.dock}
         canToggleDock={activeWorkspacePolicy.allowDock}
