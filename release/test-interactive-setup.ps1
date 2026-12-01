@@ -3,8 +3,6 @@ $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true'){throw 'CI disposable runner only'}
 
 Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
 
 Add-Type -TypeDefinition @"
 using System;
@@ -18,12 +16,19 @@ public static class AtlasGuiProbe {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    public const uint BM_GETCHECK = 0x00F0;
+    public const uint BM_CLICK = 0x00F5;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
@@ -35,6 +40,7 @@ public static class AtlasGuiProbe {
         public string ClassName;
         public int Width;
         public int Height;
+        public bool Enabled;
     }
 
     public static List<WinInfo> ListVisibleWindows() {
@@ -58,12 +64,47 @@ public static class AtlasGuiProbe {
                     Title = sbTitle.ToString(),
                     ClassName = sbClass.ToString(),
                     Width = w,
-                    Height = h
+                    Height = h,
+                    Enabled = IsWindowEnabled(hWnd)
                 });
             }
             return true;
         }, IntPtr.Zero);
         return list;
+    }
+
+    public static List<WinInfo> ListVisibleChildren(IntPtr parent) {
+        var list = new List<WinInfo>();
+        EnumChildWindows(parent, (hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            var sbTitle = new StringBuilder(512);
+            GetWindowText(hWnd, sbTitle, sbTitle.Capacity);
+            var sbClass = new StringBuilder(256);
+            GetClassName(hWnd, sbClass, sbClass.Capacity);
+            RECT r;
+            GetWindowRect(hWnd, out r);
+            list.Add(new WinInfo {
+                Handle = hWnd,
+                Title = sbTitle.ToString(),
+                ClassName = sbClass.ToString(),
+                Width = r.Right - r.Left,
+                Height = r.Bottom - r.Top,
+                Enabled = IsWindowEnabled(hWnd)
+            });
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    public static bool ClickButtonAsync(IntPtr hWnd) {
+        return PostMessage(hWnd, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static void UncheckIfChecked(IntPtr hWnd) {
+        IntPtr state = SendMessage(hWnd, BM_GETCHECK, IntPtr.Zero, IntPtr.Zero);
+        if (state.ToInt32() == 1) {
+            SendMessage(hWnd, BM_CLICK, IntPtr.Zero, IntPtr.Zero);
+        }
     }
 
     public static bool CaptureWindowPng(IntPtr hWnd, string path) {
@@ -106,6 +147,24 @@ function Find-WindowByTitle([string]$needle) {
  return $null
 }
 
+function Find-VisibleChildByCaption([IntPtr]$parent,[string]$exactText) {
+ foreach($c in [AtlasGuiProbe]::ListVisibleChildren($parent)){
+  if($c.Title -ceq $exactText -and $c.Enabled){
+   return $c
+  }
+ }
+ return $null
+}
+
+function Find-VisibleChildContains([IntPtr]$parent,[string]$needle) {
+ foreach($c in [AtlasGuiProbe]::ListVisibleChildren($parent)){
+  if($c.Title -and $c.Title.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase) -ge 0){
+   return $c
+  }
+ }
+ return $null
+}
+
 function Assert-NoVisibleConsoleForSetup([int]$setupPid) {
  $treePids=@($setupPid)
  try {
@@ -116,29 +175,6 @@ function Assert-NoVisibleConsoleForSetup([int]$setupPid) {
   if($w.ClassName -eq 'ConsoleWindowClass' -and ($treePids -contains [int]$w.Pid)){
    throw "Visible console window detected for Setup process tree: PID=$($w.Pid) Title='$($w.Title)'"
   }
- }
-}
-
-function Find-AutoElement([IntPtr]$hwnd,[string]$automationId) {
- try {
-  $rootEl=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-  if($null -eq $rootEl){return $null}
-  $cond=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty,$automationId)
-  return $rootEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
- } catch {
-  return $null
- }
-}
-
-function Invoke-UiButton([System.Windows.Automation.AutomationElement]$el) {
- $pat=$el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
- $pat.Invoke()
-}
-
-function Set-UiCheckboxOff([System.Windows.Automation.AutomationElement]$el) {
- $pat=$el.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
- if($pat.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On){
-  $pat.Toggle()
  }
 }
 
@@ -186,20 +222,18 @@ try {
  Start-Sleep -Milliseconds 400
  Write-Host ("Wizard window visible: '$($wizWin.Title)' ($($wizWin.Width)x$($wizWin.Height))")
  Assert-NoVisibleConsoleForSetup $proc.Id
- $bootStillOpen=Find-WindowByTitle 'Preparando instalacion'
- if($null -ne $bootStillOpen){Write-Host 'Note: bootstrap window closing asynchronously...'}
  [void][AtlasGuiProbe]::CaptureWindowPng($wizWin.Handle,(Join-Path $evidenceDir 'setup-02-wizard.png'))
 
- # 3. Click Instalar via UI Automation
+ # 3. Click Instalar via native Win32 BM_CLICK
  $btnInstall=$null
  for($i=0;$i -lt 50;$i++){
-  $btnInstall=Find-AutoElement $wizWin.Handle 'btnInstall'
-  if($null -ne $btnInstall -and $btnInstall.Current.IsEnabled){break}
+  $btnInstall=Find-VisibleChildByCaption $wizWin.Handle 'Instalar'
+  if($null -ne $btnInstall){break}
   Start-Sleep -Milliseconds 100
  }
- if($null -eq $btnInstall){throw 'Could not locate btnInstall in wizard UI'}
- Write-Host ("Invoking wizard button: '$($btnInstall.Current.Name)'")
- Invoke-UiButton $btnInstall
+ if($null -eq $btnInstall){throw 'Could not locate Instalar button in wizard UI'}
+ Write-Host ("Clicking wizard button: '$($btnInstall.Title)'")
+ [void][AtlasGuiProbe]::ClickButtonAsync($btnInstall.Handle)
 
  # 4. Capture live progress panel and wait for explicit completion panel
  $capturedProgress=$false
@@ -211,23 +245,24 @@ try {
    $capturedProgress=$true
    Write-Host 'Captured live progress screenshot (setup-03-progress.png)'
   }
-  $cand=Find-AutoElement $wizWin.Handle 'btnFinish'
-  if($null -ne $cand -and $cand.Current.IsEnabled -and !$cand.Current.IsOffscreen){
+  $cand=Find-VisibleChildByCaption $wizWin.Handle 'Finalizar'
+  if($null -eq $cand){$cand=Find-VisibleChildByCaption $wizWin.Handle 'Cerrar'}
+  if($null -ne $cand){
    $btnFinish=$cand
    break
   }
   Start-Sleep -Milliseconds 150
  }
- if($null -eq $btnFinish){throw 'Explicit completion screen (btnFinish) did not appear'}
+ if($null -eq $btnFinish){throw 'Explicit completion screen (Finalizar/Cerrar) did not appear'}
  Start-Sleep -Milliseconds 300
  [void][AtlasGuiProbe]::CaptureWindowPng($wizWin.Handle,(Join-Path $evidenceDir 'setup-04-finish.png'))
- Write-Host ("Completion screen visible; finish button text='$($btnFinish.Current.Name)'")
- if($btnFinish.Current.Name -ne 'Finalizar'){throw "Installation finished in error state (button='$($btnFinish.Current.Name)')"}
+ Write-Host ("Completion screen visible; button='$($btnFinish.Title)'")
+ if($btnFinish.Title -ne 'Finalizar'){throw "Installation finished in error state (button='$($btnFinish.Title)')"}
 
  # Uncheck auto-launch and click Finalizar
- $chkLaunch=Find-AutoElement $wizWin.Handle 'chkLaunch'
- if($null -ne $chkLaunch){Set-UiCheckboxOff $chkLaunch}
- Invoke-UiButton $btnFinish
+ $chkLaunch=Find-VisibleChildContains $wizWin.Handle 'Abrir JMC Studio ATLAS'
+ if($null -ne $chkLaunch){[AtlasGuiProbe]::UncheckIfChecked($chkLaunch.Handle)}
+ [void][AtlasGuiProbe]::ClickButtonAsync($btnFinish.Handle)
 
  if(!$proc.WaitForExit(30000)){throw 'Setup.exe did not exit cleanly after clicking Finalizar'}
  if($proc.ExitCode -ne 0){throw "Interactive clean install exited with $($proc.ExitCode)"}
@@ -262,27 +297,32 @@ try {
  Assert-NoVisibleConsoleForSetup $proc2.Id
  [void][AtlasGuiProbe]::CaptureWindowPng($wizWin2.Handle,(Join-Path $evidenceDir 'setup-05-upgrade-wizard.png'))
 
- $btnUpd=Find-AutoElement $wizWin2.Handle 'btnInstall'
- if($null -eq $btnUpd){throw 'Could not locate btnInstall on upgrade wizard'}
- Write-Host ("Upgrade wizard button text: '$($btnUpd.Current.Name)'")
- if($btnUpd.Current.Name -ne 'Actualizar'){throw "Expected upgrade button 'Actualizar', got '$($btnUpd.Current.Name)'"}
- Invoke-UiButton $btnUpd
+ $btnUpd=$null
+ for($i=0;$i -lt 50;$i++){
+  $btnUpd=Find-VisibleChildByCaption $wizWin2.Handle 'Actualizar'
+  if($null -ne $btnUpd){break}
+  Start-Sleep -Milliseconds 100
+ }
+ if($null -eq $btnUpd){throw 'Could not locate Actualizar button on upgrade wizard'}
+ Write-Host ("Clicking upgrade wizard button: '$($btnUpd.Title)'")
+ [void][AtlasGuiProbe]::ClickButtonAsync($btnUpd.Handle)
 
  $btnFin2=$null
  for($i=0;$i -lt 1800;$i++){
   if($proc2.HasExited){throw "Upgrade Setup exited prematurely before finish: exit $($proc2.ExitCode)"}
-  $cand=Find-AutoElement $wizWin2.Handle 'btnFinish'
-  if($null -ne $cand -and $cand.Current.IsEnabled -and !$cand.Current.IsOffscreen){
+  $cand=Find-VisibleChildByCaption $wizWin2.Handle 'Finalizar'
+  if($null -eq $cand){$cand=Find-VisibleChildByCaption $wizWin2.Handle 'Cerrar'}
+  if($null -ne $cand){
    $btnFin2=$cand
    break
   }
   Start-Sleep -Milliseconds 150
  }
  if($null -eq $btnFin2){throw 'Upgrade completion screen did not appear'}
- if($btnFin2.Current.Name -ne 'Finalizar'){throw "Upgrade finished in error state (button='$($btnFin2.Current.Name)')"}
- $chkLaunch2=Find-AutoElement $wizWin2.Handle 'chkLaunch'
- if($null -ne $chkLaunch2){Set-UiCheckboxOff $chkLaunch2}
- Invoke-UiButton $btnFin2
+ if($btnFin2.Title -ne 'Finalizar'){throw "Upgrade finished in error state (button='$($btnFin2.Title)')"}
+ $chkLaunch2=Find-VisibleChildContains $wizWin2.Handle 'Abrir JMC Studio ATLAS'
+ if($null -ne $chkLaunch2){[AtlasGuiProbe]::UncheckIfChecked($chkLaunch2.Handle)}
+ [void][AtlasGuiProbe]::ClickButtonAsync($btnFin2.Handle)
 
  if(!$proc2.WaitForExit(30000)){throw 'Upgrade Setup.exe did not exit cleanly'}
  if($proc2.ExitCode -ne 0){throw "Interactive upgrade exited with $($proc2.ExitCode)"}
