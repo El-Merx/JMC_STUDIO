@@ -35,8 +35,8 @@ test('Phase 3 INTEGRATION: Scheduled future targetDeviceSamplePos + non-destruct
     await new Promise((r) => setTimeout(r, 80));
     const teleBefore = bridge.getLatestTelemetry();
     const currentDevPos = Number(teleBefore?.deviceSamplePos || 0);
-    // Schedule future recording 1024 + 37 samples ahead (tests exact intra-block offset!)
-    const scheduledDevPos = currentDevPos + 1024 + 37;
+    // Schedule future recording 4800 + 37 samples (~100ms) ahead — beyond 50ms telemetry cadence!
+    const scheduledDevPos = currentDevPos + 4800 + 37;
 
     const startRes = await bridge.startRecordingAt(4800, tmpDir, {
       targetDeviceSamplePos: scheduledDevPos,
@@ -44,8 +44,8 @@ test('Phase 3 INTEGRATION: Scheduled future targetDeviceSamplePos + non-destruct
     });
     assert.equal(startRes.ok, true);
 
-    // Wait ~250ms so scheduled capture fires and records several thousand frames
-    await new Promise((r) => setTimeout(r, 250));
+    // Wait ~320ms so scheduled capture fires on exact sample and records several thousand frames
+    await new Promise((r) => setTimeout(r, 320));
     const stopRes = await bridge.stopRecording();
     assert.equal(stopRes.ok, true);
     assert.equal(stopRes.files.length, 1);
@@ -55,8 +55,7 @@ test('Phase 3 INTEGRATION: Scheduled future targetDeviceSamplePos + non-destruct
     assert.equal(f.framesTrimmed, 0, 'Non-destructive capture MUST NOT destroy raw samples (framesTrimmed === 0)');
     assert.equal(f.compensationOffsetSamples, -256, 'Signed compensationOffsetSamples must equal -256');
     assert.equal(f.projectStartSample, 4800, 'projectStartSample must match requested targetSamplePos');
-    assert.ok(f.firstDeviceSamplePos >= scheduledDevPos, `firstDeviceSamplePos (${f.firstDeviceSamplePos}) must be >= scheduledDevPos (${scheduledDevPos})`);
-    assert.ok(f.firstDeviceSamplePos - scheduledDevPos < 128, `firstDeviceSamplePos must activate on exact scheduled sample (delta=${f.firstDeviceSamplePos - scheduledDevPos})`);
+    assert.equal(f.firstDeviceSamplePos, scheduledDevPos, `firstDeviceSamplePos (${f.firstDeviceSamplePos}) must activate on EXACT scheduledDevPos (${scheduledDevPos})`);
     assert.ok(f.lastDeviceSamplePos > f.firstDeviceSamplePos, 'lastDeviceSamplePos must advance beyond firstDeviceSamplePos');
     assert.ok(f.framesWritten > 1000, `Expected > 1000 captured frames, got ${f.framesWritten}`);
     assert.equal(f.sampleRate, 48000);
