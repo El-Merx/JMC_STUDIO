@@ -21,7 +21,12 @@
   - `0132285` — Nativo C++17: reloj `JMCK`, tap `JMCI`, grabación dúplex `start_record`/`stop_record`, SPSC puro, rescate aux multi-out y `host_gui_win32.cpp` Per-Monitor DPI v2 (`BUG-008/009/012/013/014/015`).
   - `75e0118` — Servidor: propiedad única de dispositivo, reloj `JMCK`, cadena multi-FX `JMCI`, pre-master unitario, hidratación VSTi, máquina de estados coherente y monitoreo 16 slots (`BUG-008/010/011/012/013/014/015/016/017`).
   - `95f337c` — UI/Cliente: armado 0-based + `bufferFrames`, slots `0..15`, tap FX ASIO, desacople pista MIDI vs cámara armada y `SIGNAL TRACE` por etapa.
-  - Siguiente commit: `tests/unified-core-recovery.test.mjs`, diferenciación de instalador **`3.5.4.2`**, actualización documental completa y CI Windows x64 consolidado.
+  - `a5fb609` — Suite `tests/unified-core-recovery.test.mjs`, diferenciación de instalador **`3.5.4.2`** y documentación integral.
+- **CI Windows x64 Vigente (`3.5.4.2`, privado de ingeniería — NO producción):** Run [`46786676085`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46786676085) (`PASS`, 27/27 pasos, 10m 43s) sobre `a5fb609c26eaff0d591b60c3c30b824127d20e15`:
+  - `JMC_Studio_ATLAS_3.5.4.2_Setup.exe` SHA-256: `397A73AC681BD8690C73C4ABF40BDE70517A27DEC9E7D41F6495AC1AAF39C737`
+  - Artefacto ZIP `atlas-3.5.4.2-candidate-setup-46786676085` (`684,216,669` bytes) SHA-256: `91a44c34c08487323b413e83cd3041815a3f366a731ae8a17ab9923bb33b132d`
+  - Payload (`230` archivos) SHA-256: `1443609899745ccd6af9f8d5a58330de03f2c8d8679c35a71fdaba3fa4454418`
+  - Evidencia CI `atlas-3.5.4.2-ci-evidence-46786676085` (`13,158,822` bytes) SHA-256: `7e9c500ff2c83a0265729e4f74aeb81f412c69ce2acabce9401a5607804d7e3c`
 - **CI Windows x64 Previo (`3.5.4.1`, preservado):** Run [`46774978999`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46774978999) (`PASS`, 27/27 pasos) sobre `031af7c`.
 
 ## 2. Arquitectura Unificada Resultante

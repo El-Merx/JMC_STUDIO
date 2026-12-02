@@ -59,5 +59,10 @@
   4. `BUG-010/011/014`: Hidratación canónica `vstiInstanceId`/`stateBase64`, reproducción MIDI con `MON OFF`, remapeo coherente CC/PB y reporte explícito de `skipped`.
   5. `BUG-015`: Reloj hardware `JMCK` (`clockSource = 'native-hardware'`) en `64/128/256/512 smp` con **`0` overruns SPSC** y gate de WS `JMCP`.
   6. `BUG-009` + contrato `3.5.4.2`: Per-Monitor DPI v2, `IPlugViewContentScaleSupport`, `AdjustWindowRectExForDpi`, `WM_DPICHANGED`, `WM_SIZING`, `inResize` y diferenciación `3.5.4.2`.
+- **CI Consolidado Windows x64 (`3.5.4.2`, Run [`46786676085`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46786676085) @ `a5fb609c26ea`):** `PASS` (27/27 pasos, 10m 43s — MSVC C++17 `win_audio.cpp`/`host_gui_win32.cpp`/`host_core.h`, Go core, Node + `unified-core-recovery.test.mjs`, Python MIDI, Electron E2E `2.667 ms` / `0` drops + Win32 HWND `0x6023c`, e instalador interactivo GUI sin `--silent`):
+  - `JMC_Studio_ATLAS_3.5.4.2_Setup.exe` SHA-256: `397A73AC681BD8690C73C4ABF40BDE70517A27DEC9E7D41F6495AC1AAF39C737`
+  - Artefacto ZIP `atlas-3.5.4.2-candidate-setup-46786676085` (`684,216,669` bytes) SHA-256: `91a44c34c08487323b413e83cd3041815a3f366a731ae8a17ab9923bb33b132d`
+  - Payload (`230` archivos) SHA-256: `1443609899745ccd6af9f8d5a58330de03f2c8d8679c35a71fdaba3fa4454418`
+  - Evidencia CI `atlas-3.5.4.2-ci-evidence-46786676085` (`13,158,822` bytes) SHA-256: `7e9c500ff2c83a0265729e4f74aeb81f412c69ce2acabce9401a5607804d7e3c`
 - **Validación física comercial (`Superior Drummer 3`, `EZdrummer 3`, `EZbass`, `MANTRA`, `Roland SRX PIANO 1`, `SWAM` + `UMC1820` + `SMK25`):** `BLOCKED` en VM/CI; pendiente en PC físico del propietario con el instalador privado **`3.5.4.2`**.
 
