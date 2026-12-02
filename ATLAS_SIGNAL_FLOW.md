@@ -70,3 +70,11 @@ flowchart TD
 | 10 | **Sincronización A/V** | Reloj de audio maestro (`audibleClock` / muestras) | `avAlign.ts` + `sessionPlayback.ts` + `tempoAnalysis.ts` | Video alineado con compensación de deriva sin alterar reloj de muestreo. |
 | 11 | **Exportación** | `ExportModal` | `offlineMixRenderer.ts` + `native-render.mjs` (FFmpeg/NVENC/QSV/CPU) | WAV 16/24/32f, FLAC, MID, MP4/WebM por intervalo o completo. |
 | 12 | **Persistencia** | `storage-engine.mjs` (SQLite WAL + `.jmcp`) + `desktopU1.mjs` + `device-config.json` | Esquema retrocompatible + migración no destructiva | Proyectos, pistas, clips, estados VST3, buses, automatización y hardware intactos. |
+
+## 4. Refinamientos de Integración (`3.5.4.2` · `BUG-008`–`BUG-017`)
+
+1. **Propiedad única de ASIO en REC (`BUG-008`):** `POST /api/signal/record/start` detecta la sesión dúplex abierta en `AtlasDeviceManager` y envía `start_record`/`stop_record` por NDJSON sobre el proceso ya activo (`viaDuplex: true`) con conversión única 1-based → 0-based (`hwArmZeroBased`), sin crear otro proceso ni interrumpir el monitoreo.
+2. **Ruta ASIO → VST3 FX (`BUG-012`):** cuando una pista de audio tiene inserts VST3 activos (ej. MANTRA), `AsioDuplex` emite paquetes `JMCI` hacia `AtlasDeviceManager` → `signal-live-engine` (cadena ordenada de inserts) → retorno `JMCP` → Master ASIO, mientras el slot nativo seco activa `extFxBypass: true` (cero doble señal dry/wet).
+3. **Reloj Hardware `JMCK` y SPSC puro (`BUG-015`):** el callback nativo emite pulsos `JMCK` que gobiernan `signal-live-engine` (`clockSource: 'native-hardware'`), el productor `netThread` nunca llama `read()` sobre el anillo SPSC, y `signal-live-ws.mjs` inhibe el envío redundante de `JMCP` al AudioWorklet mientras ASIO nativo está activo.
+4. **Autoridad única de Ganancia Master y 16 slots (`BUG-016`/`BUG-017`):** `signal-live-engine` entrega pre-master unitario (`unityPreMaster: true`) en modo nativo para que `duplex_dsp.h` aplique la ganancia Master una sola vez; `POST /api/audio/device/monitors` sincroniza los 16 slots simultáneos limpiando los inactivos.
+

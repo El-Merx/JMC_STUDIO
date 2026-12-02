@@ -80,3 +80,28 @@
 ## 3. Exportación de Evidencia Física
 
 Al concluir las pruebas, pulsar **Exportar informe técnico** en **Sistema → Audio y Hardware** para generar `atlas-audio-diagnostics-*.json` y adjuntarlo junto con el resultado (`PASS`/`FAIL`) de HW-01 a HW-06 para emitir la decisión final **GO / NO-GO PARA PRODUCCIÓN**.
+
+---
+
+## 4. Checklist Físico Consolidado — Candidato `3.5.4.2` (15 Pasos del Propietario)
+
+Hardware y plugins objetivo: **Behringer UMC1820 (UMC ASIO Driver)**, micrófono en In 1, audífonos (perilla MIX en PB), **M-Vave SMK25**, **Superior Drummer 3**, **EZdrummer 3**, **EZbass**, **MANTRA**, **Roland SRX PIANO 1**, **SWAM**.
+
+| # | Prueba Física | Criterio PASS | Estado |
+|---|---|---|---|
+| 1 | Abrir UMC ASIO Driver (512 / 128 / 64 smp @ 48 kHz) | `state = active`, `clockSource = native-hardware`, `nativeActive = true` | `NOT TESTED` |
+| 2 | Monitorear voz por software | Voz centrada L=R sin retardo perceptible (regresión cero sobre `3.5.4.1`) | `NOT TESTED` |
+| 3 | Insertar **MANTRA** en pista de voz y monitorear (`BUG-012`) | Voz procesada audible vía tap ASIO `JMCI` sin doble señal dry/wet | `NOT TESTED` |
+| 4 | Pulsar **REC** con monitoreo activo (`BUG-008`) | Graba dentro de la sesión ASIO activa (`viaDuplex: true`), sin error ni desconexión | `NOT TESTED` |
+| 5 | Repetir **5 ciclos REC / STOP** consecutivos | Monitoreo continuo, 0 caídas de ASIO, archivo mono In 1 íntegro en cada toma | `NOT TESTED` |
+| 6 | Escuchar voz por ambos audífonos y comprobar Mute/Solo/Pan | Pan C = L+R iguales; Mute silencia 100 % | `NOT TESTED` |
+| 7 | Cargar **Roland SRX PIANO 1** / **SWAM** y tocar SMK25 con transporte detenido | Audio inmediato sin clicar Play; cambiar cámara no invalida la pista MIDI | `NOT TESTED` |
+| 8 | Abrir editor nativo de **Superior Drummer 3** (`BUG-009`) | Ventana completa sin recortes ni franjas negras a 100 % / 125 % / 150 % DPI | `NOT TESTED` |
+| 9 | Cargar **EZdrummer 3** y reproducir pista MIDI (ej. *Historia Negra*) con `MON OFF` (`BUG-011`/`BUG-014`) | Genera audio audible (pico > $-\infty$ dBFS), interfaz completa visible | `NOT TESTED` |
+| 10 | Cargar **EZbass** y reproducir su pista MIDI (`BUG-009`/`BUG-010`) | Interfaz completa + sonido real sincronizado | `NOT TESTED` |
+| 11 | Cambiar kits/presets dentro de las GUIs de SD3 / EZdrummer / EZbass | El nuevo preset suena inmediatamente en vivo y persiste al reabrir | `NOT TESTED` |
+| 12 | Cantar (con MANTRA) y tocar SMK25 simultáneamente | Ambas fuentes suman limpiamente en Master sin xruns ni doble ganancia | `NOT TESTED` |
+| 13 | Reproducir proyecto multipista completo y revisar **SIGNAL TRACE** (`BUG-013`/`BUG-015`) | Cero contradicciones de estado, `extOverruns = 0`, `clockSource = native-hardware` | `NOT TESTED` |
+| 14 | Grabar voz/MIDI en overdub sobre acompañamientos | Sincronización estable con metrónomo y pistas existentes | `NOT TESTED` |
+| 15 | Editar y exportar (completo y por intervalo) | WAV/MP4 íntegros; menú `⋮` del mezclador completo sin recortes | `NOT TESTED` |
+

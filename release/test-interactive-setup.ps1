@@ -1,4 +1,4 @@
-# CI-only real interactive GUI test for JMC_Studio_ATLAS_3.5.4.1_Setup.exe (NO --silent).
+# CI-only real interactive GUI test for JMC_Studio_ATLAS_3.5.4.2_Setup.exe (NO --silent).
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true'){throw 'CI disposable runner only'}
 
@@ -129,7 +129,7 @@ public static class AtlasGuiProbe {
 
 $root=Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'Snapshot.ps1')
-$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_3.5.4.1_Setup.exe'
+$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_3.5.4.2_Setup.exe'
 $evidenceDir=Join-Path $root 'ci-evidence'
 New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
@@ -214,7 +214,7 @@ try {
  $wizWin=$null
  for($i=0;$i -lt 1200;$i++){
   if($proc.HasExited){throw "Setup exited prematurely before WinForms wizard: exit $($proc.ExitCode)"}
-  $wizWin=Find-WindowByTitle 'Instalador 3.5.4.1'
+  $wizWin=Find-WindowByTitle 'Instalador 3.5.4.2'
   if($null -ne $wizWin){break}
   Start-Sleep -Milliseconds 100
  }
@@ -279,7 +279,7 @@ try {
 
 # Verify clean interactive install output
 $marker=Get-Content -LiteralPath (Join-Path $interactiveTarget '.atlas-installed.json') -Raw | ConvertFrom-Json
-if($marker.version -ne '3.5.4' -or $marker.installerVersion -ne '3.5.4.1'){throw "Unexpected marker after interactive install: $($marker|ConvertTo-Json -Compress)"}
+if($marker.version -ne '3.5.4' -or $marker.installerVersion -ne '3.5.4.2'){throw "Unexpected marker after interactive install: $($marker|ConvertTo-Json -Compress)"}
 if(!(Test-Path -LiteralPath (Join-Path $interactiveTarget 'runtime\electron\electron.exe'))){throw 'Missing electron.exe after interactive install'}
 Write-Host "Interactive clean install verified at $interactiveTarget (version=$($marker.version), installer=$($marker.installerVersion))"
 
@@ -295,7 +295,7 @@ try {
  $wizWin2=$null
  for($i=0;$i -lt 1200;$i++){
   if($proc2.HasExited){throw "Upgrade Setup exited prematurely: exit $($proc2.ExitCode)"}
-  $wizWin2=Find-WindowByTitle 'Instalador 3.5.4.1'
+  $wizWin2=Find-WindowByTitle 'Instalador 3.5.4.2'
   if($null -ne $wizWin2){break}
   Start-Sleep -Milliseconds 100
  }

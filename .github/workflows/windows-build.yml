@@ -1,4 +1,4 @@
-name: ATLAS 3.5.4.1 Windows x64 consolidated engineering
+name: ATLAS 3.5.4.2 Windows x64 consolidated engineering
 on:
   workflow_dispatch:
   push:
@@ -125,7 +125,7 @@ jobs:
         run: |
           node --import tsx experiments/benchmark.mjs ../ci-evidence/benchmark-smoke --smoke 2>&1 | Tee-Object -FilePath ../ci-evidence/benchmark-smoke.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Assemble and verify precompiled payload (3.5.4 app / 3.5.4.1 installer)
+      - name: Assemble and verify precompiled payload (3.5.4 app / 3.5.4.2 installer)
         shell: pwsh
         run: |
           node release/generate-sbom.mjs 2>&1 | Tee-Object -FilePath ci-evidence/sbom.log
@@ -134,18 +134,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:GOOS='windows';$env:GOARCH='amd64';$env:CGO_ENABLED='0'
           Push-Location constructor_setup
-          go build -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -o ../.ci-output/JMC_Studio_ATLAS_3.5.4.1_Setup.exe .
+          go build -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -o ../.ci-output/JMC_Studio_ATLAS_3.5.4.2_Setup.exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
-          & ./.ci-output/JMC_Studio_ATLAS_3.5.4.1_Setup.exe --verify-only 2>&1 | Tee-Object -FilePath ci-evidence/setup-verify.log
+          & ./.ci-output/JMC_Studio_ATLAS_3.5.4.2_Setup.exe --verify-only 2>&1 | Tee-Object -FilePath ci-evidence/setup-verify.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash .ci-output/JMC_Studio_ATLAS_3.5.4.1_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
+          Get-FileHash .ci-output/JMC_Studio_ATLAS_3.5.4.2_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
       - name: Deployment smoke on clean CI runner and update/rollback fixture
         shell: pwsh
         run: |
           ./release/smoke-deploy.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
-      - name: Real Electron UI E2E against installed 3.5.4.1 Setup.exe (A08)
+      - name: Real Electron UI E2E against installed 3.5.4.2 Setup.exe (A08)
         shell: pwsh
         run: |
           $target = Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
@@ -176,16 +176,16 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: atlas-3.5.4.1-ci-evidence-${{ github.run_id }}
+          name: atlas-3.5.4.2-ci-evidence-${{ github.run_id }}
           path: ci-evidence/
           if-no-files-found: warn
       - name: Upload private Windows x64 engineering candidate installer (private validation only)
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: atlas-3.5.4.1-candidate-setup-${{ github.run_id }}
+          name: atlas-3.5.4.2-candidate-setup-${{ github.run_id }}
           path: |
-            .ci-output/JMC_Studio_ATLAS_3.5.4.1_Setup.exe
+            .ci-output/JMC_Studio_ATLAS_3.5.4.2_Setup.exe
             ci-evidence/setup-hash.txt
             SBOM.cdx.json
           if-no-files-found: error

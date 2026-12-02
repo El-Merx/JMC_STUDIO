@@ -39,3 +39,19 @@
 | Persistencia SQLite WAL / Recovery / Storage Manager | `storage-engine`, `atlas-reliability`, `long-session-memory` | `PASS` |
 | Seguridad servidor local (Host/Origin/Token/CSP/Path allowlist) | `server-security`, `vst-catalog-100` | `PASS` |
 | Estabilidad SIGNAL 3.5.1 (hrtime, pre-clip, worklet, dry WAV) | `signal-stability-351`, `signal-realtime-rt`, `signal-live-322` | `PASS` |
+
+## 4. Matriz de Recuperación Crítica de Integración (`BUG-008`–`BUG-017` · Instalador `3.5.4.2`)
+
+| ID | Defecto / Requisito | Automatizado (Linux + CI Win64) | Físico Windows | Suite / Evidencia |
+|---|---|---|---|---|
+| **BUG-008** | Propiedad única ASIO en REC/STOP (5 ciclos consecutivos sin reabrir driver, `0-based In 1 = ch 0`, buffer preservado) | `PASS` | `BLOCKED` | `tests/unified-core-recovery.test.mjs`, `server/signal-core-api.mjs`, `server/atlas-device-manager.mjs`, `src/App.tsx` |
+| **BUG-009** | Host Win32 VST3 DPI v2 (`IPlugViewContentScaleSupport`, `AdjustWindowRectExForDpi`, `WM_DPICHANGED`, `WM_SIZING`, `inResize`) | `PASS` (MSVC + MinGW Win64 + contrato) | `BLOCKED` (SD3 / EZdrummer 3 / EZbass) | `native/vst3/host/host_gui_win32.cpp`, `native/vst3/host/host_core.h` |
+| **BUG-010** | Hidratación canónica VSTi (`vstiInstanceId`, `stateBase64`, `params`) sin pisar ediciones GUI | `PASS` | `BLOCKED` | `server/signal-live-engine.mjs`, `server/studio.mjs`, `src/audio/midiLiveService.ts` |
+| **BUG-011** | Reproducción MIDI con `MON OFF`, desacople pista MIDI vs cámara armada, remapeo coherente CC/PB y reporte de `skipped` | `PASS` | `BLOCKED` | `server/signal-live-engine.mjs`, `src/audio/midiLiveService.ts`, `src/App.tsx` |
+| **BUG-012** | Derivación ASIO `JMCI` → cadena ordenada multi-insert VST3 FX (MANTRA) + bypass seco `extFxBypass` | `PASS` (2 inserts `ChannelFX` vía tap ASIO) | `BLOCKED` (MANTRA comercial) | `native/signal/main.cpp`, `native/signal/duplex_dsp.h`, `server/atlas-device-manager.mjs`, `server/signal-live-engine.mjs` |
+| **BUG-013** | Máquina de estados coherente + invalidación atómica de puente PCM y `nativeOutputActive` al cerrar/desconectar | `PASS` | `BLOCKED` | `native/signal/win_audio.cpp`, `server/atlas-device-manager.mjs` |
+| **BUG-014** | Rescate de buses auxiliares multi-out con señal + telemetría por etapa en SIGNAL TRACE | `PASS` (arquitectura + PolySynth) | `BLOCKED` (EZdrummer 3 físico) | `native/vst3/host/host_core.h`, `server/signal-live-engine.mjs`, `src/components/SignalTracePanel.tsx` |
+| **BUG-015** | Reloj hardware `JMCK` (64/128/256/512 smp), productor SPSC puro (0 overruns) y gate WS `JMCP` en modo nativo | `PASS` | `BLOCKED` | `native/signal/main.cpp`, `server/atlas-device-manager.mjs`, `server/signal-live-engine.mjs`, `server/signal-live-ws.mjs` |
+| **BUG-016** | Autoridad única de ganancia Master (pre-master unitario desde Node → 1× ganancia Master en C++) | `PASS` (WAV `0.125 * 0.5 = 0.0625`) | `PASS` (determinístico) | `server/signal-live-engine.mjs`, `native/signal/duplex_dsp.h` |
+| **BUG-017** | Monitoreo multicanal simultáneo `slots 0..15` con limpieza de slots obsoletos | `PASS` (4 canales simultáneos) | `BLOCKED` | `server/atlas-device-manager.mjs`, `src/App.tsx`, `src/utils/audioDeviceClient.ts` |
+

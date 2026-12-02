@@ -13,7 +13,7 @@ Initialize-AtlasDeploymentShell
 $ProgressPreference='SilentlyContinue'
 try { [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false) } catch {}
 $version='3.5.4'
-$installerVersion='3.5.4.1'
+$installerVersion='3.5.4.2'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()

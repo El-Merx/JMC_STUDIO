@@ -28,3 +28,10 @@ Se ejecuta **C (Refactorización estructural controlada — ATLAS Unified Core)*
   - Instalador `3.5.4.1` (`constructor_setup/`, `Instalar_ATLAS.ps1`, `release/test-interactive-setup.ps1`).
   - Diseño visual **Flagship Glass**, temas, splash, navegación y layouts por espacio de trabajo.
   - Parser/exportador SMF canónico (`midiFileParser.ts`), `offlineMixRenderer.ts`, `signalRoutingGraph.ts`, `signalDspRack.ts`, `storage-engine.mjs`, `smart-engine.mjs`, `native-render.mjs` y `native/core` (Go).
+
+## 3. Recuperación Crítica de Integración (`3.5.4.2` · `BUG-008`–`BUG-017`)
+- **Motor Nativo C++17 (`native/signal/`):** reloj hardware `JMCK`, derivación de entrada `JMCI` hacia cadenas VST3 FX, grabación `start_record`/`stop_record` sin reabrir ASIO, productor SPSC puro, manejo diferenciado de selectores ASIO (`kResetRequest`, `kBufferSizeChange`, `kResyncRequest`, `kLatenciesChanged`) y bypass `extFxBypass` por slot.
+- **Host Gráfico y de Audio VST3 (`native/vst3/host/`):** `host_gui_win32.cpp` con Per-Monitor DPI v2, `IPlugViewContentScaleSupport`, `AdjustWindowRectExForDpi`, `WM_DPICHANGED`, `WM_SIZING` (`checkSizeConstraint`) y guardia `inResize`; `host_core.h` con rescate de buses auxiliares multi-out cuando el bus principal está en silencio.
+- **Servidor Unificado (`server/`):** `AtlasDeviceManager` como único propietario del dispositivo y sesiones de grabación dúplex, máquina de estados coherente, `signal-live-engine` sincronizado por reloj `JMCK` con pre-master unitario, hidratación canónica de `vstiInstanceId`/`stateBase64`, cadenas multi-insert ordenadas y gate de WS `JMCP`.
+- **Instalador Diferenciado:** `JMC_Studio_ATLAS_3.5.4.2_Setup.exe` (aplicación `3.5.4`, instalador `3.5.4.2`) preservando `3.5.4.1` en tag `backup/pre-unified-core-recovery`.
+

@@ -34,3 +34,18 @@ Entre `310114a` (`3.5.4`) y `15cc31c` (`3.5.4.1`) se aplicó el hotfix de recupe
 - Corrección de crash sin consola (`[Console]::OutputEncoding`) y asistente WinForms Flagship Glass en 3 etapas en `Instalar_ATLAS.ps1`.
 - Prueba real interactiva GUI sin `--silent` (`release/test-interactive-setup.ps1`).
 Todo este bloque permanece intacto y protegido dentro de `refactor/atlas-unified-core`.
+
+## 5. Base Física Aprobada y Recuperación de Integración (`3.5.4.2` — `BUG-008` .. `BUG-017`)
+- **Punto de respaldo previo a la recuperación:** tag `backup/pre-unified-core-recovery` (CI `46774978999`, commit `031af7c`, instalador `3.5.4.1`).
+- **Base física confirmada y protegida por el propietario:**
+  - Selección efectiva de **Behringer UMC1820** y apertura real de **UMC ASIO Driver**.
+  - Monitoreo vocal por software operativo **sin retardo perceptible**.
+- **Alcance de la recuperación (`0132285`, `75e0118`, `95f337c` + `3.5.4.2`):**
+  - Propiedad única de ASIO durante `REC/STOP` (cero reapertura / cero 2.º proceso).
+  - Derivación binaria `JMCI` directa desde ASIO hacia cadenas multi-insert VST3 FX (ej. MANTRA).
+  - Reloj hardware `JMCK` gobernando `signal-live-engine`, anillo SPSC puro y gate de WebSocket PCM en modo nativo.
+  - Hidratación canónica de instancias VSTi (`vstiInstanceId` + `stateBase64`), rescate de buses auxiliares multi-out y desacople de pista MIDI vs cámara armada.
+  - Host gráfico Win32 `IPlugView` con Per-Monitor DPI v2, `IPlugViewContentScaleSupport`, `AdjustWindowRectExForDpi` y `WM_DPICHANGED`.
+  - Autoridad única de ganancia Master y monitoreo multicanal simultáneo (`slots 0..15`).
+  - Diferenciación inequívoca del instalador candidato a **`3.5.4.2`** (app `3.5.4`).
+

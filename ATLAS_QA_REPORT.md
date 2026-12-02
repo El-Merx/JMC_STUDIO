@@ -45,6 +45,19 @@
 
 ## 3. Riesgos Residuales y Condiciones para Cambiar a GO
 
-1. Ejecutar las 6 pruebas físicas en `ATLAS_HARDWARE_VALIDATION.md` sobre Windows 10/11 con Behringer UMC1820 + M-Vave SMK25 + Toontrack EZdrummer/EZbass.
-2. Confirmar en CI Windows x64 (`windows-build.yml`) compilación nativa MSVC de `win_audio.cpp` y `host_core.h` + instalador interactivo 3.5.4.1.
+1. Ejecutar las pruebas físicas en `ATLAS_HARDWARE_VALIDATION.md` sobre Windows 10/11 con Behringer UMC1820 + M-Vave SMK25 + Superior Drummer 3 / EZdrummer 3 / EZbass / MANTRA / Roland SRX PIANO 1 / SWAM.
+2. Confirmar en CI Windows x64 (`windows-build.yml`) compilación nativa MSVC de `win_audio.cpp`, `main.cpp`, `host_core.h`, `host_gui_win32.cpp` + instalador interactivo **`3.5.4.2`**.
 3. Firma digital Authenticode pendiente antes de distribución comercial pública.
+
+## 4. Evidencia de Recuperación Crítica (`3.5.4.2` · `BUG-008`–`BUG-017`)
+
+- **Compilación cruzada Win64 (MinGW-w64 `x86_64-w64-mingw32-g++`):** `PASS` — `jmc-signal-engine.exe` (`win_audio.cpp`, `duplex_dsp.h`, `main.cpp`) y `jmc-vst3-host.exe` (`host_gui_win32.cpp`, `host_core.h`, `main.cpp`) enlazados sin errores.
+- **Suite `tests/unified-core-recovery.test.mjs`:** `PASS` (6/6 pruebas reales contra binarios C++17 compilados):
+  1. `BUG-008/013`: 5 ciclos consecutivos `REC/STOP` reutilizando la sesión dúplex única (`viaDuplex: true`, `ch 0` = In 1, `48000 Hz`, `128 smp`) + cierre/invalidación atómica de `pcmBridgeConnected` y `nativeOutputActive`.
+  2. `BUG-016`: Ganancia Master `0.5` aplicada **una sola vez** (WAV C++17 `0.125 × 0.5 = 0.0625`, nunca `0.03125`).
+  3. `BUG-012/017`: 4 slots simultáneos (`0..3`) con limpieza de obsoletos + derivación ASIO `JMCI` → cadena ordenada de 2 inserts `ChannelFX.vst3` con Mute estricto.
+  4. `BUG-010/011/014`: Hidratación canónica `vstiInstanceId`/`stateBase64`, reproducción MIDI con `MON OFF`, remapeo coherente CC/PB y reporte explícito de `skipped`.
+  5. `BUG-015`: Reloj hardware `JMCK` (`clockSource = 'native-hardware'`) en `64/128/256/512 smp` con **`0` overruns SPSC** y gate de WS `JMCP`.
+  6. `BUG-009` + contrato `3.5.4.2`: Per-Monitor DPI v2, `IPlugViewContentScaleSupport`, `AdjustWindowRectExForDpi`, `WM_DPICHANGED`, `WM_SIZING`, `inResize` y diferenciación `3.5.4.2`.
+- **Validación física comercial (`Superior Drummer 3`, `EZdrummer 3`, `EZbass`, `MANTRA`, `Roland SRX PIANO 1`, `SWAM` + `UMC1820` + `SMK25`):** `BLOCKED` en VM/CI; pendiente en PC físico del propietario con el instalador privado **`3.5.4.2`**.
+

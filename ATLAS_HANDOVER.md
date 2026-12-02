@@ -15,9 +15,14 @@
   - `0376b7c` — Checkpoint 4: Electron `--autoplay-policy=no-user-gesture-required`, persistencia total en `desktopU1.mjs`, corrección mono-estéreo en `StudioAudioEngine.ts`, eliminación de cola 3x/512 en `midiLiveService.ts`, UI autoritativa en `NativeSignalDevicesPanel.tsx` / `SystemWorkspace.tsx`, monitoreo inmediato de VSTi en `App.tsx` / `SignalHostPanel.tsx` y menú flotante React Portal en `MixerPanel.tsx`.
   - `c8470ea` — Checkpoint 5–6: Suite de regresión integral (`tests/unified-core-reconstruction.test.mjs`), documentación (`ATLAS_REGRESSION_MATRIX.md`, `ATLAS_QA_REPORT.md`, `ATLAS_HARDWARE_VALIDATION.md`, `ATLAS_HANDOVER.md`, `CHANGELOG.md`) y habilitación de `refactor/**` en CI.
   - `031af7c` — Fix de estabilidad PowerShell 5.1 en `Instalar_ATLAS.ps1` (`Run-Logged` con `ProcessStartInfo` evitando `ExitCode = $null`).
-- **CI Windows x64 Verificado (privado de ingeniería, NO producción):** Run [`46774978999`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46774978999) (`PASS`, 27/27 pasos, 10m 34s) sobre `031af7c`:
-  - Artefacto candidato: `atlas-3.5.4.1-candidate-setup-46774978999` (684,198,073 bytes, ZIP SHA-256 `ea7fa701a2fea21df89220406c9c3de118b163b14f775ff4cda811d0e837b86f`, Payload SHA-256 `5f53eece71d79619f8bb2a9d02c99aa623fdb9e535fd5cfc67b93977297787f2`).
-  - Artefacto evidencia: `atlas-3.5.4.1-ci-evidence-46774978999` (13,160,275 bytes, ZIP SHA-256 `022fdb844e6a715ce411b12061a87d03b0821cf456e179123690edf177f95182`).
+  - `7423c5d` — Registro documental de CI Run `46774978999` (`3.5.4.1`, 27/27 verde).
+- **Tag de respaldo previo a la recuperación crítica (`BUG-008`..`BUG-017`):** `backup/pre-unified-core-recovery` → `7423c5d` (preserva candidato `3.5.4.1` con monitoreo vocal ASIO aprobado).
+- **Commits de recuperación crítica (`3.5.4.2`):**
+  - `0132285` — Nativo C++17: reloj `JMCK`, tap `JMCI`, grabación dúplex `start_record`/`stop_record`, SPSC puro, rescate aux multi-out y `host_gui_win32.cpp` Per-Monitor DPI v2 (`BUG-008/009/012/013/014/015`).
+  - `75e0118` — Servidor: propiedad única de dispositivo, reloj `JMCK`, cadena multi-FX `JMCI`, pre-master unitario, hidratación VSTi, máquina de estados coherente y monitoreo 16 slots (`BUG-008/010/011/012/013/014/015/016/017`).
+  - `95f337c` — UI/Cliente: armado 0-based + `bufferFrames`, slots `0..15`, tap FX ASIO, desacople pista MIDI vs cámara armada y `SIGNAL TRACE` por etapa.
+  - Siguiente commit: `tests/unified-core-recovery.test.mjs`, diferenciación de instalador **`3.5.4.2`**, actualización documental completa y CI Windows x64 consolidado.
+- **CI Windows x64 Previo (`3.5.4.1`, preservado):** Run [`46774978999`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46774978999) (`PASS`, 27/27 pasos) sobre `031af7c`.
 
 ## 2. Arquitectura Unificada Resultante
 

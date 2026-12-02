@@ -286,40 +286,56 @@ export function createAtlasDeviceManager(opts = {}) {
 
   function connectPcmBridge(port) {
     disconnectPcmBridge();
-    if (!port || port <= 0) return;
-    const sock = net.createConnection({ host: '127.0.0.1', port });
-    sock.setNoDelay(true);
-    pcmSocket = sock;
-    const rxState = { buf: Buffer.alloc(0) };
-
-    sock.on('connect', () => {
-      if (pcmSocket !== sock) return;
-      pcmBridgeConnected = true;
-      logEvent('pcm_bridge_connected', { port });
-      if (liveEngineRef) {
-        if (liveEngineRef.setNativeOutputActive) liveEngineRef.setNativeOutputActive(true);
-        detachLiveSink = liveEngineRef.addOutputSink((pcmBuf, meta) => {
-          pushMasterPcm(pcmBuf, meta?.frames || (pcmBuf.length / 8));
-        });
-      }
-    });
-    sock.on('data', (chunk) => {
-      if (pcmSocket !== sock) return;
-      handleIncomingTcpBinary(rxState, chunk);
-    });
-    sock.on('error', (err) => {
-      logEvent('pcm_bridge_error', { message: err.message });
-    });
-    sock.on('close', () => {
-      if (pcmSocket === sock) {
-        pcmBridgeConnected = false;
-        pcmSocket = null;
-        if (detachLiveSink) {
-          try { detachLiveSink(); } catch { /* ignore */ }
-          detachLiveSink = null;
+    if (!port || port <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(t);
+          resolve(ok);
         }
-        if (liveEngineRef?.setNativeOutputActive) liveEngineRef.setNativeOutputActive(false);
-      }
+      };
+      const t = setTimeout(() => done(false), 500);
+      t.unref?.();
+
+      const sock = net.createConnection({ host: '127.0.0.1', port });
+      sock.setNoDelay(true);
+      pcmSocket = sock;
+      const rxState = { buf: Buffer.alloc(0) };
+
+      sock.on('connect', () => {
+        if (pcmSocket !== sock) return done(false);
+        pcmBridgeConnected = true;
+        logEvent('pcm_bridge_connected', { port });
+        if (liveEngineRef) {
+          if (liveEngineRef.setNativeOutputActive) liveEngineRef.setNativeOutputActive(true);
+          detachLiveSink = liveEngineRef.addOutputSink((pcmBuf, meta) => {
+            pushMasterPcm(pcmBuf, meta?.frames || (pcmBuf.length / 8));
+          });
+        }
+        done(true);
+      });
+      sock.on('data', (chunk) => {
+        if (pcmSocket !== sock) return;
+        handleIncomingTcpBinary(rxState, chunk);
+      });
+      sock.on('error', (err) => {
+        logEvent('pcm_bridge_error', { message: err.message });
+        done(false);
+      });
+      sock.on('close', () => {
+        if (pcmSocket === sock) {
+          pcmBridgeConnected = false;
+          pcmSocket = null;
+          if (detachLiveSink) {
+            try { detachLiveSink(); } catch { /* ignore */ }
+            detachLiveSink = null;
+          }
+          if (liveEngineRef?.setNativeOutputActive) liveEngineRef.setNativeOutputActive(false);
+        }
+        done(false);
+      });
     });
   }
 
@@ -627,7 +643,7 @@ export function createAtlasDeviceManager(opts = {}) {
       if (inputTapConfig.enabled) {
         sendCommand({ cmd: 'set_input_tap', ...inputTapConfig });
       }
-      if (pcmPort > 0) connectPcmBridge(pcmPort);
+      if (pcmPort > 0) await connectPcmBridge(pcmPort);
 
       // Sync SIGNAL LIVE engine to exact effective sample rate & buffer size
       if (liveEngineRef?.startRealtimeOutput) {
@@ -641,7 +657,7 @@ export function createAtlasDeviceManager(opts = {}) {
 
       statusPollTimer = setInterval(() => {
         if (proc && proc.exitCode === null) sendCommand({ cmd: 'status' });
-      }, 500);
+      }, 250);
       statusPollTimer.unref?.();
 
       logEvent('configured_native', {
@@ -946,9 +962,14 @@ export function createAtlasDeviceManager(opts = {}) {
     }
   }
 
+  async function close() {
+    await stopNativeDuplex();
+    transitionState('closed', null);
+  }
+
   return {
     configure,
-    close: stopNativeDuplex,
+    close,
     getStatus,
     startDuplexRecording,
     stopDuplexRecording,

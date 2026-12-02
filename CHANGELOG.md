@@ -1,6 +1,17 @@
 # Changelog — JMC Studio ATLAS
 
-## [3.5.4 + UNIFIED CORE] — Reconstrucción Estructural de Audio, Monitoreo, VST3/VSTi y Consola (rama `refactor/atlas-unified-core`)
+## [3.5.4 / Instalador 3.5.4.2] — UNIFIED CORE · Recuperación Crítica de Integración (rama `refactor/atlas-unified-core`)
+### Corregido e Integrado (`BUG-008` – `BUG-017`)
+- **BUG-008 (Propiedad única ASIO en REC/STOP):** `signal-core-api.mjs` y `AtlasDeviceManager` reutilizan la sesión dúplex abierta (`start_record`/`stop_record`, `viaDuplex: true`) sin lanzar un segundo proceso `jmc-signal-engine record` ni reabrir el driver; `App.tsx` convierte canales 1-based → 0-based una sola vez y pasa el `bufferFrames` efectivo.
+- **BUG-009 (Host gráfico Win32 VST3 HiDPI):** `native/vst3/host/host_gui_win32.cpp` implementa Per-Monitor DPI v2, `IPlugViewContentScaleSupport` (pre y post `attached()`), `AdjustWindowRectExForDpi`, `WM_DPICHANGED`, `WM_SIZING` (`checkSizeConstraint`) y guardia `inResize`.
+- **BUG-010 / BUG-011 / BUG-014 (VSTi, MIDI y Multi-Out):** hidratación canónica de `vstiInstanceId` + `stateBase64` + `params` en `signal-live-engine.mjs`; rescate automático de buses auxiliares con señal en `host_core.h`; desacople entre pista MIDI seleccionada y cámara armada; remapeo coherente de CC/PitchBend y reporte explícito de pistas `skipped`.
+- **BUG-012 (MANTRA / VST3 FX sobre micrófono ASIO):** derivación binaria `JMCI` directa desde `AsioDuplex` (`set_input_tap`) hacia cadenas ordenadas multi-insert VST3 FX en `signal-live-engine.mjs` con bypass `extFxBypass` en el slot seco (cero captura WebAudio y cero doble señal dry/wet).
+- **BUG-013 (Coherencia de estados):** máquina de estados determinista en `AtlasDeviceManager` + manejo diferenciado de selectores ASIO (`kResetRequest`/`kBufferSizeChange`/`kResyncRequest`/`kLatenciesChanged`) + invalidación atómica de puente PCM y `nativeOutputActive` al cerrar/desconectar.
+- **BUG-015 (Reloj Hardware `JMCK` y SPSC puro):** el callback nativo emite pulsos `JMCK` que gobiernan `signal-live-engine.mjs` (`clockSource: 'native-hardware'`), eliminación de lectura del productor sobre el anillo SPSC y gate de `JMCP` en `signal-live-ws.mjs` durante modo nativo.
+- **BUG-016 / BUG-017 (Master único y 16 slots):** ganancia Master aplicada una sola vez en `duplex_dsp.h` (pre-master unitario desde Node) y sincronización determinista de hasta 16 entradas simultáneas (`POST /api/audio/device/monitors`).
+- **Instalador diferenciado `3.5.4.2`:** `JMC_Studio_ATLAS_3.5.4.2_Setup.exe` claramente diferenciado del candidato previo `3.5.4.1` (respaldado en `backup/pre-unified-core-recovery`).
+
+## [3.5.4 + UNIFIED CORE / Instalador 3.5.4.1] — Reconstrucción Estructural de Audio, Monitoreo, VST3/VSTi y Consola (rama `refactor/atlas-unified-core`)
 ### Reconstruido / Añadido
 - **Motor Nativo Full-Duplex C++17 (`jmc-signal-engine duplex`)**: `AsioDuplex` y `WasapiDuplex` bidireccionales con un único callback real-time, cero asignaciones en heap, procesamiento in-callback (`RealtimeMonitorMixer`: EQ 3 bandas RBJ, compresor soft-knee, reverb Schroeder, pan law de potencia constante Mono→Estéreo, Mute/Solo estrictos), grabación simultánea en WAV mono real y sonda `LoopbackCalibrator` (`BUG-002`, `BUG-003`).
 - **Autoridad Única de Dispositivos (`server/atlas-device-manager.mjs`)**: persistencia `device-config.json`, apertura/reconfiguración/cierre seguro de hardware, reporte veraz de solicitado vs abierto, puente TCP local `JMCP` VSTi→ASIO, calibración loopback, exportación de informe técnico (`/api/audio/diagnostics/export`) y cero fallback silencioso (`BUG-001`).
