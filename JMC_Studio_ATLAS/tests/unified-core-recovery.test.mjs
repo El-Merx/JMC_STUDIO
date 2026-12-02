@@ -510,6 +510,6 @@ test('BUG-009, BUG-015 WS Gate & Installer 3.5.4.3 structural contract verificat
   assert.ok(appTsx.includes('syncNativeInputTaps'), 'BUG-012: App.tsx must route ASIO mic taps to VST3 FX chains');
 
   const setupGo = fs.readFileSync(path.join(repoRoot, 'constructor_setup', 'main.go'), 'utf8');
-  assert.ok(setupGo.includes('const installerVersion = "4.0.0"'), 'App version must be 4.0.0');
-  assert.ok(setupGo.includes('const hotfixVersion = "4.0.0"'), 'Installer version must be 4.0.0');
+  assert.ok(setupGo.includes('const installerVersion = "4.1.0"'), 'App version must be 4.1.0');
+  assert.ok(setupGo.includes('const hotfixVersion = "4.1.0"'), 'Installer version must be 4.1.0');
 });

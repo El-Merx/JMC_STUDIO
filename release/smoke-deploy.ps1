@@ -1,7 +1,7 @@
 # Executes only on disposable Windows runner; never on the user's machine.
 $ErrorActionPreference='Stop';if($env:GITHUB_ACTIONS -ne 'true'){throw 'CI disposable runner only'}
 $root=Split-Path -Parent $PSScriptRoot
-$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_4.0.0_Setup.exe'
+$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_4.1.0_Setup.exe'
 $base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas'
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
 $defaultTarget=Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
@@ -24,8 +24,8 @@ function StartSmoke([string]$target){
  if(!(Test-Path (Join-Path $target 'native\bin\jmc-audio-engine.exe'))){throw 'jmc-audio-engine.exe missing in installed target'}
  if(!(Test-Path (Join-Path $target 'Diagnostico_ATLAS.cmd'))){throw 'Diagnostico_ATLAS.cmd missing in installed target'}
  try{
-  $ok=$false;for($i=0;$i -lt 120;$i++){Start-Sleep -Milliseconds 500;$proc.Refresh();if($proc.HasExited){throw "Electron exited $($proc.ExitCode)"};try{$s=Invoke-RestMethod -Uri 'http://127.0.0.1:3011/api/desktop/status' -TimeoutSec 2;if($s.version -eq '4.0.0' -and $s.commit -eq $env:GITHUB_SHA){$ok=$true;break}}catch{}}
-  if(!$ok){throw 'Bundled server did not start with 4.0.0'}
+  $ok=$false;for($i=0;$i -lt 120;$i++){Start-Sleep -Milliseconds 500;$proc.Refresh();if($proc.HasExited){throw "Electron exited $($proc.ExitCode)"};try{$s=Invoke-RestMethod -Uri 'http://127.0.0.1:3011/api/desktop/status' -TimeoutSec 2;if($s.version -eq '4.1.0' -and $s.commit -eq $env:GITHUB_SHA){$ok=$true;break}}catch{}}
+  if(!$ok){throw 'Bundled server did not start with 4.1.0'}
   $page=Invoke-WebRequest -Uri 'http://127.0.0.1:3011/' -UseBasicParsing;if($page.StatusCode -ne 0 -and ($page.StatusCode -ne 200 -or $page.Content -notmatch '4\.0\.0')){throw 'Unexpected dist html'}
   Start-Sleep -Seconds 18;$proc.Refresh();if($proc.HasExited -or !$proc.MainWindowHandle){throw 'Window not opened'}
   Write-Host "Electron startup / server status OK; version $($s.version) commit $($s.commit) from $target"

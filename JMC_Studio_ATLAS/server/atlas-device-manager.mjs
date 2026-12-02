@@ -699,9 +699,17 @@ export function createAtlasDeviceManager(opts = {}) {
           });
           if (!openRes?.ok) {
             deviceSession.owner = 'none';
+            deviceSession.ownerPid = 0;
             deviceSession.driverOpened = false;
+            deviceSession.callbackRunning = false;
             deviceSession.graphReady = false;
+            activeInfo.running = false;
+            activeInfo.openedDevice = '';
+            activeInfo.openedOutputDevice = '';
+            activeInfo.effectiveSampleRate = 0;
+            activeInfo.effectiveBuffer = 0;
             liveEngineRef?.setUnifiedEngineActive?.(false);
+            liveEngineRef?.setNativeOutputActive?.(false);
             transitionState('driver_error', openRes?.error || `Error abriendo ${reqBackend}`);
             return { ok: false, unified: true, error: openRes?.error || `No se pudo abrir ${reqBackend}`, status: getStatus() };
           }
