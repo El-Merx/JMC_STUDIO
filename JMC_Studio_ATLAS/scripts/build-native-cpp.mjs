@@ -38,11 +38,16 @@ for (const comp of ['vst3', 'signal', 'engine']) {
       `-DJMC_OUT=${path.join(nativeDir, 'bin-win')}`);
   } else if (isWin) {
     if (comp === 'engine') {
-      // ATLAS 4.0 Phase 10: Compile unified audio engine + VST3 scanner with MSVC x64 (Visual Studio 17 2022)
-      const gen = process.env.JMC_ENGINE_GENERATOR || 'Visual Studio 17 2022';
-      cfg.push('-G', gen);
-      if (gen.includes('Visual Studio')) cfg.push('-A', 'x64');
-      else cfg.push('-DCMAKE_BUILD_TYPE=Release');
+      // ATLAS 4.0 Phase 10: Compile unified audio engine + VST3 scanner with MSVC x64
+      // Let CMake auto-detect the installed Visual Studio MSVC x64 instance (VS 2022/2025/2026)
+      const gen = process.env.JMC_ENGINE_GENERATOR || '';
+      if (gen) {
+        cfg.push('-G', gen);
+        if (gen.includes('Visual Studio')) cfg.push('-A', 'x64');
+        else cfg.push('-DCMAKE_BUILD_TYPE=Release');
+      } else {
+        cfg.push('-A', 'x64');
+      }
     } else {
       cfg.push('-DCMAKE_BUILD_TYPE=Release', '-G', process.env.JMC_CMAKE_GENERATOR || 'MinGW Makefiles');
     }
