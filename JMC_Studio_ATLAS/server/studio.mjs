@@ -25,7 +25,7 @@ import { cleanAtlasJobs, createAtlasJobDirectory } from './atlas-jobs.mjs';
 import { selectStemHardwarePolicy } from './model-manager.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url)), root=path.resolve(here,'../dist');
-let appVersion='3.5.4';try{appVersion=JSON.parse(fs.readFileSync(path.resolve(here,'../version.json'),'utf8')).version||appVersion;}catch{}
+let appVersion='4.0.0';try{appVersion=JSON.parse(fs.readFileSync(path.resolve(here,'../version.json'),'utf8')).version||appVersion;}catch{}
 const windows=process.platform==='win32';
 const cache=path.resolve(process.env.JMC_STEMS_DIR || path.join(process.env.LOCALAPPDATA || homedir(),'JMCStudio','stems-2')); 
 const jobsRoot=path.join(cache,'atlas-jobs-v1');
@@ -205,7 +205,25 @@ async function handle(req,res){
  if(url.pathname==='/api/desktop/shutdown' && req.method==='POST'){
   if(!tokenMatches(req.headers['x-jmc-desktop-token'],process.env.JMC_DESKTOP_TOKEN))return json(res,403,{message:'No autorizado.'});
   if(active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy)return json(res,409,{message:'Hay un proceso musical o render activo.'});
-  json(res,200,{ok:true});server.close();void Promise.allSettled([storageApi.close(),signalApi.close(),deviceManager.close(),vstApi.shutdown(),liveApi.shutdown()]);setTimeout(()=>process.exit(0),300).unref();return;
+  const shutdownTimeoutMs=2200;
+  let timedOut=false;
+  const tasks=[
+   {name:'nativeRender',p:Promise.resolve().then(()=>nativeRender.close())},
+   {name:'deviceManager',p:Promise.resolve().then(()=>deviceManager.close())},
+   {name:'signalApi',p:Promise.resolve().then(()=>signalApi.close())},
+   {name:'vstApi',p:Promise.resolve().then(()=>vstApi.shutdown())},
+   {name:'liveApi',p:Promise.resolve().then(()=>liveApi.shutdown())},
+   {name:'storageApi',p:Promise.resolve().then(()=>storageApi.close())},
+  ];
+  const settled=await Promise.race([
+   Promise.allSettled(tasks.map(t=>t.p)),
+   new Promise(r=>setTimeout(()=>{timedOut=true;r(null);},shutdownTimeoutMs)),
+  ]);
+  const summary=Array.isArray(settled)?tasks.map((t,i)=>({name:t.name,status:settled[i]?.status||'unknown'})):[];
+  json(res,200,{ok:true,clean:!timedOut,timedOut,summary});
+  server.close(()=>process.exit(0));
+  setTimeout(()=>process.exit(0),500).unref();
+  return;
  }
  if(url.pathname.startsWith('/api/audio/')){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});

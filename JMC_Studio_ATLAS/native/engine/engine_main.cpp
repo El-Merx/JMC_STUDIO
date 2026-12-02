@@ -1,13 +1,18 @@
 /**
- * JMC Studio ATLAS — Unified Native Audio Engine (`jmc-audio-engine`).
+ * JMC Studio ATLAS 4.0 — Unified Native Audio Engine (`jmc-audio-engine`).
  *
- * Fase 3 TO-BE Architecture:
- *  - Owns the entire realtime audio path: Audio Driver -> AudioGraphEngine -> Vst3UnifiedInstance
- *    -> Gain/Pan/Mute/Solo -> PDC -> Master -> SPSC Multitrack DRY Capture -> Offline WAV Bounce.
+ * TO-BE Architecture:
+ *  - Real physical ASIO (priority) and WASAPI Exclusive/Shared full-duplex drivers (`win_audio_driver.cpp`)
+ *    invoking `AudioGraphEngine::processAudioCallback` directly from hardware callbacks.
+ *  - Real WinMM MIDI input (`PhysicalMidiInputManager`) routing directly to armed/monitored Instrument tracks.
+ *  - Single-instance Steinberg VST3 SDK 3.8.1 (MIT) host (`Vst3UnifiedInstance`) with multi-out & tresult validation.
+ *  - Persistent Group Buses (`EngineBus`), real WAV clip loader, separated formal clocks, SPSC DRY capture,
+ *    and isolated Offline WAV bounce.
  *  - ZERO PCM samples ever cross into Node.js (no JMCP/JMCI TCP bridge).
- *  - JSON line control plane on stdin/stdout + 30 Hz telemetry stream (`absSamplePos`, meters, xruns).
+ *  - JSON line control plane on stdin/stdout + 30 Hz telemetry stream.
  */
 #include "audio_graph.h"
+#include "win_audio_driver.h"
 #include "../vst3/common/json_min.h"
 
 #include <atomic>
@@ -48,23 +53,55 @@ static std::string jsonEsc(const std::string& s) {
     return out;
 }
 
-static std::string serializeTelemetry(const EngineTelemetrySnapshot& s, const std::string& type) {
+struct DriverRuntimeStatus {
+    std::string effectiveBackend = "none";
+    std::string driverName;
+    bool isPhysical = false;
+    bool disconnected = false;
+    int32_t inputChannels = 0;
+    int32_t outputChannels = 0;
+    uint64_t deviceXruns = 0;
+    int32_t midiPortsOpen = 0;
+};
+
+static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
+                                      const DriverRuntimeStatus& drv,
+                                      const std::string& type) {
     std::ostringstream os;
     os << "{\"type\":\"" << type << "\""
+       << ",\"effectiveBackend\":\"" << jsonEsc(drv.effectiveBackend) << "\""
+       << ",\"driverName\":\"" << jsonEsc(drv.driverName) << "\""
+       << ",\"isPhysical\":" << (drv.isPhysical ? "true" : "false")
+       << ",\"disconnected\":" << (drv.disconnected ? "true" : "false")
+       << ",\"inputChannels\":" << drv.inputChannels
+       << ",\"outputChannels\":" << drv.outputChannels
+       << ",\"midiPortsOpen\":" << drv.midiPortsOpen
        << ",\"absSamplePos\":" << s.absSamplePos
+       << ",\"deviceSamplePos\":" << s.deviceSamplePos
+       << ",\"projectSamplePos\":" << s.projectSamplePos
+       << ",\"transportAnchorSample\":" << s.transportAnchorSample
+       << ",\"audibleSamplePos\":" << s.audibleSamplePos
+       << ",\"clockEpoch\":" << s.clockEpoch
        << ",\"sampleRate\":" << s.sampleRate
        << ",\"blockSize\":" << s.blockSize
+       << ",\"inputLatencySamples\":" << s.inputLatencySamples
+       << ",\"outputLatencySamples\":" << s.outputLatencySamples
        << ",\"projectTimeSec\":" << s.projectTimeSec
        << ",\"tempo\":" << s.tempo
+       << ",\"timeSigNum\":" << s.timeSigNum
+       << ",\"timeSigDen\":" << s.timeSigDen
        << ",\"playing\":" << (s.playing ? "true" : "false")
        << ",\"recording\":" << (s.recording ? "true" : "false")
+       << ",\"loopEnabled\":" << (s.loopEnabled ? "true" : "false")
+       << ",\"loopStartSample\":" << s.loopStartSample
+       << ",\"loopEndSample\":" << s.loopEndSample
        << ",\"recStartSamplePos\":" << s.recStartSamplePos
        << ",\"compensatedLatencySamples\":" << s.compensatedLatencySamples
        << ",\"maxGraphLatencySamples\":" << s.maxGraphLatencySamples
        << ",\"masterPeakL\":" << s.masterPeakL
        << ",\"masterPeakR\":" << s.masterPeakR
        << ",\"callbacksProcessed\":" << s.callbacksProcessed
-       << ",\"xruns\":" << s.xruns
+       << ",\"xruns\":" << (s.xruns + drv.deviceXruns)
        << ",\"overruns\":" << s.ringOverruns
        << ",\"lastBlockMs\":" << s.lastBlockMs
        << ",\"p99BlockMs\":" << s.p99BlockMs
@@ -79,6 +116,9 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s, const st
         const auto& t = s.tracks[i];
         if (i > 0) os << ",";
         os << "{\"trackId\":" << t.trackId
+           << ",\"outputBusId\":\"" << jsonEsc(t.outputBusId) << "\""
+           << ",\"prePeakL\":" << t.prePeakL
+           << ",\"prePeakR\":" << t.prePeakR
            << ",\"peakL\":" << t.peakL
            << ",\"peakR\":" << t.peakR
            << ",\"rms\":" << t.rms
@@ -87,7 +127,29 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s, const st
            << ",\"recArmed\":" << (t.recArmed ? "true" : "false")
            << ",\"monitorEnabled\":" << (t.monitorEnabled ? "true" : "false")
            << ",\"muted\":" << (t.muted ? "true" : "false")
-           << ",\"solo\":" << (t.solo ? "true" : "false") << "}";
+           << ",\"solo\":" << (t.solo ? "true" : "false")
+           << ",\"invalidInput\":" << (t.invalidInput ? "true" : "false")
+           << ",\"vstDiag\":{\"blocksRequested\":" << t.vstDiag.blocksRequested
+           << ",\"blocksSucceeded\":" << t.vstDiag.blocksSucceeded
+           << ",\"blocksFailed\":" << t.vstDiag.blocksFailed
+           << ",\"lastProcessResult\":" << t.vstDiag.lastProcessResult
+           << ",\"eventsSubmitted\":" << t.vstDiag.eventsSubmitted
+           << ",\"eventsProcessed\":" << t.vstDiag.eventsProcessed
+           << ",\"audioProduced\":" << (t.vstDiag.audioProduced ? "true" : "false") << "}}";
+    }
+    os << "],\"buses\":[";
+    for (size_t i = 0; i < s.buses.size(); ++i) {
+        const auto& b = s.buses[i];
+        if (i > 0) os << ",";
+        os << "{\"busId\":\"" << jsonEsc(b.busId) << "\""
+           << ",\"name\":\"" << jsonEsc(b.name) << "\""
+           << ",\"outputBusId\":\"" << jsonEsc(b.outputBusId) << "\""
+           << ",\"peakL\":" << b.peakL
+           << ",\"peakR\":" << b.peakR
+           << ",\"rms\":" << b.rms
+           << ",\"latencySamples\":" << b.latencySamples
+           << ",\"muted\":" << (b.muted ? "true" : "false")
+           << ",\"solo\":" << (b.solo ? "true" : "false") << "}";
     }
     os << "]}";
     return os.str();
@@ -96,10 +158,10 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s, const st
 // ==================== RT AUDIO DRIVER HOST ====================
 
 struct SyntheticSignalConfig {
-    std::atomic<int32_t> injectCh{-1}; // -1 = none, 0..7 = inject sine into this physical channel
+    std::atomic<int32_t> injectCh{-1};
     std::atomic<float> injectFreqHz{1000.0f};
     std::atomic<float> injectAmp{0.5f};
-    std::atomic<bool> loopbackWire{false}; // wire hwOut[0] -> hwIn[0] through loopbackDelaySamples
+    std::atomic<bool> loopbackWire{false};
     std::atomic<int32_t> loopbackDelaySamples{256};
 };
 
@@ -108,39 +170,117 @@ public:
     explicit UnifiedDriverRunner(AudioGraphEngine& graph) : graph_(graph) {}
     ~UnifiedDriverRunner() { stop(); }
 
-    bool start(const std::string& backend, double sampleRate, int32_t blockSize, int32_t numInCh, std::string& errOut) {
+    bool start(const PhysicalDriverConfig& cfg, int32_t synthNumInCh, PhysicalDriverInfo& outInfo, std::string& errOut) {
         stop();
-        if (backend != "synthetic" && backend != "loopback") {
-#if !defined(_WIN32)
-            errOut = "Backend " + backend + " requiere Windows (ASIO/WASAPI). Usa 'synthetic' o 'loopback' en Linux.";
-            return false;
-#endif
+
+        // STRICT SEPARATION: Physical backends NEVER fall back to synthetic!
+        if (cfg.backend == "asio" || cfg.backend == "wasapi-exclusive" || cfg.backend == "wasapi-shared") {
+            auto drv = createPhysicalAudioDriver(cfg.backend, errOut);
+            if (!drv) return false;
+            if (!drv->open(cfg, outInfo, errOut)) return false;
+
+            graph_.configureAudioFormat(outInfo.effectiveSampleRate, outInfo.effectiveBufferSize);
+            graph_.setHardwareLatencies(outInfo.inputLatencySamples, outInfo.outputLatencySamples);
+
+            uint64_t lastEpoch = drv->clockEpoch();
+            auto cb = [this, lastEpoch](const float* const* hwIn,
+                                        int32_t numIn,
+                                        float* const* hwOut,
+                                        int32_t numOut,
+                                        int32_t numFrames,
+                                        uint64_t hwEpoch) mutable {
+                if (hwEpoch != lastEpoch) {
+                    lastEpoch = hwEpoch;
+                    graph_.bumpClockEpoch();
+                }
+                graph_.processAudioCallback(hwIn, numIn, hwOut, numOut, numFrames);
+            };
+
+            if (!drv->start(std::move(cb), errOut)) {
+                drv->stop();
+                return false;
+            }
+            physDriver_ = std::move(drv);
+            backend_ = cfg.backend;
+            driverName_ = outInfo.driverName;
+            isPhysical_ = true;
+            sampleRate_ = outInfo.effectiveSampleRate;
+            blockSize_ = outInfo.effectiveBufferSize;
+            numInCh_ = outInfo.inputChannels;
+            numOutCh_ = outInfo.outputChannels;
+            running_.store(true, std::memory_order_release);
+            return true;
         }
-        backend_ = backend;
-        sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
-        blockSize_ = std::max<int32_t>(32, std::min<int32_t>(4096, blockSize));
-        numInCh_ = std::max<int32_t>(2, std::min<int32_t>(18, numInCh));
+
+        if (cfg.backend != "synthetic" && cfg.backend != "loopback") {
+            errOut = "Backend no soportado: " + cfg.backend + ". Usa asio, wasapi-exclusive, wasapi-shared, synthetic o loopback.";
+            return false;
+        }
+
+        // Dev/CI synthetic/loopback test backend (explicitly flagged isPhysical = false)
+        backend_ = cfg.backend;
+        driverName_ = (cfg.backend == "loopback") ? "ATLAS CI Loopback Harness" : "ATLAS CI Synthetic Harness";
+        isPhysical_ = false;
+        sampleRate_ = cfg.sampleRate > 0.0 ? cfg.sampleRate : 48000.0;
+        blockSize_ = std::max<int32_t>(32, std::min<int32_t>(4096, cfg.bufferSize));
+        numInCh_ = std::max<int32_t>(2, std::min<int32_t>(18, synthNumInCh));
+        numOutCh_ = 2;
+
+        outInfo = {};
+        outInfo.backend = backend_;
+        outInfo.driverName = driverName_;
+        outInfo.isPhysical = false;
+        outInfo.effectiveSampleRate = sampleRate_;
+        outInfo.effectiveBufferSize = blockSize_;
+        outInfo.inputChannels = numInCh_;
+        outInfo.outputChannels = numOutCh_;
 
         graph_.configureAudioFormat(sampleRate_, blockSize_);
+        graph_.setHardwareLatencies(0, 0);
         stopFlag_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
 
-        driverThread_ = std::thread([this]() { runLoop(); });
+        driverThread_ = std::thread([this]() { runSyntheticLoop(); });
         return true;
     }
 
     void stop() {
-        if (!running_.load(std::memory_order_acquire) && !driverThread_.joinable()) return;
-        stopFlag_.store(true, std::memory_order_release);
-        if (driverThread_.joinable()) driverThread_.join();
-        running_.store(false, std::memory_order_release);
+        if (physDriver_) {
+            physDriver_->stop();
+            physDriver_.reset();
+        }
+        if (running_.load(std::memory_order_acquire) || driverThread_.joinable()) {
+            stopFlag_.store(true, std::memory_order_release);
+            if (driverThread_.joinable()) driverThread_.join();
+            running_.store(false, std::memory_order_release);
+        }
+        isPhysical_ = false;
+        backend_ = "none";
+        driverName_.clear();
     }
 
-    bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
+    bool isRunning() const noexcept {
+        if (physDriver_) return physDriver_->isRunning();
+        return running_.load(std::memory_order_acquire);
+    }
+
+    DriverRuntimeStatus status(int32_t midiPorts) const {
+        DriverRuntimeStatus st;
+        st.effectiveBackend = backend_;
+        st.driverName = driverName_;
+        st.isPhysical = isPhysical_;
+        st.disconnected = physDriver_ ? physDriver_->isDisconnected() : false;
+        st.inputChannels = numInCh_;
+        st.outputChannels = numOutCh_;
+        st.deviceXruns = physDriver_ ? physDriver_->deviceXruns() : 0;
+        st.midiPortsOpen = midiPorts;
+        return st;
+    }
+
     SyntheticSignalConfig& synthConfig() noexcept { return synthCfg_; }
 
 private:
-    void runLoop() {
+    void runSyntheticLoop() {
         RtAudioThreadGuard rtGuard;
         const int32_t n = blockSize_;
         const double sr = sampleRate_;
@@ -154,7 +294,6 @@ private:
         std::vector<float> outR(static_cast<size_t>(n), 0.0f);
         float* outPtrs[2] = {outL.data(), outR.data()};
 
-        // Circular loopback wire buffer (max 65536 samples)
         constexpr size_t kLbCap = 65536;
         constexpr size_t kLbMask = kLbCap - 1;
         std::vector<float> lbWire(kLbCap, 0.0f);
@@ -209,10 +348,14 @@ private:
 
     AudioGraphEngine& graph_;
     SyntheticSignalConfig synthCfg_;
-    std::string backend_ = "synthetic";
+    std::unique_ptr<IPhysicalAudioDriver> physDriver_;
+    std::string backend_ = "none";
+    std::string driverName_;
+    bool isPhysical_ = false;
     double sampleRate_ = 48000.0;
     int32_t blockSize_ = 256;
     int32_t numInCh_ = 8;
+    int32_t numOutCh_ = 2;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopFlag_{false};
     std::thread driverThread_;
@@ -243,7 +386,7 @@ static bool jBool(const JsonValue& obj, const std::string& key, bool def = false
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--version") {
-            emitJsonLine("{\"engine\":\"jmc-audio-engine\",\"version\":\"3.5.4-unified\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}");
+            emitJsonLine("{\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}");
             return 0;
         }
     }
@@ -259,6 +402,12 @@ int main(int argc, char** argv) {
         graph.pollUiUpdatesOnUiThread();
     });
 
+    PhysicalMidiInputManager midiManager;
+    std::string midiErr;
+    midiManager.startAll([&graph](const IncomingPhysicalMidi& m) {
+        graph.routePhysicalMidi(m.deviceId, m.event);
+    }, midiErr);
+
     UnifiedDriverRunner driver(graph);
     std::atomic<bool> telemetryStop{false};
     std::atomic<bool> telemetryEnabled{true};
@@ -268,12 +417,12 @@ int main(int argc, char** argv) {
         while (!telemetryStop.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(33));
             if (telemetryEnabled.load(std::memory_order_acquire) && driver.isRunning()) {
-                emitJsonLine(serializeTelemetry(graph.getTelemetry(), "telemetry"));
+                emitJsonLine(serializeTelemetry(graph.getTelemetry(), driver.status(midiManager.openPortCount()), "telemetry"));
             }
         }
     });
 
-    emitJsonLine("{\"type\":\"ready\",\"engine\":\"jmc-audio-engine\",\"protocol\":\"atlas-unified-v1\",\"ok\":true}");
+    emitJsonLine("{\"type\":\"ready\",\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"protocol\":\"atlas-unified-v2\",\"ok\":true}");
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -304,15 +453,63 @@ int main(int argc, char** argv) {
         if (cmd == "quit") {
             ack(true);
             break;
+        } else if (cmd == "list_devices") {
+            auto devRes = enumeratePhysicalDevices();
+            std::ostringstream os;
+            os << "\"audioDevices\":[";
+            for (size_t i = 0; i < devRes.audioDevices.size(); ++i) {
+                const auto& d = devRes.audioDevices[i];
+                if (i > 0) os << ",";
+                os << "{\"backend\":\"" << jsonEsc(d.backend) << "\""
+                   << ",\"id\":\"" << jsonEsc(d.id) << "\""
+                   << ",\"name\":\"" << jsonEsc(d.name) << "\""
+                   << ",\"flow\":\"" << jsonEsc(d.flow) << "\""
+                   << ",\"physical\":" << (d.physical ? "true" : "false")
+                   << ",\"fullDuplex\":" << (d.fullDuplex ? "true" : "false")
+                   << ",\"inputChannels\":" << d.inputChannels
+                   << ",\"outputChannels\":" << d.outputChannels
+                   << ",\"defaultSampleRate\":" << d.defaultSampleRate << "}";
+            }
+            os << "],\"midiDevices\":[";
+            for (size_t i = 0; i < devRes.midiDevices.size(); ++i) {
+                const auto& m = devRes.midiDevices[i];
+                if (i > 0) os << ",";
+                os << "{\"index\":" << m.index
+                   << ",\"id\":\"" << jsonEsc(m.id) << "\""
+                   << ",\"name\":\"" << jsonEsc(m.name) << "\""
+                   << ",\"direction\":\"" << jsonEsc(m.direction) << "\"}";
+            }
+            os << "]";
+            ack(true, os.str());
         } else if (cmd == "open_device") {
-            std::string backend = jStr(msg, "backend", "synthetic");
-            double sr = jNum(msg, "sampleRate", 48000.0);
-            int32_t bs = static_cast<int32_t>(jNum(msg, "blockSize", 256));
+            PhysicalDriverConfig cfg;
+            cfg.backend = jStr(msg, "backend", "synthetic");
+            cfg.inputDeviceId = jStr(msg, "inputDeviceId", jStr(msg, "deviceId", ""));
+            cfg.outputDeviceId = jStr(msg, "outputDeviceId", "");
+            cfg.sampleRate = jNum(msg, "sampleRate", 48000.0);
+            cfg.bufferSize = static_cast<int32_t>(jNum(msg, "blockSize", jNum(msg, "bufferSize", 256)));
+            cfg.outPairL = static_cast<int32_t>(jNum(msg, "outPairL", 0));
+            cfg.outPairR = static_cast<int32_t>(jNum(msg, "outPairR", 1));
             int32_t numIn = static_cast<int32_t>(jNum(msg, "inputChannels", 8));
+            PhysicalDriverInfo info{};
             std::string err;
-            bool ok = driver.start(backend, sr, bs, numIn, err);
-            ack(ok, ok ? ("\"backend\":\"" + jsonEsc(backend) + "\",\"sampleRate\":" + std::to_string(sr) + ",\"blockSize\":" + std::to_string(bs))
-                       : ("\"error\":\"" + jsonEsc(err) + "\""));
+            bool ok = driver.start(cfg, numIn, info, err);
+            if (ok) {
+                std::ostringstream os;
+                os << "\"backend\":\"" << jsonEsc(info.backend) << "\""
+                   << ",\"driverName\":\"" << jsonEsc(info.driverName) << "\""
+                   << ",\"isPhysical\":" << (info.isPhysical ? "true" : "false")
+                   << ",\"sampleRate\":" << info.effectiveSampleRate
+                   << ",\"blockSize\":" << info.effectiveBufferSize
+                   << ",\"inputChannels\":" << info.inputChannels
+                   << ",\"outputChannels\":" << info.outputChannels
+                   << ",\"inputLatencySamples\":" << info.inputLatencySamples
+                   << ",\"outputLatencySamples\":" << info.outputLatencySamples
+                   << ",\"discrepancyReason\":\"" << jsonEsc(info.discrepancyReason) << "\"";
+                ack(true, os.str());
+            } else {
+                ack(false, "\"error\":\"" + jsonEsc(err) + "\"");
+            }
         } else if (cmd == "close_device") {
             driver.stop();
             ack(true);
@@ -324,6 +521,10 @@ int main(int argc, char** argv) {
             p.input.stereo = jBool(msg, "stereo", false);
             p.input.chL = static_cast<int32_t>(jNum(msg, "chL", 0));
             p.input.chR = static_cast<int32_t>(jNum(msg, "chR", 1));
+            p.outputBusId = jStr(msg, "outputBusId", "");
+            p.midiInputDeviceId = jStr(msg, "midiInputDeviceId", "");
+            p.midiInputChannel = static_cast<int32_t>(jNum(msg, "midiInputChannel", -1));
+            p.vstOutputBusIndex = static_cast<int32_t>(jNum(msg, "vstOutputBusIndex", 0));
             p.recArmed = jBool(msg, "recArmed", false);
             p.monitorEnabled = jBool(msg, "monitorEnabled", false);
             p.muted = jBool(msg, "muted", false);
@@ -334,6 +535,32 @@ int main(int argc, char** argv) {
             ack(ok);
         } else if (cmd == "remove_track") {
             bool ok = graph.removeTrack(static_cast<int32_t>(jNum(msg, "trackId", 0)));
+            ack(ok);
+        } else if (cmd == "configure_bus") {
+            BusConfigPatch bp;
+            bp.busId = jStr(msg, "busId");
+            bp.name = jStr(msg, "name", bp.busId);
+            bp.outputBusId = jStr(msg, "outputBusId", "");
+            bp.muted = jBool(msg, "muted", false);
+            bp.solo = jBool(msg, "solo", false);
+            bp.gain = static_cast<float>(jNum(msg, "gain", 1.0));
+            bp.pan = static_cast<float>(jNum(msg, "pan", 0.0));
+            std::string err;
+            bool ok = graph.configureBus(bp, err);
+            ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "remove_bus") {
+            bool ok = graph.removeBus(jStr(msg, "busId"));
+            ack(ok);
+        } else if (cmd == "load_bus_plugin") {
+            std::string busId = jStr(msg, "busId");
+            int slot = static_cast<int>(jNum(msg, "slot", 0));
+            std::string path = jStr(msg, "path");
+            int classIdx = static_cast<int>(jNum(msg, "classIndex", 0));
+            std::string err;
+            bool ok = graph.loadBusInsert(busId, slot, path, classIdx, err);
+            ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "unload_bus_plugin") {
+            bool ok = graph.unloadBusInsert(jStr(msg, "busId"), static_cast<int>(jNum(msg, "slot", 0)));
             ack(ok);
         } else if (cmd == "load_plugin") {
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
@@ -372,6 +599,21 @@ int main(int argc, char** argv) {
             uint32_t pid = static_cast<uint32_t>(jNum(msg, "paramId", 0));
             double val = jNum(msg, "value", 0.0);
             ack(graph.setPluginParam(tid, isInst, slot, pid, val));
+        } else if (cmd == "capture_plugin_state") {
+            int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            bool isInst = jBool(msg, "isInstrument", false);
+            int slot = static_cast<int>(jNum(msg, "slot", 0));
+            std::string b64, err;
+            bool ok = graph.capturePluginStateBase64(tid, isInst, slot, b64, err);
+            ack(ok, ok ? ("\"stateBase64\":\"" + jsonEsc(b64) + "\"") : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "apply_plugin_state") {
+            int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            bool isInst = jBool(msg, "isInstrument", false);
+            int slot = static_cast<int>(jNum(msg, "slot", 0));
+            std::string b64 = jStr(msg, "stateBase64");
+            std::string err;
+            bool ok = graph.applyPluginStateBase64(tid, isInst, slot, b64, err);
+            ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "send_midi") {
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
             RtMidiEvent ev{};
@@ -385,8 +627,21 @@ int main(int argc, char** argv) {
             ev.value = static_cast<float>(jNum(msg, "value", 0.8));
             ev.sampleOffset = static_cast<int32_t>(jNum(msg, "sampleOffset", 0));
             ack(graph.enqueueLiveMidi(tid, ev));
+        } else if (cmd == "load_audio_clip") {
+            int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            std::string clipId = jStr(msg, "clipId", "");
+            std::string wavPath = jStr(msg, "wavPath", jStr(msg, "path", ""));
+            int64_t startSample = static_cast<int64_t>(jNum(msg, "startSample", 0));
+            int64_t trimStart = static_cast<int64_t>(jNum(msg, "trimStartSample", 0));
+            int64_t lengthSamples = static_cast<int64_t>(jNum(msg, "lengthSamples", 0));
+            float gain = static_cast<float>(jNum(msg, "gain", 1.0));
+            bool clearExisting = jBool(msg, "clearExisting", false);
+            std::string err;
+            bool ok = graph.addTrackAudioClipFromWav(tid, clipId, wavPath, startSample, trimStart, lengthSamples, gain, clearExisting, err);
+            ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "clear_audio_clips") {
+            ack(graph.clearTrackAudioClips(static_cast<int32_t>(jNum(msg, "trackId", 1))));
         } else if (cmd == "set_clip_impulse") {
-            // Helper command for sample-exact audio clip playback & T-03 overdub alignment verification
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
             int64_t startSample = static_cast<int64_t>(jNum(msg, "startSample", 0));
             int32_t lengthSamples = static_cast<int32_t>(jNum(msg, "lengthSamples", 4800));
@@ -430,6 +685,11 @@ int main(int argc, char** argv) {
         } else if (cmd == "transport_seek") {
             graph.seekSamples(static_cast<int64_t>(jNum(msg, "samplePos", 0)));
             ack(true);
+        } else if (cmd == "set_loop") {
+            graph.setLoopRange(jBool(msg, "enabled", false),
+                               static_cast<int64_t>(jNum(msg, "startSample", 0)),
+                               static_cast<int64_t>(jNum(msg, "endSample", 0)));
+            ack(true);
         } else if (cmd == "set_tempo") {
             graph.setTransportTempo(jNum(msg, "tempo", 120.0),
                                     static_cast<int32_t>(jNum(msg, "sigNum", 4)),
@@ -451,7 +711,8 @@ int main(int argc, char** argv) {
             bool ok = graph.startRecordingAt(targetPos, outDir, err);
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "stop_recording") {
-            auto files = graph.stopRecording();
+            std::vector<RecordedMidiEvent> midiEvents;
+            auto files = graph.stopRecording(&midiEvents);
             std::ostringstream os;
             os << "\"files\":[";
             for (size_t i = 0; i < files.size(); ++i) {
@@ -461,6 +722,17 @@ int main(int argc, char** argv) {
                    << ",\"framesWritten\":" << files[i].framesWritten
                    << ",\"framesTrimmed\":" << files[i].framesTrimmed
                    << ",\"overruns\":" << files[i].ringOverruns << "}";
+            }
+            os << "],\"midiEvents\":[";
+            for (size_t i = 0; i < midiEvents.size(); ++i) {
+                if (i > 0) os << ",";
+                const auto& me = midiEvents[i];
+                os << "{\"trackId\":" << me.trackId
+                   << ",\"projectSamplePos\":" << me.projectSamplePos
+                   << ",\"kind\":" << static_cast<int>(me.event.kind)
+                   << ",\"channel\":" << me.event.channel
+                   << ",\"data1\":" << me.event.data1
+                   << ",\"value\":" << me.event.value << "}";
             }
             os << "]";
             ack(true, os.str());
@@ -479,7 +751,7 @@ int main(int argc, char** argv) {
             telemetryEnabled.store(jBool(msg, "enabled", true), std::memory_order_release);
             ack(true);
         } else if (cmd == "status") {
-            emitJsonLine(serializeTelemetry(graph.getTelemetry(), "status"));
+            emitJsonLine(serializeTelemetry(graph.getTelemetry(), driver.status(midiManager.openPortCount()), "status"));
         } else {
             ack(false, "\"error\":\"Comando desconocido\"");
         }
@@ -487,6 +759,7 @@ int main(int argc, char** argv) {
 
     telemetryStop.store(true, std::memory_order_release);
     if (telemetryThread.joinable()) telemetryThread.join();
+    midiManager.stopAll();
     driver.stop();
     graph.stopRecording();
     uiThread.stop();

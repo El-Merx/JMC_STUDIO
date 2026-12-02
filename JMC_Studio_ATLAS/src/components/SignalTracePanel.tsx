@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react';
 import { Activity, Download, Radio, Volume2, Zap } from 'lucide-react';
 import { midiLiveService, type LiveServiceSnapshot } from '../audio/midiLiveService';
+import type { UnifiedEngineTelemetry } from '../audio/unifiedEngineClient';
 
 interface TraceRoute {
   trackId: number | string;
@@ -92,6 +93,8 @@ function dbLabel(lin: number): string {
 
 export function SignalTracePanel() {
   const [trace, setTrace] = useState<SignalTraceData | null>(null);
+  const [unifiedRunning, setUnifiedRunning] = useState(false);
+  const [unifiedTel, setUnifiedTel] = useState<UnifiedEngineTelemetry | null>(null);
   const [liveSnap, setLiveSnap] = useState<LiveServiceSnapshot>(midiLiveService.getSnapshot());
   const [notice, setNotice] = useState('');
 
@@ -100,8 +103,16 @@ export function SignalTracePanel() {
     let alive = true;
     const poll = async () => {
       try {
-        const r = await fetch('/api/live/trace', { headers: H });
-        if (r.ok && alive) setTrace(await r.json());
+        const [rLive, rUni] = await Promise.all([
+          fetch('/api/live/trace', { headers: H }),
+          fetch('/api/audio/unified/telemetry', { headers: H }),
+        ]);
+        if (rLive.ok && alive) setTrace(await rLive.json());
+        if (rUni.ok && alive) {
+          const u = await rUni.json();
+          setUnifiedRunning(Boolean(u?.running));
+          setUnifiedTel((u?.telemetry ?? null) as UnifiedEngineTelemetry | null);
+        }
       } catch { /* server may be starting */ }
     };
     void poll();
@@ -151,7 +162,11 @@ export function SignalTracePanel() {
   function exportAnonymizedReport() {
     const report = {
       exportedAt: new Date().toISOString(),
-      product: 'JMC Studio ATLAS · UNIFIED CORE',
+      product: 'JMC Studio ATLAS 4.0 · UNIFIED AUDIO ENGINE',
+      unifiedEngine: {
+        running: unifiedRunning,
+        telemetry: unifiedTel,
+      },
       realtimeBridge: {
         nativeDuplexActive: liveSnap.nativeDuplexActive,
         wsConnected: liveSnap.wsConnected,
@@ -174,7 +189,7 @@ export function SignalTracePanel() {
     setNotice('Reporte de diagnóstico anonimizado exportado.');
   }
 
-  const nativeOut = Boolean(trace?.nativeOutputActive);
+  const nativeOut = Boolean((unifiedRunning && unifiedTel?.isPhysical) || trace?.nativeOutputActive);
   const stages = [
     {
       label: '1. MIDI Entrada',
@@ -255,6 +270,37 @@ export function SignalTracePanel() {
             <Download className="w-3.5 h-3.5" /> Exportar JSON
           </button>
         </div>
+      </div>
+
+      {/* ATLAS 4.0 Unified C++ Engine Telemetry (Honest Physical vs Synthetic) */}
+      <div className="px-2.5 py-2 rounded border border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-2 flex-wrap font-mono text-[11px]">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
+            unifiedRunning && unifiedTel?.isPhysical
+              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+              : unifiedRunning
+              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+              : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+          }`}>
+            {unifiedRunning && unifiedTel?.isPhysical
+              ? `HARDWARE FÍSICO · ${(unifiedTel.effectiveBackend || 'ASIO').toUpperCase()}`
+              : unifiedRunning
+              ? `NO FÍSICO · ${(unifiedTel?.effectiveBackend || 'SYNTHETIC').toUpperCase()}`
+              : 'MOTOR UNIFICADO C++ EN ESPERA'}
+          </span>
+          {unifiedRunning && unifiedTel && (
+            <span className="text-zinc-300">
+              {unifiedTel.driverName || unifiedTel.effectiveBackend} · {unifiedTel.sampleRate} Hz / {unifiedTel.blockSize} smp
+              · DevClk:{unifiedTel.deviceSamplePos} · ProjClk:{unifiedTel.projectSamplePos} · Ep:{unifiedTel.clockEpoch}
+            </span>
+          )}
+        </div>
+        {unifiedRunning && unifiedTel && (
+          <span className="text-zinc-400">
+            p99:{unifiedTel.p99BlockMs.toFixed(2)}ms · XRuns:{unifiedTel.xruns} · Overruns:{unifiedTel.overruns}
+            · Pistas:{unifiedTel.tracks?.length ?? 0} · Buses:{unifiedTel.buses?.length ?? 0} · MIDI:{unifiedTel.midiPortsOpen}
+          </span>
+        )}
       </div>
 
       {/* 5-Stage Visual Signal Chain */}

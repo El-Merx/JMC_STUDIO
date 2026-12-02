@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <unordered_set>
 
 namespace jmc::engine {
 
@@ -22,6 +23,8 @@ AudioGraphEngine::~AudioGraphEngine() {
     }
     std::lock_guard<std::mutex> lk(graphMtx_);
     tracks_.clear();
+    buses_.clear();
+    busEvalOrder_.clear();
 }
 
 void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockSize) {
@@ -42,12 +45,34 @@ void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockS
         t->scratchChL.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChR.assign(static_cast<size_t>(bs), 0.0f);
     }
+    for (auto& b : buses_) {
+        b->bufL.assign(static_cast<size_t>(bs), 0.0f);
+        b->bufR.assign(static_cast<size_t>(bs), 0.0f);
+    }
+    clockEpoch_.fetch_add(1, std::memory_order_release);
     structuralEditInProgress_.store(false, std::memory_order_release);
+}
+
+void AudioGraphEngine::setHardwareLatencies(int32_t inputSamples, int32_t outputSamples) {
+    inputLatencySamples_.store(std::max<int32_t>(0, inputSamples), std::memory_order_release);
+    outputLatencySamples_.store(std::max<int32_t>(0, outputSamples), std::memory_order_release);
+}
+
+void AudioGraphEngine::bumpClockEpoch() {
+    clockEpoch_.fetch_add(1, std::memory_order_release);
 }
 
 EngineTrack* AudioGraphEngine::findTrackLocked(int32_t trackId) {
     for (auto& t : tracks_) {
         if (t && t->trackId == trackId) return t.get();
+    }
+    return nullptr;
+}
+
+EngineBus* AudioGraphEngine::findBusLocked(const std::string& busId) {
+    if (busId.empty()) return nullptr;
+    for (auto& b : buses_) {
+        if (b && b->busId == busId) return b.get();
     }
     return nullptr;
 }
@@ -62,7 +87,82 @@ Vst3UnifiedInstance* AudioGraphEngine::findPluginLocked(int32_t trackId, bool is
     return nullptr;
 }
 
+bool AudioGraphEngine::wouldCreateBusCycleLocked(const std::string& busId, const std::string& targetBusId) const {
+    if (targetBusId.empty()) return false;
+    if (targetBusId == busId) return true;
+    std::unordered_set<std::string> visited;
+    visited.insert(busId);
+    std::string cur = targetBusId;
+    while (!cur.empty()) {
+        if (visited.count(cur)) return true;
+        visited.insert(cur);
+        std::string next;
+        for (const auto& b : buses_) {
+            if (b && b->busId == cur) {
+                next = b->outputBusId;
+                break;
+            }
+        }
+        cur = next;
+    }
+    return false;
+}
+
+void AudioGraphEngine::rebuildBusOrderLocked() {
+    busEvalOrder_.clear();
+    // Simple topological sort: a bus must be evaluated BEFORE its outputBusId parent.
+    // Build in-degree = number of child buses feeding into each bus.
+    std::map<std::string, int> inDeg;
+    for (const auto& b : buses_) inDeg[b->busId] = 0;
+    for (const auto& b : buses_) {
+        if (!b->outputBusId.empty() && inDeg.count(b->outputBusId)) {
+            inDeg[b->outputBusId]++;
+        }
+    }
+    std::vector<EngineBus*> ready;
+    for (const auto& b : buses_) {
+        if (inDeg[b->busId] == 0) ready.push_back(b.get());
+    }
+    while (!ready.empty()) {
+        EngineBus* cur = ready.back();
+        ready.pop_back();
+        busEvalOrder_.push_back(cur);
+        if (!cur->outputBusId.empty() && inDeg.count(cur->outputBusId)) {
+            if (--inDeg[cur->outputBusId] == 0) {
+                if (auto* parent = findBusLocked(cur->outputBusId)) {
+                    ready.push_back(parent);
+                }
+            }
+        }
+    }
+}
+
 void AudioGraphEngine::recomputePdcLocked() {
+    // 1. Bus latencies
+    for (auto& b : buses_) {
+        int32_t lat = 0;
+        for (auto& ins : b->inserts) {
+            if (ins && ins->isLoaded()) {
+                lat += std::max<int32_t>(0, ins->latencySamples());
+            }
+        }
+        b->chainLatencySamples.store(lat, std::memory_order_release);
+    }
+
+    auto busPathLatency = [&](const std::string& startBusId) -> int32_t {
+        int32_t total = 0;
+        std::string cur = startBusId;
+        int guard = 0;
+        while (!cur.empty() && guard++ < 16) {
+            auto* b = findBusLocked(cur);
+            if (!b) break;
+            total += b->chainLatencySamples.load(std::memory_order_acquire);
+            cur = b->outputBusId;
+        }
+        return total;
+    };
+
+    // 2. Track + bus path total latencies
     int32_t maxLat = 0;
     for (auto& t : tracks_) {
         int32_t lat = 0;
@@ -74,6 +174,7 @@ void AudioGraphEngine::recomputePdcLocked() {
                 lat += std::max<int32_t>(0, ins->latencySamples());
             }
         }
+        lat += busPathLatency(t->outputBusId);
         t->chainLatencySamples.store(lat, std::memory_order_release);
         if (lat > maxLat) maxLat = lat;
     }
@@ -85,46 +186,72 @@ void AudioGraphEngine::recomputePdcLocked() {
 }
 
 bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
-    // Fast path: if track already exists, update atomics/input without stalling RT
+    // Fast path: if track already exists and routing didn't change, update atomics without stalling RT
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* existing = findTrackLocked(patch.trackId)) {
-            existing->kind = patch.kind;
-            existing->input = patch.input;
-            existing->recArmed.store(patch.recArmed, std::memory_order_release);
-            existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
-            existing->muted.store(patch.muted, std::memory_order_release);
-            existing->solo.store(patch.solo, std::memory_order_release);
-            existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
-            existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
-            return true;
+            const bool routingChanged = (existing->outputBusId != patch.outputBusId);
+            if (!routingChanged) {
+                existing->kind = patch.kind;
+                existing->input = patch.input;
+                existing->midiInputDeviceId = patch.midiInputDeviceId;
+                existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
+                existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
+                existing->recArmed.store(patch.recArmed, std::memory_order_release);
+                existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
+                existing->muted.store(patch.muted, std::memory_order_release);
+                existing->solo.store(patch.solo, std::memory_order_release);
+                existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+                existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+                return true;
+            }
         }
     }
 
-    // Structural insertion
+    // Structural insertion or routing change
     structuralEditInProgress_.store(true, std::memory_order_release);
     while (rtCallbackActive_.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
-        auto t = std::make_unique<EngineTrack>();
-        t->trackId = patch.trackId;
-        t->kind = patch.kind;
-        t->input = patch.input;
-        t->recArmed.store(patch.recArmed, std::memory_order_release);
-        t->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
-        t->muted.store(patch.muted, std::memory_order_release);
-        t->solo.store(patch.solo, std::memory_order_release);
-        t->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
-        t->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
-        const size_t bs = static_cast<size_t>(maxBlockSize_.load(std::memory_order_acquire));
-        t->scratchLiveL.assign(bs, 0.0f);
-        t->scratchLiveR.assign(bs, 0.0f);
-        t->scratchChL.assign(bs, 0.0f);
-        t->scratchChR.assign(bs, 0.0f);
-        tracks_.push_back(std::move(t));
-        recomputePdcLocked();
+        if (auto* existing = findTrackLocked(patch.trackId)) {
+            existing->kind = patch.kind;
+            existing->input = patch.input;
+            existing->outputBusId = patch.outputBusId;
+            existing->midiInputDeviceId = patch.midiInputDeviceId;
+            existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
+            existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
+            existing->recArmed.store(patch.recArmed, std::memory_order_release);
+            existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
+            existing->muted.store(patch.muted, std::memory_order_release);
+            existing->solo.store(patch.solo, std::memory_order_release);
+            existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+            existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+            recomputePdcLocked();
+        } else {
+            auto t = std::make_unique<EngineTrack>();
+            t->trackId = patch.trackId;
+            t->kind = patch.kind;
+            t->input = patch.input;
+            t->outputBusId = patch.outputBusId;
+            t->midiInputDeviceId = patch.midiInputDeviceId;
+            t->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
+            t->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
+            t->recArmed.store(patch.recArmed, std::memory_order_release);
+            t->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
+            t->muted.store(patch.muted, std::memory_order_release);
+            t->solo.store(patch.solo, std::memory_order_release);
+            t->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+            t->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+            const size_t bs = static_cast<size_t>(maxBlockSize_.load(std::memory_order_acquire));
+            t->scratchLiveL.assign(bs, 0.0f);
+            t->scratchLiveR.assign(bs, 0.0f);
+            t->scratchChL.assign(bs, 0.0f);
+            t->scratchChR.assign(bs, 0.0f);
+            tracks_.push_back(std::move(t));
+            recomputePdcLocked();
+        }
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
     return true;
@@ -145,6 +272,80 @@ bool AudioGraphEngine::removeTrack(int32_t trackId) {
             tracks_.erase(it, tracks_.end());
             removed = true;
             recomputePdcLocked();
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return removed;
+}
+
+bool AudioGraphEngine::configureBus(const BusConfigPatch& patch, std::string& errOut) {
+    if (patch.busId.empty()) {
+        errOut = "busId requerido.";
+        return false;
+    }
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (wouldCreateBusCycleLocked(patch.busId, patch.outputBusId)) {
+            errOut = "Ciclo detectado en ruteo de bus (" + patch.busId + " -> " + patch.outputBusId + ").";
+        } else {
+            if (auto* b = findBusLocked(patch.busId)) {
+                b->name = patch.name.empty() ? b->name : patch.name;
+                b->outputBusId = patch.outputBusId;
+                b->muted.store(patch.muted, std::memory_order_release);
+                b->solo.store(patch.solo, std::memory_order_release);
+                b->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+                b->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+            } else {
+                auto nb = std::make_unique<EngineBus>();
+                nb->busId = patch.busId;
+                nb->name = patch.name.empty() ? patch.busId : patch.name;
+                nb->outputBusId = patch.outputBusId;
+                nb->muted.store(patch.muted, std::memory_order_release);
+                nb->solo.store(patch.solo, std::memory_order_release);
+                nb->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+                nb->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+                const size_t bs = static_cast<size_t>(maxBlockSize_.load(std::memory_order_acquire));
+                nb->bufL.assign(bs, 0.0f);
+                nb->bufR.assign(bs, 0.0f);
+                buses_.push_back(std::move(nb));
+            }
+            rebuildBusOrderLocked();
+            recomputePdcLocked();
+            ok = true;
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
+}
+
+bool AudioGraphEngine::removeBus(const std::string& busId) {
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        auto it = std::remove_if(buses_.begin(), buses_.end(), [&](const std::unique_ptr<EngineBus>& b) {
+            return b && b->busId == busId;
+        });
+        if (it != buses_.end()) {
+            buses_.erase(it, buses_.end());
+            // Reroute orphan tracks/buses back to Master
+            for (auto& t : tracks_) {
+                if (t->outputBusId == busId) t->outputBusId.clear();
+            }
+            for (auto& b : buses_) {
+                if (b->outputBusId == busId) b->outputBusId.clear();
+            }
+            rebuildBusOrderLocked();
+            recomputePdcLocked();
+            removed = true;
         }
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
@@ -251,6 +452,60 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
     return ok;
 }
 
+bool AudioGraphEngine::loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut) {
+    if (slotIndex < 0 || slotIndex >= 8) {
+        errOut = "Slot de insert en bus fuera de rango (0..7).";
+        return false;
+    }
+    auto inst = std::make_unique<Vst3UnifiedInstance>(uiThread_);
+    const double sr = sampleRate_.load(std::memory_order_acquire);
+    const int32_t bs = maxBlockSize_.load(std::memory_order_acquire);
+    if (!inst->load(pluginPath, classIndex, sr, bs, false, errOut)) {
+        return false;
+    }
+
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* b = findBusLocked(busId)) {
+            if (static_cast<size_t>(slotIndex) >= b->inserts.size()) {
+                b->inserts.resize(static_cast<size_t>(slotIndex) + 1);
+            }
+            b->inserts[static_cast<size_t>(slotIndex)] = std::move(inst);
+            recomputePdcLocked();
+            ok = true;
+        } else {
+            errOut = "Bus no encontrado: " + busId;
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
+}
+
+bool AudioGraphEngine::unloadBusInsert(const std::string& busId, int slotIndex) {
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* b = findBusLocked(busId)) {
+            if (slotIndex >= 0 && slotIndex < static_cast<int>(b->inserts.size())) {
+                b->inserts[static_cast<size_t>(slotIndex)].reset();
+                recomputePdcLocked();
+                ok = true;
+            }
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
+}
+
 bool AudioGraphEngine::openPluginEditor(int32_t trackId, bool isInstrument, int slotIndex, const std::string& title, std::string& errOut) {
     Vst3UnifiedInstance* plug = nullptr;
     {
@@ -312,7 +567,30 @@ bool AudioGraphEngine::enqueueLiveMidi(int32_t trackId, const RtMidiEvent& ev) {
     std::lock_guard<std::mutex> lk(graphMtx_);
     auto* t = findTrackLocked(trackId);
     if (!t) return false;
+    if (recording_.load(std::memory_order_relaxed) && t->recArmed.load(std::memory_order_relaxed)) {
+        recordedMidiQueue_.push({trackId, projectSamplePos_.load(std::memory_order_relaxed), ev});
+    }
     return t->liveMidiQueue.push(ev);
+}
+
+void AudioGraphEngine::routePhysicalMidi(const std::string& deviceId, const RtMidiEvent& ev) {
+    std::lock_guard<std::mutex> lk(graphMtx_);
+    const bool isRec = recording_.load(std::memory_order_relaxed);
+    const int64_t projPos = projectSamplePos_.load(std::memory_order_relaxed);
+    for (auto& t : tracks_) {
+        if (!t || t->kind != TrackKind::Instrument) continue;
+        // Strict routing: ONLY route to tracks that are armed or monitored, AND match device/channel!
+        const bool armed = t->recArmed.load(std::memory_order_relaxed);
+        const bool mon = t->monitorEnabled.load(std::memory_order_relaxed);
+        if (!armed && !mon && ev.kind != RtMidiEvent::Kind::NoteOff) continue;
+        if (!t->midiInputDeviceId.empty() && !deviceId.empty() && t->midiInputDeviceId != deviceId) continue;
+        const int32_t reqCh = t->midiInputChannel.load(std::memory_order_relaxed);
+        if (reqCh >= 0 && reqCh != ev.channel) continue;
+        t->liveMidiQueue.push(ev);
+        if (isRec && armed) {
+            recordedMidiQueue_.push({t->trackId, projPos, ev});
+        }
+    }
 }
 
 bool AudioGraphEngine::setTrackAudioClip(int32_t trackId, int64_t startSample, std::vector<float> L, std::vector<float> R) {
@@ -327,8 +605,75 @@ bool AudioGraphEngine::setTrackAudioClip(int32_t trackId, int64_t startSample, s
             t->audioClips.clear();
             if (!L.empty()) {
                 if (R.empty()) R = L;
-                t->audioClips.push_back({startSample, std::move(L), std::move(R)});
+                AudioClipData c;
+                c.clipId = "inline";
+                c.startSample = startSample;
+                c.trimStartSample = 0;
+                c.lengthSamples = static_cast<int64_t>(L.size());
+                c.gain = 1.0f;
+                c.left = std::move(L);
+                c.right = std::move(R);
+                t->audioClips.push_back(std::move(c));
             }
+            ok = true;
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
+}
+
+bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
+                                                const std::string& clipId,
+                                                const std::string& wavPath,
+                                                int64_t startSample,
+                                                int64_t trimStartSample,
+                                                int64_t lengthSamples,
+                                                float gain,
+                                                bool clearExisting,
+                                                std::string& errOut) {
+    const double sr = sampleRate_.load(std::memory_order_acquire);
+    LoadedWavClip loaded;
+    if (!loadWavFileToStereoFloat(wavPath, sr, loaded, errOut)) {
+        return false;
+    }
+
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* t = findTrackLocked(trackId)) {
+            if (clearExisting) t->audioClips.clear();
+            AudioClipData c;
+            c.clipId = clipId.empty() ? wavPath : clipId;
+            c.startSample = std::max<int64_t>(0, startSample);
+            c.trimStartSample = std::max<int64_t>(0, trimStartSample);
+            c.lengthSamples = lengthSamples > 0 ? lengthSamples : static_cast<int64_t>(loaded.left.size());
+            c.gain = std::max(0.0f, std::min(4.0f, gain));
+            c.left = std::move(loaded.left);
+            c.right = std::move(loaded.right);
+            t->audioClips.push_back(std::move(c));
+            ok = true;
+        } else {
+            errOut = "Track no encontrado.";
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
+}
+
+bool AudioGraphEngine::clearTrackAudioClips(int32_t trackId) {
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* t = findTrackLocked(trackId)) {
+            t->audioClips.clear();
             ok = true;
         }
     }
@@ -354,6 +699,9 @@ bool AudioGraphEngine::setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNo
 }
 
 void AudioGraphEngine::setTransportPlaying(bool playing) {
+    if (playing && !playing_.load(std::memory_order_acquire)) {
+        transportAnchorSample_.store(deviceSamplePos_.load(std::memory_order_acquire), std::memory_order_release);
+    }
     playing_.store(playing, std::memory_order_release);
 }
 
@@ -364,7 +712,15 @@ void AudioGraphEngine::setTransportTempo(double tempo, int32_t sigNum, int32_t s
 }
 
 void AudioGraphEngine::seekSamples(int64_t samplePos) {
-    absSamplePos_.store(std::max<int64_t>(0, samplePos), std::memory_order_release);
+    // ONLY moves projectSamplePos; NEVER touches monotonic deviceSamplePos!
+    projectSamplePos_.store(std::max<int64_t>(0, samplePos), std::memory_order_release);
+    transportAnchorSample_.store(deviceSamplePos_.load(std::memory_order_acquire), std::memory_order_release);
+}
+
+void AudioGraphEngine::setLoopRange(bool enabled, int64_t startSample, int64_t endSample) {
+    loopStartSample_.store(std::max<int64_t>(0, startSample), std::memory_order_release);
+    loopEndSample_.store(std::max<int64_t>(startSample + 1, endSample), std::memory_order_release);
+    loopEnabled_.store(enabled && endSample > startSample, std::memory_order_release);
 }
 
 void AudioGraphEngine::setMetronome(bool enabled, float gain) {
@@ -386,11 +742,16 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos, const std::stri
     std::filesystem::create_directories(outDir, ec);
 
     std::vector<TrackRecordingTarget> targets;
+    bool hasArmedMidi = false;
     const int32_t trimSamples = compensatedLatencySamples_.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         for (auto& t : tracks_) {
             if (!t->recArmed.load(std::memory_order_acquire)) continue;
+            if (t->kind == TrackKind::Instrument) {
+                hasArmedMidi = true;
+                continue;
+            }
             t->dryRing.reset();
             TrackRecordingTarget tgt;
             tgt.trackId = t->trackId;
@@ -401,26 +762,40 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos, const std::stri
             targets.push_back(std::move(tgt));
         }
     }
-    if (targets.empty()) {
+    if (targets.empty() && !hasArmedMidi) {
         errOut = "No hay pistas armadas (recArmed) para grabar.";
         return false;
     }
 
-    const uint32_t sr = static_cast<uint32_t>(sampleRate_.load(std::memory_order_acquire));
-    if (!diskWriter_.start(std::move(targets), sr)) {
-        errOut = "No se pudieron abrir los archivos WAV de grabacion en " + outDir;
-        return false;
+    recordedMidiQueue_.clear();
+
+    if (!targets.empty()) {
+        const uint32_t sr = static_cast<uint32_t>(sampleRate_.load(std::memory_order_acquire));
+        if (!diskWriter_.start(std::move(targets), sr)) {
+            errOut = "No se pudieron abrir los archivos WAV de grabacion en " + outDir;
+            return false;
+        }
     }
 
-    recStartSamplePos_.store(std::max<int64_t>(0, targetSamplePos), std::memory_order_release);
-    absSamplePos_.store(std::max<int64_t>(0, targetSamplePos), std::memory_order_release);
+    const int64_t startPos = std::max<int64_t>(0, targetSamplePos);
+    recStartSamplePos_.store(startPos, std::memory_order_release);
+    // Move ONLY projectSamplePos, preserving strictly monotonic deviceSamplePos!
+    projectSamplePos_.store(startPos, std::memory_order_release);
+    transportAnchorSample_.store(deviceSamplePos_.load(std::memory_order_acquire), std::memory_order_release);
     recording_.store(true, std::memory_order_release);
     playing_.store(true, std::memory_order_release);
     return true;
 }
 
-std::vector<FinishedRecordingInfo> AudioGraphEngine::stopRecording() {
+std::vector<FinishedRecordingInfo> AudioGraphEngine::stopRecording(std::vector<RecordedMidiEvent>* outMidiEvents) {
     recording_.store(false, std::memory_order_release);
+    if (outMidiEvents) {
+        outMidiEvents->clear();
+        RecordedMidiEvent ev{};
+        while (recordedMidiQueue_.pop(ev)) {
+            outMidiEvents->push_back(ev);
+        }
+    }
     return diskWriter_.stopAndFinalize();
 }
 
@@ -441,7 +816,8 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                                             float* outMasterR,
                                             int32_t numFrames,
                                             bool isOffline) noexcept {
-    const int64_t blockStart = absSamplePos_.load(std::memory_order_relaxed);
+    const int64_t devPos = deviceSamplePos_.load(std::memory_order_relaxed);
+    const int64_t blockStart = projectSamplePos_.load(std::memory_order_relaxed);
     const int64_t blockEnd = blockStart + numFrames;
     const double sr = sampleRate_.load(std::memory_order_relaxed);
     const double tempo = tempo_.load(std::memory_order_relaxed);
@@ -454,6 +830,12 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     std::memset(outMasterL, 0, sizeof(float) * static_cast<size_t>(numFrames));
     std::memset(outMasterR, 0, sizeof(float) * static_cast<size_t>(numFrames));
 
+    // Zero all group bus accumulation buffers (zero heap alloc!)
+    for (auto* b : busEvalOrder_) {
+        std::memset(b->bufL.data(), 0, sizeof(float) * static_cast<size_t>(numFrames));
+        std::memset(b->bufR.data(), 0, sizeof(float) * static_cast<size_t>(numFrames));
+    }
+
     TransportBlockInfo tr{};
     tr.playing = isPlaying;
     tr.projectTimeSamples = blockStart;
@@ -462,14 +844,15 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     tr.timeSigNum = sigNum;
     tr.timeSigDen = sigDen;
 
-    bool anySolo = false;
+    bool anyTrackSolo = false;
     for (const auto& t : tracks_) {
         if (t->solo.load(std::memory_order_relaxed)) {
-            anySolo = true;
+            anyTrackSolo = true;
             break;
         }
     }
 
+    // 1. Evaluate all tracks -> sum into target Group Bus OR Master (NEVER both!)
     for (auto& t : tracks_) {
         float* liveL = t->scratchLiveL.data();
         float* liveR = t->scratchLiveR.data();
@@ -482,32 +865,33 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         const bool armed = t->recArmed.load(std::memory_order_relaxed);
 
         if (t->kind == TrackKind::Audio) {
-            // 1. STRICT PHYSICAL INPUT ISOLATION (UMC1820 / multichannel)
-            if (!isOffline && t->input.enabled && hwInputs && numHwInputs > 0) {
-                if (!t->input.stereo) {
-                    // MONO MODE: copy EXCLUSIVELY hwInputs[chL] to L and R — zero bleed from any other channel!
+            bool inputInvalid = false;
+            if (!isOffline && t->input.enabled) {
+                if (!hwInputs || numHwInputs <= 0) {
+                    inputInvalid = true;
+                    std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
+                    std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
+                } else if (!t->input.stereo) {
                     if (t->input.chL >= 0 && t->input.chL < numHwInputs && hwInputs[t->input.chL]) {
                         const float* src = hwInputs[t->input.chL];
                         std::memcpy(liveL, src, sizeof(float) * static_cast<size_t>(numFrames));
                         std::memcpy(liveR, src, sizeof(float) * static_cast<size_t>(numFrames));
                     } else {
+                        inputInvalid = true;
                         std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
                         std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
                     }
                 } else {
-                    if (t->input.chL >= 0 && t->input.chL < numHwInputs && hwInputs[t->input.chL]) {
-                        std::memcpy(liveL, hwInputs[t->input.chL], sizeof(float) * static_cast<size_t>(numFrames));
-                    } else {
-                        std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                    }
-                    if (t->input.chR >= 0 && t->input.chR < numHwInputs && hwInputs[t->input.chR]) {
-                        std::memcpy(liveR, hwInputs[t->input.chR], sizeof(float) * static_cast<size_t>(numFrames));
-                    } else {
-                        std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                    }
+                    const bool okL = (t->input.chL >= 0 && t->input.chL < numHwInputs && hwInputs[t->input.chL]);
+                    const bool okR = (t->input.chR >= 0 && t->input.chR < numHwInputs && hwInputs[t->input.chR]);
+                    if (!okL || !okR) inputInvalid = true;
+                    if (okL) std::memcpy(liveL, hwInputs[t->input.chL], sizeof(float) * static_cast<size_t>(numFrames));
+                    else std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
+                    if (okR) std::memcpy(liveR, hwInputs[t->input.chR], sizeof(float) * static_cast<size_t>(numFrames));
+                    else std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
                 }
 
-                // 2. DRY PRE-INSERT RECORDING TAP TO LOCK-FREE SPSC RING (exact sample alignment)
+                // DRY PRE-INSERT RECORDING TAP TO LOCK-FREE SPSC RING
                 if (isRec && armed && blockEnd > recStart) {
                     const int32_t offset = blockStart < recStart ? static_cast<int32_t>(recStart - blockStart) : 0;
                     const int32_t count = numFrames - offset;
@@ -516,32 +900,36 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     }
                 }
 
-                // 3. Live monitoring only when monitorEnabled == true
                 if (monOn) {
                     std::memcpy(chL, liveL, sizeof(float) * static_cast<size_t>(numFrames));
                     std::memcpy(chR, liveR, sizeof(float) * static_cast<size_t>(numFrames));
                 }
             }
+            if (!isOffline) {
+                t->invalidInputError.store(inputInvalid, std::memory_order_relaxed);
+            }
 
-            // 4. Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
+            // Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
             if (isPlaying && !t->audioClips.empty()) {
                 for (const auto& clip : t->audioClips) {
-                    const int64_t clipLen = static_cast<int64_t>(clip.left.size());
+                    const int64_t bufLen = static_cast<int64_t>(clip.left.size());
+                    const int64_t avail = std::max<int64_t>(0, bufLen - clip.trimStartSample);
+                    const int64_t clipLen = (clip.lengthSamples > 0) ? std::min(clip.lengthSamples, avail) : avail;
                     const int64_t clipEnd = clip.startSample + clipLen;
-                    if (clipEnd <= blockStart || clip.startSample >= blockEnd) continue;
+                    if (clipLen <= 0 || clipEnd <= blockStart || clip.startSample >= blockEnd) continue;
                     const int64_t overlapStart = std::max(blockStart, clip.startSample);
                     const int64_t overlapEnd = std::min(blockEnd, clipEnd);
+                    const float cg = clip.gain;
                     for (int64_t s = overlapStart; s < overlapEnd; ++s) {
                         const size_t dstIdx = static_cast<size_t>(s - blockStart);
-                        const size_t srcIdx = static_cast<size_t>(s - clip.startSample);
-                        chL[dstIdx] += clip.left[srcIdx];
-                        chR[dstIdx] += clip.right[srcIdx];
+                        const size_t srcIdx = static_cast<size_t>((s - clip.startSample) + clip.trimStartSample);
+                        chL[dstIdx] += clip.left[srcIdx] * cg;
+                        chR[dstIdx] += clip.right[srcIdx] * cg;
                     }
                 }
             }
         } else {
             // INSTRUMENT / MIDI TRACK
-            // 1. Live MIDI input (only gated by monitorEnabled == true)
             RtMidiEvent ev{};
             while (t->liveMidiQueue.pop(ev)) {
                 if ((monOn || ev.kind == RtMidiEvent::Kind::NoteOff) && t->instrument && t->instrument->isLoaded()) {
@@ -549,7 +937,6 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 }
             }
 
-            // 2. Sample-exact MIDI clip sequencer (NEVER silenced by monitorEnabled == false!)
             if (isPlaying && t->instrument && t->instrument->isLoaded() && !t->midiNotes.empty()) {
                 for (const auto& n : t->midiNotes) {
                     if (n.startSample >= blockStart && n.startSample < blockEnd) {
@@ -573,23 +960,37 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 }
             }
 
-            // 3. Render VSTi instrument
             if (t->instrument && t->instrument->isLoaded()) {
-                t->instrument->processBlock(nullptr, nullptr, chL, chR, numFrames, tr);
+                const int32_t busIdx = t->vstOutputBusIndex.load(std::memory_order_relaxed);
+                t->instrument->processBlock(nullptr, nullptr, chL, chR, numFrames, tr, busIdx);
             }
         }
 
-        // 5. Serial VST3 Insert FX chain
+        // Serial VST3 Insert FX chain
         for (auto& ins : t->inserts) {
             if (ins && ins->isLoaded()) {
-                ins->processBlock(chL, chR, chL, chR, numFrames, tr);
+                ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
             }
         }
 
-        // 6. Gain / Pan / Mute / Solo (muted == true ALWAYS silences output!)
+        // Pre-fader peak meter
+        float prePkL = 0.0f;
+        float prePkR = 0.0f;
+        if (!isOffline) {
+            for (int32_t i = 0; i < numFrames; ++i) {
+                const float al = std::fabs(chL[i]);
+                const float ar = std::fabs(chR[i]);
+                if (al > prePkL) prePkL = al;
+                if (ar > prePkR) prePkR = ar;
+            }
+            t->prePeakL.store(prePkL, std::memory_order_relaxed);
+            t->prePeakR.store(prePkR, std::memory_order_relaxed);
+        }
+
+        // Gain / Pan / Mute / Solo
         const bool isMuted = t->muted.load(std::memory_order_relaxed);
         const bool isSolo = t->solo.load(std::memory_order_relaxed);
-        const bool audible = anySolo ? (isSolo && !isMuted) : !isMuted;
+        const bool audible = anyTrackSolo ? (isSolo && !isMuted) : !isMuted;
         const float chGain = audible ? t->gain.load(std::memory_order_relaxed) : 0.0f;
         const float panVal = t->pan.load(std::memory_order_relaxed);
         const float panAngle = static_cast<float>((panVal + 1.0) * (kPi * 0.25));
@@ -609,7 +1010,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             sumSq += 0.5 * (static_cast<double>(chL[i]) * chL[i] + static_cast<double>(chR[i]) * chR[i]);
         }
 
-        // 7. PDC Delay Line alignment (preallocated, zero alloc)
+        // PDC Delay Line alignment
         t->pdcDelay.processInPlace(chL, chR, numFrames);
 
         if (!isOffline) {
@@ -618,19 +1019,73 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             t->rms.store(static_cast<float>(std::sqrt(sumSq / std::max<int32_t>(1, numFrames))), std::memory_order_relaxed);
         }
 
-        // 8. Sum into Master
+        // Route EXCLUSIVELY to target Group Bus OR Master (zero double-summing!)
+        EngineBus* targetBus = t->outputBusId.empty() ? nullptr : findBusLocked(t->outputBusId);
+        float* dstL = targetBus ? targetBus->bufL.data() : outMasterL;
+        float* dstR = targetBus ? targetBus->bufR.data() : outMasterR;
         for (int32_t i = 0; i < numFrames; ++i) {
-            outMasterL[i] += chL[i];
-            outMasterR[i] += chR[i];
+            dstL[i] += chL[i];
+            dstR[i] += chR[i];
         }
     }
 
-    // Built-in C++ Metronome driven strictly by absSamplePos
+    // 2. Evaluate Group Buses in topological order -> parent bus or Master
+    bool anyBusSolo = false;
+    for (const auto* b : busEvalOrder_) {
+        if (b->solo.load(std::memory_order_relaxed)) {
+            anyBusSolo = true;
+            break;
+        }
+    }
+    for (auto* b : busEvalOrder_) {
+        float* bL = b->bufL.data();
+        float* bR = b->bufR.data();
+        for (auto& ins : b->inserts) {
+            if (ins && ins->isLoaded()) {
+                ins->processBlock(bL, bR, bL, bR, numFrames, tr, 0);
+            }
+        }
+        const bool bMuted = b->muted.load(std::memory_order_relaxed);
+        const bool bSolo = b->solo.load(std::memory_order_relaxed);
+        const bool bAudible = anyBusSolo ? (bSolo && !bMuted) : !bMuted;
+        const float bGain = bAudible ? b->gain.load(std::memory_order_relaxed) : 0.0f;
+        const float panAngle = static_cast<float>((b->pan.load(std::memory_order_relaxed) + 1.0) * (kPi * 0.25));
+        const float gL = bGain * std::cos(panAngle);
+        const float gR = bGain * std::sin(panAngle);
+
+        float pkL = 0.0f;
+        float pkR = 0.0f;
+        double sumSq = 0.0;
+        for (int32_t i = 0; i < numFrames; ++i) {
+            bL[i] *= gL;
+            bR[i] *= gR;
+            const float al = std::fabs(bL[i]);
+            const float ar = std::fabs(bR[i]);
+            if (al > pkL) pkL = al;
+            if (ar > pkR) pkR = ar;
+            sumSq += 0.5 * (static_cast<double>(bL[i]) * bL[i] + static_cast<double>(bR[i]) * bR[i]);
+        }
+        if (!isOffline) {
+            b->peakL.store(pkL, std::memory_order_relaxed);
+            b->peakR.store(pkR, std::memory_order_relaxed);
+            b->rms.store(static_cast<float>(std::sqrt(sumSq / std::max<int32_t>(1, numFrames))), std::memory_order_relaxed);
+        }
+
+        EngineBus* parentBus = b->outputBusId.empty() ? nullptr : findBusLocked(b->outputBusId);
+        float* dstL = parentBus ? parentBus->bufL.data() : outMasterL;
+        float* dstR = parentBus ? parentBus->bufR.data() : outMasterR;
+        for (int32_t i = 0; i < numFrames; ++i) {
+            dstL[i] += bL[i];
+            dstR[i] += bR[i];
+        }
+    }
+
+    // 3. Built-in C++ Metronome driven strictly by projectSamplePos
     if (!isOffline && isPlaying && metroEnabled_.load(std::memory_order_relaxed)) {
         const float mGain = metroGain_.load(std::memory_order_relaxed);
         const double samplesPerBeat = (sr * 60.0) / std::max(20.0, tempo);
         const int64_t beatLen = std::max<int64_t>(1, static_cast<int64_t>(std::llround(samplesPerBeat)));
-        const int64_t clickLen = std::min<int64_t>(beatLen / 4, static_cast<int64_t>(sr * 0.015)); // 15 ms click
+        const int64_t clickLen = std::min<int64_t>(beatLen / 4, static_cast<int64_t>(sr * 0.015));
         for (int32_t i = 0; i < numFrames; ++i) {
             const int64_t s = blockStart + i;
             const int64_t beatIdx = s / beatLen;
@@ -646,7 +1101,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
-    // Master Gain + Mute + soft-knee safety ceiling
+    // 4. Master Gain + Mute + soft-knee safety ceiling
     const float mGain = masterMuted_.load(std::memory_order_relaxed) ? 0.0f : masterGain_.load(std::memory_order_relaxed);
     float mPkL = 0.0f;
     float mPkR = 0.0f;
@@ -667,13 +1122,12 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         masterPeakL_.store(mPkL, std::memory_order_relaxed);
         masterPeakR_.store(mPkR, std::memory_order_relaxed);
 
-        // Hardware loopback impulse injection & detection on absSamplePos
+        // Hardware loopback impulse injection & detection on strictly monotonic deviceSamplePos!
         if (lbArmed_.load(std::memory_order_relaxed)) {
             if (!lbPulseSent_.load(std::memory_order_relaxed)) {
-                // Inject 4-sample 0.85 impulse at blockStart
                 const int32_t pLen = std::min<int32_t>(4, numFrames);
                 for (int32_t i = 0; i < pLen; ++i) outMasterL[i] = 0.85f;
-                lbPulseSample_.store(blockStart, std::memory_order_relaxed);
+                lbPulseSample_.store(devPos, std::memory_order_relaxed);
                 lbPulseSent_.store(true, std::memory_order_relaxed);
             } else if (!lbCompleted_.load(std::memory_order_relaxed)) {
                 const int32_t ch = lbInputCh_.load(std::memory_order_relaxed);
@@ -683,7 +1137,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     for (int32_t i = 0; i < numFrames; ++i) {
                         const float a = std::fabs(inBuf[i]);
                         if (a > 0.25f) {
-                            const int64_t delta = (blockStart + i) - sentAt;
+                            const int64_t delta = (devPos + i) - sentAt;
                             if (delta >= 0) {
                                 lbMeasuredSamples_.store(static_cast<int32_t>(delta), std::memory_order_release);
                                 lbMeasuredPeak_.store(a, std::memory_order_release);
@@ -694,8 +1148,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                         }
                     }
                 }
-                // Timeout after 1.5 seconds of samples
-                if ((blockEnd - sentAt) > static_cast<int64_t>(sr * 1.5)) {
+                if (((devPos + numFrames) - sentAt) > static_cast<int64_t>(sr * 1.5)) {
                     lbMeasuredSamples_.store(-1, std::memory_order_release);
                     lbCompleted_.store(true, std::memory_order_release);
                     lbArmed_.store(false, std::memory_order_release);
@@ -704,8 +1157,20 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
+    // 5. Advance separated clocks
+    if (!isOffline) {
+        deviceSamplePos_.fetch_add(numFrames, std::memory_order_release);
+    }
     if (isPlaying || isOffline) {
-        absSamplePos_.store(blockEnd, std::memory_order_release);
+        int64_t nextProj = blockEnd;
+        if (!isOffline && loopEnabled_.load(std::memory_order_relaxed)) {
+            const int64_t lEnd = loopEndSample_.load(std::memory_order_relaxed);
+            const int64_t lStart = loopStartSample_.load(std::memory_order_relaxed);
+            if (lEnd > lStart && nextProj >= lEnd) {
+                nextProj = lStart + ((nextProj - lEnd) % (lEnd - lStart));
+            }
+        }
+        projectSamplePos_.store(nextProj, std::memory_order_release);
     }
 }
 
@@ -723,6 +1188,7 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
                 if (hwOutputs[ch]) std::memset(hwOutputs[ch], 0, sizeof(float) * static_cast<size_t>(std::max<int32_t>(0, numFrames)));
             }
         }
+        if (n > 0) deviceSamplePos_.fetch_add(n, std::memory_order_release);
         return;
     }
 
@@ -779,8 +1245,9 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
         std::lock_guard<std::mutex> lk(graphMtx_);
         const double sr = sampleRate_.load(std::memory_order_acquire);
         const int32_t bs = maxBlockSize_.load(std::memory_order_acquire);
-        const int64_t savedPos = absSamplePos_.load(std::memory_order_acquire);
+        const int64_t savedPos = projectSamplePos_.load(std::memory_order_acquire);
         const bool savedPlaying = playing_.load(std::memory_order_acquire);
+        const bool savedLoop = loopEnabled_.load(std::memory_order_acquire);
 
         const int64_t startSample = std::max<int64_t>(0, static_cast<int64_t>(std::llround(startSec * sr)));
         const int64_t totalFrames = std::max<int64_t>(1, static_cast<int64_t>(std::llround((endSec - startSec) * sr)));
@@ -797,7 +1264,8 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             writeWavHeader(f, 0, spec);
 
             for (auto& t : tracks_) t->pdcDelay.reset();
-            absSamplePos_.store(startSample, std::memory_order_release);
+            loopEnabled_.store(false, std::memory_order_release);
+            projectSamplePos_.store(startSample, std::memory_order_release);
 
             std::vector<float> outL(static_cast<size_t>(bs), 0.0f);
             std::vector<float> outR(static_cast<size_t>(bs), 0.0f);
@@ -836,8 +1304,9 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             ok = true;
         }
 
-        absSamplePos_.store(savedPos, std::memory_order_release);
+        projectSamplePos_.store(savedPos, std::memory_order_release);
         playing_.store(savedPlaying, std::memory_order_release);
+        loopEnabled_.store(savedLoop, std::memory_order_release);
     }
 
     structuralEditInProgress_.store(false, std::memory_order_release);
@@ -852,27 +1321,43 @@ void AudioGraphEngine::pollUiUpdatesOnUiThread() {
             if (ins) ins->pollRtOutputParamsOnUiThread();
         }
     }
+    for (auto& b : buses_) {
+        for (auto& ins : b->inserts) {
+            if (ins) ins->pollRtOutputParamsOnUiThread();
+        }
+    }
 }
 
 EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
     EngineTelemetrySnapshot snap;
-    snap.absSamplePos = absSamplePos_.load(std::memory_order_acquire);
+    snap.deviceSamplePos = deviceSamplePos_.load(std::memory_order_acquire);
+    snap.projectSamplePos = projectSamplePos_.load(std::memory_order_acquire);
+    snap.absSamplePos = snap.projectSamplePos;
+    snap.transportAnchorSample = transportAnchorSample_.load(std::memory_order_acquire);
+    snap.clockEpoch = clockEpoch_.load(std::memory_order_acquire);
     snap.sampleRate = sampleRate_.load(std::memory_order_acquire);
     snap.blockSize = maxBlockSize_.load(std::memory_order_acquire);
-    snap.projectTimeSec = static_cast<double>(snap.absSamplePos) / std::max(8000.0, snap.sampleRate);
+    snap.inputLatencySamples = inputLatencySamples_.load(std::memory_order_acquire);
+    snap.outputLatencySamples = outputLatencySamples_.load(std::memory_order_acquire);
+    snap.maxGraphLatencySamples = maxGraphLatencySamples_.load(std::memory_order_acquire);
+    snap.audibleSamplePos = std::max<int64_t>(0, snap.projectSamplePos - snap.outputLatencySamples - snap.maxGraphLatencySamples);
+    snap.projectTimeSec = static_cast<double>(snap.projectSamplePos) / std::max(8000.0, snap.sampleRate);
     snap.tempo = tempo_.load(std::memory_order_acquire);
+    snap.timeSigNum = timeSigNum_.load(std::memory_order_acquire);
+    snap.timeSigDen = timeSigDen_.load(std::memory_order_acquire);
     snap.playing = playing_.load(std::memory_order_acquire);
     snap.recording = recording_.load(std::memory_order_acquire);
+    snap.loopEnabled = loopEnabled_.load(std::memory_order_acquire);
+    snap.loopStartSample = loopStartSample_.load(std::memory_order_acquire);
+    snap.loopEndSample = loopEndSample_.load(std::memory_order_acquire);
     snap.recStartSamplePos = recStartSamplePos_.load(std::memory_order_acquire);
     snap.compensatedLatencySamples = compensatedLatencySamples_.load(std::memory_order_acquire);
-    snap.maxGraphLatencySamples = maxGraphLatencySamples_.load(std::memory_order_acquire);
     snap.masterPeakL = masterPeakL_.load(std::memory_order_relaxed);
     snap.masterPeakR = masterPeakR_.load(std::memory_order_relaxed);
     snap.callbacksProcessed = callbacksProcessed_.load(std::memory_order_relaxed);
     snap.xruns = xruns_.load(std::memory_order_relaxed);
     snap.lastBlockMs = lastBlockMs_.load(std::memory_order_relaxed);
 
-    // Compute p99 block time from ring
     const size_t total = static_cast<size_t>(std::min<uint64_t>(callbacksProcessed_.load(std::memory_order_relaxed), kTimingRingSize));
     if (total > 0) {
         std::vector<double> sorted(blockTimingsMs_.begin(), blockTimingsMs_.begin() + static_cast<ptrdiff_t>(total));
@@ -896,8 +1381,22 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
         snap.tracks.reserve(tracks_.size());
         for (const auto& t : tracks_) {
             totalOverruns += t->dryRing.overruns();
+            Vst3ProcessDiagnostics diag{};
+            if (t->instrument && t->instrument->isLoaded()) {
+                diag = t->instrument->getDiagnostics();
+            } else if (!t->inserts.empty()) {
+                for (const auto& ins : t->inserts) {
+                    if (ins && ins->isLoaded()) {
+                        diag = ins->getDiagnostics();
+                        break;
+                    }
+                }
+            }
             snap.tracks.push_back({
                 t->trackId,
+                t->outputBusId,
+                t->prePeakL.load(std::memory_order_relaxed),
+                t->prePeakR.load(std::memory_order_relaxed),
                 t->peakL.load(std::memory_order_relaxed),
                 t->peakR.load(std::memory_order_relaxed),
                 t->rms.load(std::memory_order_relaxed),
@@ -907,6 +1406,22 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
                 t->monitorEnabled.load(std::memory_order_relaxed),
                 t->muted.load(std::memory_order_relaxed),
                 t->solo.load(std::memory_order_relaxed),
+                t->invalidInputError.load(std::memory_order_relaxed),
+                diag
+            });
+        }
+        snap.buses.reserve(buses_.size());
+        for (const auto& b : buses_) {
+            snap.buses.push_back({
+                b->busId,
+                b->name,
+                b->outputBusId,
+                b->peakL.load(std::memory_order_relaxed),
+                b->peakR.load(std::memory_order_relaxed),
+                b->rms.load(std::memory_order_relaxed),
+                b->chainLatencySamples.load(std::memory_order_relaxed),
+                b->muted.load(std::memory_order_relaxed),
+                b->solo.load(std::memory_order_relaxed),
             });
         }
     }

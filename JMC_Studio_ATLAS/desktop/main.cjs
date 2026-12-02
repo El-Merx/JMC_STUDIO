@@ -10,7 +10,7 @@ const origin='http://localhost:'+port, root=path.resolve(__dirname,'..');
 const base=path.join(process.env.LOCALAPPDATA||app.getPath('appData'),'JMCStudioAtlas');fs.mkdirSync(base,{recursive:true});app.setPath('userData',path.join(base,'Profile'));app.setAppUserModelId('JMCStudio.Atlas');
 const logDir=path.join(base,'logs');fs.mkdirSync(logDir,{recursive:true});
 let buildCommit='unverified';try{buildCommit=JSON.parse(fs.readFileSync(path.join(root,'build-info.json'),'utf8')).commit||buildCommit;}catch{}
-let appVersion='3.5.4';try{appVersion=JSON.parse(fs.readFileSync(path.join(root,'version.json'),'utf8')).version||appVersion;}catch{}
+let appVersion='4.0.0';try{appVersion=JSON.parse(fs.readFileSync(path.join(root,'version.json'),'utf8')).version||appVersion;}catch{}
 const SPLASH_BG={atlas:'#0b0f13','flagship-violet':'#100e18',violet:'#100e18','flagship-gold':'#12100c',warm:'#12100c',forest:'#0c120e',ocean:'#0b1016',rose:'#140d11',ruby:'#140c0f',copper:'#140f0c',aurora:'#0b1310',neon:'#0e120a',midnight:'#0b0e17',obsidian:'#0d0f12',graphite:'#0f1115',slate:'#0d1016',lavender:'#110e17',sand:'#13110d'};
 function readSavedTheme(){try{const raw=JSON.parse(fs.readFileSync(path.join(base,'ui-prefs.json'),'utf8'));if(raw&&typeof raw.theme==='string'&&SPLASH_BG[raw.theme])return raw.theme;}catch{}return 'atlas';}
 const logSession=String(Date.now())+'-'+randomBytes(4).toString('hex');

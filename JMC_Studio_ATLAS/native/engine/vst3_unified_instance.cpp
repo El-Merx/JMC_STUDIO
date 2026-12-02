@@ -307,18 +307,11 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
         return false;
     }
 
-    // 3. Register IComponentHandler and connect IComponent <-> IEditController bidirectionally
+    // 3. Register IComponentHandler (PlugProvider::initialize() already establishes
+    //    bidirectional IConnectionPoint::connect() between IComponent and IEditController)
     componentHandler_ = owned(new ComponentHandlerImpl(this));
     if (controller_) {
         controller_->setComponentHandler(componentHandler_.get());
-
-        FUnknownPtr<IConnectionPoint> compCP(component_);
-        FUnknownPtr<IConnectionPoint> ctrlCP(controller_);
-        if (compCP && ctrlCP && reinterpret_cast<void*>(compCP.get()) != reinterpret_cast<void*>(ctrlCP.get())) {
-            compCP->connect(ctrlCP);
-            ctrlCP->connect(compCP);
-            connectedBidirectional_ = true;
-        }
     }
 
     // 4. Synchronize initial component state into edit controller
@@ -330,7 +323,7 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
         }
     }
 
-    // 5. Explicit bus activation: kEvent (MIDI input) + kAudio (input/output)
+    // 5. Explicit bus activation: kEvent (MIDI input) + kAudio (input + ALL multi-out buses)
     const int32 numAudioIn = component_->getBusCount(kAudio, kInput);
     const int32 numAudioOut = component_->getBusCount(kAudio, kOutput);
     const int32 numEventIn = component_->getBusCount(kEvent, kInput);
@@ -345,22 +338,23 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
         component_->activateBus(kAudio, kInput, i, enable);
         if (enable) inChannels = std::max<int32>(bi.channelCount, 2);
     }
+    const int32 activeOutBuses = std::min<int32>(numAudioOut, 16);
     for (int32 i = 0; i < numAudioOut; ++i) {
         BusInfo bi{};
         component_->getBusInfo(kAudio, kOutput, i, bi);
-        const bool enable = (i == 0);
+        const bool enable = (i < activeOutBuses);
         component_->activateBus(kAudio, kOutput, i, enable);
-        if (enable) outChannels = std::max<int32>(bi.channelCount, 2);
+        if (i == 0 && enable) outChannels = std::max<int32>(bi.channelCount, 2);
     }
     for (int32 i = 0; i < numEventIn; ++i) {
         component_->activateBus(kEvent, kInput, i, i == 0);
     }
 
-    // Negotiate stereo speaker arrangement when supported
-    SpeakerArrangement inArr = SpeakerArr::kStereo;
-    SpeakerArrangement outArr = SpeakerArr::kStereo;
-    processor_->setBusArrangements(numAudioIn > 0 ? &inArr : nullptr, numAudioIn > 0 ? 1 : 0,
-                                   numAudioOut > 0 ? &outArr : nullptr, numAudioOut > 0 ? 1 : 0);
+    // Negotiate stereo speaker arrangement for active buses when supported
+    std::vector<SpeakerArrangement> inArrs(static_cast<size_t>(numAudioIn > 0 ? 1 : 0), SpeakerArr::kStereo);
+    std::vector<SpeakerArrangement> outArrs(static_cast<size_t>(std::max<int32>(0, activeOutBuses)), SpeakerArr::kStereo);
+    processor_->setBusArrangements(inArrs.empty() ? nullptr : inArrs.data(), static_cast<int32>(inArrs.size()),
+                                   outArrs.empty() ? nullptr : outArrs.data(), static_cast<int32>(outArrs.size()));
 
     // 6. Strict VST3 sequence: setupProcessing -> setActive(true) -> setProcessing(true)
     ProcessSetup setup{};
@@ -419,12 +413,20 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
     meta_.tailSamples = processor_->getTailSamples();
     meta_.audioInputChannels = inChannels;
     meta_.audioOutputChannels = outChannels;
+    meta_.audioOutputBusCount = std::max<int32_t>(1, activeOutBuses);
     meta_.hasEventInput = numEventIn > 0;
     latencySamples_.store(meta_.latencySamples, std::memory_order_release);
 
     uiToRtParams_.clear();
     uiToRtEvents_.clear();
     rtToUiParams_.clear();
+    rtBlocksRequested_.store(0, std::memory_order_relaxed);
+    rtBlocksProcessed_.store(0, std::memory_order_relaxed);
+    rtBlocksFailed_.store(0, std::memory_order_relaxed);
+    lastProcessResult_.store(0, std::memory_order_relaxed);
+    rtEventsSubmitted_.store(0, std::memory_order_relaxed);
+    rtEventsProcessed_.store(0, std::memory_order_relaxed);
+    rtAudioProduced_.store(false, std::memory_order_relaxed);
 
     activeForRt_.store(true, std::memory_order_release);
     return true;
@@ -450,16 +452,6 @@ void Vst3UnifiedInstance::unloadOnUiThread() {
     }
 
     processData_.unprepare();
-
-    if (connectedBidirectional_ && component_ && controller_) {
-        FUnknownPtr<IConnectionPoint> compCP(component_);
-        FUnknownPtr<IConnectionPoint> ctrlCP(controller_);
-        if (compCP && ctrlCP) {
-            compCP->disconnect(ctrlCP);
-            ctrlCP->disconnect(compCP);
-        }
-        connectedBidirectional_ = false;
-    }
 
     if (controller_) {
         controller_->setComponentHandler(nullptr);
@@ -522,6 +514,8 @@ void Vst3UnifiedInstance::handleRestartComponentOnUiThread(int32 flags) {
     }
 }
 
+static constexpr char kStateMagic[8] = {'J', 'M', 'C', 'V', 'S', 'T', '3', 'S'};
+
 bool Vst3UnifiedInstance::applyStateBase64(const std::string& base64, std::string& errOut) {
     std::vector<uint8_t> bytes;
     if (!base64Decode(base64, bytes)) {
@@ -534,19 +528,47 @@ bool Vst3UnifiedInstance::applyStateBase64(const std::string& base64, std::strin
             errOut = "Instancia VST3 no cargada.";
             return;
         }
-        MemoryStream stream(bytes.data(), static_cast<TSize>(bytes.size()));
-        tresult compRes = component_->setState(&stream);
+        const uint8_t* compData = bytes.data();
+        size_t compLen = bytes.size();
+        const uint8_t* ctrlData = nullptr;
+        size_t ctrlLen = 0;
+
+        if (bytes.size() >= 16 && std::memcmp(bytes.data(), kStateMagic, 8) == 0) {
+            uint32_t cLen = 0;
+            uint32_t eLen = 0;
+            std::memcpy(&cLen, bytes.data() + 8, 4);
+            std::memcpy(&eLen, bytes.data() + 12, 4);
+            if (16ull + static_cast<uint64_t>(cLen) + static_cast<uint64_t>(eLen) <= bytes.size()) {
+                compData = bytes.data() + 16;
+                compLen = cLen;
+                if (eLen > 0) {
+                    ctrlData = bytes.data() + 16 + cLen;
+                    ctrlLen = eLen;
+                }
+            }
+        }
+
+        MemoryStream compStream(const_cast<uint8_t*>(compData), static_cast<TSize>(compLen));
+        tresult compRes = component_->setState(&compStream);
         if (compRes != kResultOk && compRes != kNotImplemented) {
             errOut = "IComponent::setState devolvio error.";
             return;
         }
         // Mandatory rewind to 0 before controller->setComponentState(stream)
-        stream.seek(0, IBStream::kIBSeekSet, nullptr);
+        compStream.seek(0, IBStream::kIBSeekSet, nullptr);
         if (controller_) {
-            tresult ctrlRes = controller_->setComponentState(&stream);
-            if (ctrlRes != kResultOk && ctrlRes != kNotImplemented) {
+            tresult ctrlCompRes = controller_->setComponentState(&compStream);
+            if (ctrlCompRes != kResultOk && ctrlCompRes != kNotImplemented) {
                 errOut = "IEditController::setComponentState devolvio error.";
                 return;
+            }
+            if (ctrlData && ctrlLen > 0) {
+                MemoryStream ctrlStream(const_cast<uint8_t*>(ctrlData), static_cast<TSize>(ctrlLen));
+                tresult ctrlRes = controller_->setState(&ctrlStream);
+                if (ctrlRes != kResultOk && ctrlRes != kNotImplemented) {
+                    errOut = "IEditController::setState devolvio error.";
+                    return;
+                }
             }
         }
         ok = true;
@@ -561,15 +583,34 @@ bool Vst3UnifiedInstance::captureStateBase64(std::string& base64Out, std::string
             errOut = "Instancia VST3 no cargada.";
             return;
         }
-        MemoryStream stream;
-        tresult res = component_->getState(&stream);
+        MemoryStream compStream;
+        tresult res = component_->getState(&compStream);
         if (res != kResultOk) {
             errOut = "IComponent::getState fallo.";
             return;
         }
-        const auto* data = reinterpret_cast<const uint8_t*>(stream.getData());
-        const size_t size = static_cast<size_t>(stream.getSize());
-        base64Out = base64Encode(data, size);
+        const auto* compData = reinterpret_cast<const uint8_t*>(compStream.getData());
+        const uint32_t compSize = static_cast<uint32_t>(std::max<TSize>(0, compStream.getSize()));
+
+        MemoryStream ctrlStream;
+        const uint8_t* ctrlData = nullptr;
+        uint32_t ctrlSize = 0;
+        if (controller_ && controller_->getState(&ctrlStream) == kResultOk && ctrlStream.getSize() > 0) {
+            ctrlData = reinterpret_cast<const uint8_t*>(ctrlStream.getData());
+            ctrlSize = static_cast<uint32_t>(ctrlStream.getSize());
+        }
+
+        std::vector<uint8_t> envelope;
+        envelope.reserve(16 + compSize + ctrlSize);
+        envelope.insert(envelope.end(), kStateMagic, kStateMagic + 8);
+        uint8_t hdr[8];
+        std::memcpy(hdr, &compSize, 4);
+        std::memcpy(hdr + 4, &ctrlSize, 4);
+        envelope.insert(envelope.end(), hdr, hdr + 8);
+        if (compData && compSize > 0) envelope.insert(envelope.end(), compData, compData + compSize);
+        if (ctrlData && ctrlSize > 0) envelope.insert(envelope.end(), ctrlData, ctrlData + ctrlSize);
+
+        base64Out = base64Encode(envelope.data(), envelope.size());
         ok = true;
     });
     return ok;
@@ -608,7 +649,11 @@ bool Vst3UnifiedInstance::enqueueParamNormalized(ParamID id, double normValue, i
 }
 
 bool Vst3UnifiedInstance::enqueueMidiEvent(const RtMidiEvent& ev) noexcept {
-    return uiToRtEvents_.push(ev);
+    const bool pushed = uiToRtEvents_.push(ev);
+    if (pushed) {
+        rtEventsSubmitted_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return pushed;
 }
 
 void Vst3UnifiedInstance::setOnParamChangedCallback(std::function<void(ParamID, double)> cb) {
@@ -773,7 +818,8 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
                                        float* outL,
                                        float* outR,
                                        int32_t numSamples,
-                                       const TransportBlockInfo& transport) noexcept {
+                                       const TransportBlockInfo& transport,
+                                       int32_t outputBusIndex) noexcept {
     if (!outL || !outR || numSamples <= 0) return;
 
     if (!activeForRt_.load(std::memory_order_acquire) || !processor_) {
@@ -790,6 +836,7 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
         return;
     }
 
+    rtBlocksRequested_.fetch_add(1, std::memory_order_relaxed);
     const int32_t n = std::min<int32_t>(numSamples, maxBlockSize_);
     processData_.numSamples = n;
 
@@ -807,12 +854,14 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
         }
     }
 
-    // Clear preallocated output buffers before process()
+    // Clear ALL preallocated output buses before process() (multi-out safe)
     if (processData_.numOutputs > 0 && processData_.outputs) {
-        auto& bus = processData_.outputs[0];
-        for (int32 ch = 0; ch < bus.numChannels; ++ch) {
-            if (bus.channelBuffers32 && bus.channelBuffers32[ch]) {
-                std::memset(bus.channelBuffers32[ch], 0, sizeof(float) * static_cast<size_t>(n));
+        for (int32 b = 0; b < processData_.numOutputs; ++b) {
+            auto& bus = processData_.outputs[b];
+            for (int32 ch = 0; ch < bus.numChannels; ++ch) {
+                if (bus.channelBuffers32 && bus.channelBuffers32[ch]) {
+                    std::memset(bus.channelBuffers32[ch], 0, sizeof(float) * static_cast<size_t>(n));
+                }
             }
         }
     }
@@ -833,8 +882,10 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
         }
     }
 
+    uint64_t drainedEvents = 0;
     RtMidiEvent me{};
     while (uiToRtEvents_.pop(me)) {
+        ++drainedEvents;
         const int32 off = std::max<int32>(0, std::min<int32>(n - 1, me.sampleOffset));
         const int16 ch = static_cast<int16>(me.channel & 0x0F);
 
@@ -881,8 +932,11 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
             }
         }
     }
+    if (drainedEvents > 0) {
+        rtEventsProcessed_.fetch_add(drainedEvents, std::memory_order_relaxed);
+    }
 
-    // 3. Populate full ProcessContext
+    // 3. Populate full ProcessContext (kPlaying is strictly honest!)
     const double sr = transport.sampleRate > 0.0 ? transport.sampleRate : sampleRate_;
     const double tempo = transport.tempo > 0.0 ? transport.tempo : 120.0;
     const int32 sigNum = transport.timeSigNum > 0 ? transport.timeSigNum : 4;
@@ -905,24 +959,38 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     const double beatsPerBar = static_cast<double>(sigNum) * (4.0 / static_cast<double>(sigDen));
     processContext_.barPositionMusic = beatsPerBar > 0.0 ? std::floor(quarterNotes / beatsPerBar) * beatsPerBar : 0.0;
 
-    // 4. Execute IAudioProcessor::process()
-    processor_->process(processData_);
-    rtBlocksProcessed_.fetch_add(1, std::memory_order_relaxed);
+    // 4. Execute IAudioProcessor::process() and VALIDATE tresult
+    const tresult procRes = processor_->process(processData_);
+    lastProcessResult_.store(static_cast<int32_t>(procRes), std::memory_order_relaxed);
+    const bool procOk = (procRes == kResultOk || procRes == kNotImplemented);
+    if (procOk) {
+        rtBlocksProcessed_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        rtBlocksFailed_.fetch_add(1, std::memory_order_relaxed);
+    }
 
-    // 5. Copy sanitized output audio (strip NaN/Inf)
-    if (processData_.numOutputs > 0 && processData_.outputs) {
-        auto& bus = processData_.outputs[0];
+    // 5. Copy sanitized output audio from selected output bus (strip NaN/Inf)
+    bool produced = false;
+    if (procOk && processData_.numOutputs > 0 && processData_.outputs) {
+        const int32 busIdx = (outputBusIndex >= 0 && outputBusIndex < processData_.numOutputs) ? outputBusIndex : 0;
+        auto& bus = processData_.outputs[busIdx];
         const float* srcL = (bus.numChannels >= 1 && bus.channelBuffers32) ? bus.channelBuffers32[0] : nullptr;
         const float* srcR = (bus.numChannels >= 2 && bus.channelBuffers32) ? bus.channelBuffers32[1] : srcL;
         for (int32_t i = 0; i < n; ++i) {
             float l = srcL ? srcL[i] : 0.0f;
             float r = srcR ? srcR[i] : 0.0f;
-            outL[i] = std::isfinite(l) ? l : 0.0f;
-            outR[i] = std::isfinite(r) ? r : 0.0f;
+            l = std::isfinite(l) ? l : 0.0f;
+            r = std::isfinite(r) ? r : 0.0f;
+            outL[i] = l;
+            outR[i] = r;
+            if (std::fabs(l) > 1e-6f || std::fabs(r) > 1e-6f) produced = true;
         }
     } else {
         std::memset(outL, 0, sizeof(float) * static_cast<size_t>(n));
         std::memset(outR, 0, sizeof(float) * static_cast<size_t>(n));
+    }
+    if (produced) {
+        rtAudioProduced_.store(true, std::memory_order_relaxed);
     }
     if (n < numSamples) {
         std::memset(outL + n, 0, sizeof(float) * static_cast<size_t>(numSamples - n));

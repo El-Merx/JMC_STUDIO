@@ -1,12 +1,12 @@
 {
-  "version": "3.5.4",
-  "codename": "UNIFIED WORKFLOW & AUDIO INTEGRITY",
-  "releaseDate": "2026-12-01",
+  "version": "4.0.0",
+  "codename": "UNIFIED AUDIO ARCHITECTURE",
+  "releaseDate": "2026-12-02",
   "highlights": [
-    "MIDI/VSTi multipista atómico con canal de salida y mapa de batería",
-    "Monitoreo vocal mono centrado y modo baja latencia ASIO/WASAPI",
-    "Grabación A/V con fuente digital interna VSTi sin loopback ni clic",
-    "Buses de grupo reales, JMC Browser Drag & Drop e Inspector en Estudio",
-    "Instalador gráfico comercial sin consola PowerShell y splash por tema"
+    "Motor de audio C++ unificado (jmc-audio-engine) con ASIO / WASAPI Exclusive y WinMM MIDI",
+    "Host VST3 SDK 3.8.1 (MIT) instancia única (IComponent + IAudioProcessor + IEditController) con multi-out",
+    "Buses de grupo persistentes, PDC automático, relojes formales separados y bounce WAV offline",
+    "Estado canónico estilo Studio One, sincronía A/V por clip y telemetría honesta SIGNAL TRACE",
+    "Instalador comercial Windows x64 compilado con MSVC x64 y suite de certificación física incluida"
   ]
 }

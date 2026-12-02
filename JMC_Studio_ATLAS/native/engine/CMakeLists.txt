@@ -1,9 +1,17 @@
 cmake_minimum_required(VERSION 3.19)
+cmake_policy(SET CMP0091 NEW)
 project(jmc_audio_engine LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Static MSVC CRT (/MT) so native binaries run on any Windows x64 PC without VC++ redistributable issues
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  add_compile_options(/utf-8 /W3 /EHsc)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 
 include(FetchContent)
 
@@ -48,7 +56,7 @@ target_include_directories(jmc_vst3_unified PUBLIC
 )
 target_link_libraries(jmc_vst3_unified PUBLIC sdk_hosting)
 if(WIN32)
-  target_link_libraries(jmc_vst3_unified PUBLIC ole32 user32 gdi32 avrt shell32 uuid)
+  target_link_libraries(jmc_vst3_unified PUBLIC ole32 oleaut32 user32 gdi32 avrt shell32 uuid)
 else()
   target_link_libraries(jmc_vst3_unified PUBLIC dl pthread)
 endif()
@@ -67,26 +75,39 @@ if(WIN32)
 else()
   target_link_libraries(jmc-vst3-scanner PRIVATE dl pthread)
 endif()
-set_target_properties(jmc-vst3-scanner PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT})
+set_target_properties(jmc-vst3-scanner PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT}
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE ${JMC_OUT}
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG ${JMC_OUT}
+)
 
-# Unified VST3 real plugin verification runner (Fase 2 Gate / T-01)
+# Unified VST3 real plugin verification runner (T-01)
 add_executable(jmc-vst3-unified-test vst3_unified_test.cpp)
 target_link_libraries(jmc-vst3-unified-test PRIVATE jmc_vst3_unified)
 if(WIN32 AND MINGW)
   target_link_libraries(jmc-vst3-unified-test PRIVATE -static)
 endif()
-set_target_properties(jmc-vst3-unified-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT})
+set_target_properties(jmc-vst3-unified-test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT}
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE ${JMC_OUT}
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG ${JMC_OUT}
+)
 
-# Unified C++ Audio Engine binary (Fase 3: ASIO/WASAPI + AudioGraph + Vst3UnifiedInstance + PDC + DRY Capture + Offline Bounce)
+# Unified C++ Audio Engine binary (ATLAS 4.0: ASIO/WASAPI + WinMM MIDI + AudioGraph + Buses + VST3 + PDC + DRY Capture + Offline Bounce)
 add_executable(jmc-audio-engine
   audio_graph.cpp
+  win_audio_driver.cpp
   engine_main.cpp
 )
 target_link_libraries(jmc-audio-engine PRIVATE jmc_vst3_unified)
 if(WIN32)
-  target_link_libraries(jmc-audio-engine PRIVATE winmm propsys)
+  target_link_libraries(jmc-audio-engine PRIVATE winmm propsys advapi32 ole32 oleaut32 uuid avrt)
   if(MINGW)
     target_link_libraries(jmc-audio-engine PRIVATE -static)
   endif()
 endif()
-set_target_properties(jmc-audio-engine PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT})
+set_target_properties(jmc-audio-engine PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT}
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE ${JMC_OUT}
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG ${JMC_OUT}
+)

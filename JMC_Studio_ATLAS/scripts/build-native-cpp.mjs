@@ -1,4 +1,4 @@
-// Builds the C++17 native components (jmc-vst3-host, reference VST3 bundles, later jmc-signal-engine) with CMake.
+// Builds the C++17 native components (jmc-audio-engine + jmc-vst3-scanner via MSVC x64 on Windows, plus reference VST3 bundles).
 // Usage: node scripts/build-native-cpp.mjs [--if-missing] [--cross-win]
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -30,12 +30,24 @@ for (const comp of ['vst3', 'signal', 'engine']) {
   const src = path.join(nativeDir, comp);
   if (!fs.existsSync(path.join(src, 'CMakeLists.txt'))) continue;
   const build = path.join(src, crossWin ? 'build-win' : 'build');
-  const cfg = ['-S', src, '-B', build, '-DCMAKE_BUILD_TYPE=Release'];
+  const cfg = ['-S', src, '-B', build];
   if (crossWin) {
-    cfg.push('-DCMAKE_SYSTEM_NAME=Windows', '-DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc',
-      '-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++', `-DJMC_OUT=${path.join(nativeDir, 'bin-win')}`);
+    cfg.push('-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_SYSTEM_NAME=Windows',
+      '-DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc',
+      '-DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++',
+      `-DJMC_OUT=${path.join(nativeDir, 'bin-win')}`);
   } else if (isWin) {
-    cfg.push('-G', process.env.JMC_CMAKE_GENERATOR || 'MinGW Makefiles');
+    if (comp === 'engine') {
+      // ATLAS 4.0 Phase 10: Compile unified audio engine + VST3 scanner with MSVC x64 (Visual Studio 17 2022)
+      const gen = process.env.JMC_ENGINE_GENERATOR || 'Visual Studio 17 2022';
+      cfg.push('-G', gen);
+      if (gen.includes('Visual Studio')) cfg.push('-A', 'x64');
+      else cfg.push('-DCMAKE_BUILD_TYPE=Release');
+    } else {
+      cfg.push('-DCMAKE_BUILD_TYPE=Release', '-G', process.env.JMC_CMAKE_GENERATOR || 'MinGW Makefiles');
+    }
+  } else {
+    cfg.push('-DCMAKE_BUILD_TYPE=Release');
   }
   run('cmake', cfg);
   const buildArgs = ['--build', build, '--config', 'Release', '-j', jobs];

@@ -378,8 +378,20 @@ export default function App() {
         if (active && data.telemetry.playing) {
           const targetSec = nativeMasterClock.getInterpolatedProjectTimeSec();
           setCurrentTimeSec(targetSec);
-          videoElementsRef.current.forEach((el) => {
-            syncVideoElementToMasterClock(el, targetSec);
+          const trackList = activeTracksRef.current;
+          videoElementsRef.current.forEach((el, trackId) => {
+            const track = trackList.find((t) => t.id === trackId);
+            if (!track || track.audioOnly || !track.videoUrl) return;
+            const plan = visualPlan(targetSec, track);
+            if (!plan.shouldPlay || plan.delayBeforePlaySec > 0.01) {
+              if (!el.paused) {
+                try { el.pause(); } catch { /* ignore */ }
+              }
+              return;
+            }
+            const maxDur = Number.isFinite(el.duration) && el.duration > 0.05 ? el.duration - 0.03 : plan.mediaTimeSec;
+            const clampedSec = Math.max(0, Math.min(plan.mediaTimeSec, maxDur));
+            syncVideoElementToMasterClock(el, clampedSec);
           });
         }
       } catch {

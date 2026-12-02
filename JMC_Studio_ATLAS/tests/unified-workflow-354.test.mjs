@@ -176,16 +176,16 @@ test('U01, U04, U05, U08: 4-track MIDI+VSTi atomic playback, non-destructive dru
   }
 });
 
-test('U10: Version 3.5.4 single source of truth & multi-theme splash coherence (no 3.1.0 stale text)', () => {
+test('U10: Version 4.0.0 single source of truth & multi-theme splash coherence (no 3.1.0 stale text)', () => {
   const verJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'version.json'), 'utf8'));
   const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
   const startupHtml = fs.readFileSync(path.join(rootDir, 'desktop', 'startup.html'), 'utf8');
   const setupGo = fs.readFileSync(path.join(repoRoot, 'constructor_setup', 'main.go'), 'utf8');
 
-  assert.equal(verJson.version, '3.5.4');
-  assert.equal(pkgJson.version, '3.5.4');
-  assert.ok(setupGo.includes('const installerVersion = "3.5.4"'), 'Setup.exe Go installerVersion must be 3.5.4');
-  assert.ok(startupHtml.includes('3.5.4'), 'startup.html must display 3.5.4');
+  assert.equal(verJson.version, '4.0.0');
+  assert.equal(pkgJson.version, '4.0.0');
+  assert.ok(setupGo.includes('const installerVersion = "4.0.0"'), 'Setup.exe Go installerVersion must be 4.0.0');
+  assert.ok(startupHtml.includes('4.0.0'), 'startup.html must display 4.0.0');
   assert.ok(!startupHtml.includes('3.1.0'), 'startup.html must NOT contain obsolete 3.1.0');
   assert.ok(startupHtml.includes('Obsidian Mint') && startupHtml.includes('AI Violet') && startupHtml.includes('Studio Gold'),
     'startup.html must support all 3 Flagship Glass themes from frame 1');

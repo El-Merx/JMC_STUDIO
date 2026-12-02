@@ -1,10 +1,10 @@
-"""CI-only deployable payload for JMC Studio ATLAS 3.5.4. No JS source/dev toolchain ships in the installed app."""
+"""CI-only deployable payload for JMC Studio ATLAS 4.0.0. No JS source/dev toolchain ships in the installed app."""
 import argparse, hashlib, json, pathlib, re, shutil, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP = ROOT / 'JMC_Studio_ATLAS'
 OUT = ROOT / '.ci-output'
-VERSION = '3.5.4'
+VERSION = '4.0.0'
 
 
 def sha(p: pathlib.Path) -> str:
@@ -86,8 +86,9 @@ def main() -> None:
     for n in ('Uninstall.ps1', 'MusicConfig.ps1', 'Diagnostico.ps1', 'certify-atlas-physical.mjs'):
         if (APP / 'scripts' / n).is_file():
             shutil.copy2(APP / 'scripts' / n, dest / 'scripts' / n)
-    for n in ('Configurar_Musica_ATLAS.cmd', 'Diagnostico_JMC.cmd'):
-        shutil.copy2(APP / n, dest / n)
+    for n in ('Configurar_Musica_ATLAS.cmd', 'Diagnostico_JMC.cmd', 'Diagnostico_ATLAS.cmd'):
+        if (APP / n).is_file():
+            shutil.copy2(APP / n, dest / n)
 
     shutil.copytree(OUT / 'runtime', dest / 'runtime')
     shutil.copy2(OUT / 'runtime-verified.json', dest / 'runtime-verified.json')

@@ -92,7 +92,18 @@ struct UnifiedPluginMeta {
     uint32_t tailSamples = 0;
     int32_t audioInputChannels = 0;
     int32_t audioOutputChannels = 0;
+    int32_t audioOutputBusCount = 1;
     bool hasEventInput = false;
+};
+
+struct Vst3ProcessDiagnostics {
+    uint64_t blocksRequested = 0;
+    uint64_t blocksSucceeded = 0;
+    uint64_t blocksFailed = 0;
+    int32_t lastProcessResult = 0;
+    uint64_t eventsSubmitted = 0;
+    uint64_t eventsProcessed = 0;
+    bool audioProduced = false;
 };
 
 class Vst3UnifiedInstance {
@@ -117,7 +128,8 @@ public:
     int32_t latencySamples() const noexcept { return latencySamples_.load(std::memory_order_acquire); }
 
     // State hydration (dispatched to Vst3UiThread):
-    // Calls component->setState(stream), rewinds to 0, then controller->setComponentState(stream).
+    // Calls component->setState(stream), rewinds to 0, calls controller->setComponentState(stream),
+    // and restores controller->setState(ctrlStream) when present in JMCVST3S envelope.
     bool applyStateBase64(const std::string& base64, std::string& errOut);
     bool captureStateBase64(std::string& base64Out, std::string& errOut);
 
@@ -144,12 +156,26 @@ public:
                       float* outL,
                       float* outR,
                       int32_t numSamples,
-                      const TransportBlockInfo& transport) noexcept;
+                      const TransportBlockInfo& transport,
+                      int32_t outputBusIndex = 0) noexcept;
 
     // Diagnostics counters (atomic, lock-free)
     uint64_t rtBlocksProcessed() const noexcept { return rtBlocksProcessed_.load(std::memory_order_relaxed); }
+    uint64_t rtBlocksFailed() const noexcept { return rtBlocksFailed_.load(std::memory_order_relaxed); }
+    int32_t lastProcessResult() const noexcept { return lastProcessResult_.load(std::memory_order_relaxed); }
     uint64_t rtOutputParamUpdates() const noexcept { return rtOutputParamUpdates_.load(std::memory_order_relaxed); }
     uint64_t uiParamEditsReceived() const noexcept { return uiParamEditsReceived_.load(std::memory_order_relaxed); }
+    Vst3ProcessDiagnostics getDiagnostics() const noexcept {
+        return {
+            rtBlocksRequested_.load(std::memory_order_relaxed),
+            rtBlocksProcessed_.load(std::memory_order_relaxed),
+            rtBlocksFailed_.load(std::memory_order_relaxed),
+            lastProcessResult_.load(std::memory_order_relaxed),
+            rtEventsSubmitted_.load(std::memory_order_relaxed),
+            rtEventsProcessed_.load(std::memory_order_relaxed),
+            rtAudioProduced_.load(std::memory_order_relaxed)
+        };
+    }
 
 private:
     class ComponentHandlerImpl;
@@ -178,7 +204,6 @@ private:
     Steinberg::Vst::IAudioProcessor* processor_ = nullptr;
     Steinberg::Vst::IEditController* controller_ = nullptr;
     Steinberg::IPtr<ComponentHandlerImpl> componentHandler_;
-    bool connectedBidirectional_ = false;
     bool processingStarted_ = false;
     bool componentActive_ = false;
 
@@ -216,7 +241,13 @@ private:
     UnifiedPluginMeta meta_;
 
     std::function<void(Steinberg::Vst::ParamID, double)> onParamChanged_;
+    std::atomic<uint64_t> rtBlocksRequested_{0};
     std::atomic<uint64_t> rtBlocksProcessed_{0};
+    std::atomic<uint64_t> rtBlocksFailed_{0};
+    std::atomic<int32_t> lastProcessResult_{0};
+    std::atomic<uint64_t> rtEventsSubmitted_{0};
+    std::atomic<uint64_t> rtEventsProcessed_{0};
+    std::atomic<bool> rtAudioProduced_{false};
     std::atomic<uint64_t> rtOutputParamUpdates_{0};
     std::atomic<uint64_t> uiParamEditsReceived_{0};
 };

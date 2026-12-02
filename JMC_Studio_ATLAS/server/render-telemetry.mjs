@@ -5,7 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-let telemetryVersion='3.5.4';try{telemetryVersion=JSON.parse(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../version.json'),'utf8')).version||telemetryVersion;}catch{}
+let telemetryVersion='4.0.0';try{telemetryVersion=JSON.parse(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../version.json'),'utf8')).version||telemetryVersion;}catch{}
 export function traceProcess(exe,args,{binaryStdout=false,jobId=null}={}) {
  const dir=process.env.JMC_RENDER_LOG_DIR||path.join(process.env.LOCALAPPDATA||homedir(),'JMCStudioAtlas','logs','render');
  mkdirSync(dir,{recursive:true});

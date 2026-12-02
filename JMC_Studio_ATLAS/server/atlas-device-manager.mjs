@@ -926,7 +926,7 @@ export function createAtlasDeviceManager(opts = {}) {
     return {
       generatedAt: new Date().toISOString(),
       app: 'JMC Studio ATLAS — Unified Core',
-      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '3.5.4'; } })(),
+      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.0.0'; } })(),
       commit: process.env.JMC_BUILD_COMMIT || 'unverified',
       host: {
         platform: process.platform,
@@ -950,14 +950,68 @@ export function createAtlasDeviceManager(opts = {}) {
       const p = url.pathname;
       if (p === '/api/audio/device/status' && req.method === 'GET') {
         if (proc && proc.exitCode === null) sendCommand({ cmd: 'status' });
-        return sendJson(res, 200, getStatus());
+        const st = getStatus();
+        if (unifiedBridge.isRunning()) {
+          const u = unifiedBridge.getLatestTelemetry();
+          st.unifiedEngine = { running: true, telemetry: u };
+          if (u) {
+            st.nativeActive = Boolean(u.isPhysical);
+            st.active = {
+              ...st.active,
+              running: true,
+              backend: u.effectiveBackend || st.active.backend,
+              openedDevice: u.driverName || st.active.openedDevice,
+              effectiveSampleRate: u.sampleRate || st.active.effectiveSampleRate,
+              effectiveBuffer: u.blockSize || st.active.effectiveBuffer,
+              inputChannels: u.inputChannels ?? st.active.inputChannels,
+              outputChannels: u.outputChannels ?? st.active.outputChannels,
+              inputLatencyFrames: u.inputLatencySamples ?? st.active.inputLatencyFrames,
+              outputLatencyFrames: u.outputLatencySamples ?? st.active.outputLatencyFrames,
+              disconnected: Boolean(u.disconnected),
+              callbackCount: u.callbacksProcessed || 0,
+              xruns: u.xruns || 0,
+              overruns: u.overruns || 0,
+              masterPeakL: u.masterPeakL || 0,
+              masterPeakR: u.masterPeakR || 0,
+              loopback: u.loopback || st.active.loopback,
+            };
+            st.state = u.disconnected ? 'disconnected' : (u.recording ? 'recording' : 'active');
+          }
+        }
+        return sendJson(res, 200, st);
       }
       if (p === '/api/audio/device/configure' && req.method === 'POST') {
         const body = await readJson(req);
+        const reqBackend = String(body.backend || '').toLowerCase();
+        const isUnifiedBackend = reqBackend === 'asio' || reqBackend === 'wasapi-exclusive' || reqBackend === 'wasapi-shared';
+        if (isUnifiedBackend && body.engine !== 'legacy' && unifiedBridge.isAvailable()) {
+          await stopNativeDuplex();
+          if (!unifiedBridge.isRunning()) await unifiedBridge.start();
+          const openRes = await unifiedBridge.openDevice({
+            backend: reqBackend,
+            inputDeviceId: body.deviceId || body.inputDeviceId || '',
+            outputDeviceId: body.outputDeviceId || '',
+            sampleRate: Number(body.sampleRate) || 48000,
+            blockSize: Number(body.bufferSize || body.blockSize) || 128,
+            outPairL: Number(body.mainOutputPairLeft ?? 0),
+            outPairR: Number(body.mainOutputPairRight ?? 1),
+          });
+          if (!openRes.ok) {
+            transitionState('driver_error', openRes.error || `Error abriendo ${reqBackend}`);
+            return sendJson(res, 422, { ok: false, error: openRes.error || `No se pudo abrir ${reqBackend}`, status: getStatus() });
+          }
+          liveEngineRef?.setUnifiedEngineActive?.(true);
+          transitionState('active', null);
+          return sendJson(res, 200, { ok: true, unified: true, device: openRes, status: getStatus() });
+        }
         const result = await configure(body);
         return sendJson(res, result.ok ? 200 : 422, result);
       }
       if (p === '/api/audio/device/close' && req.method === 'POST') {
+        liveEngineRef?.setUnifiedEngineActive?.(false);
+        if (unifiedBridge.isRunning()) {
+          await unifiedBridge.closeDevice().catch(() => {});
+        }
         await stopNativeDuplex();
         transitionState('closed', null);
         return sendJson(res, 200, { ok: true, status: getStatus() });
@@ -980,6 +1034,9 @@ export function createAtlasDeviceManager(opts = {}) {
       }
       if (p === '/api/audio/device/master' && req.method === 'POST') {
         const body = await readJson(req);
+        if (unifiedBridge.isRunning()) {
+          await unifiedBridge.setMaster(Number(body.gain ?? 1.0), Boolean(body.muted)).catch(() => {});
+        }
         return sendJson(res, 200, setMaster(body));
       }
       if (p === '/api/audio/device/loopback' && req.method === 'POST') {
@@ -987,15 +1044,23 @@ export function createAtlasDeviceManager(opts = {}) {
         const result = await runLoopbackCalibration(body);
         return sendJson(res, result.ok ? 200 : 422, result);
       }
+      if (p === '/api/audio/unified/devices' && req.method === 'GET') {
+        if (!unifiedBridge.isAvailable()) {
+          return sendJson(res, 503, { ok: false, error: 'jmc-audio-engine no disponible.' });
+        }
+        if (!unifiedBridge.isRunning()) await unifiedBridge.start();
+        return sendJson(res, 200, await unifiedBridge.listDevices());
+      }
       if (p === '/api/audio/unified/start' && req.method === 'POST') {
         const body = await readJson(req);
         const resStart = await unifiedBridge.start();
+        let openRes = null;
         if (body.backend) {
-          const openRes = await unifiedBridge.openDevice(body);
+          openRes = await unifiedBridge.openDevice(body);
           if (!openRes.ok) return sendJson(res, 422, openRes);
         }
         liveEngineRef?.setUnifiedEngineActive?.(true);
-        return sendJson(res, 200, { ok: true, ...resStart });
+        return sendJson(res, 200, { ok: true, ...resStart, ...(openRes ? { device: openRes } : {}) });
       }
       if (p === '/api/audio/unified/stop' && req.method === 'POST') {
         liveEngineRef?.setUnifiedEngineActive?.(false);
@@ -1016,6 +1081,11 @@ export function createAtlasDeviceManager(opts = {}) {
       }
       if (p === '/api/audio/diagnostics/export' && req.method === 'GET') {
         const report = await buildDiagnosticReport(extraSources);
+        report.unifiedEngine = {
+          available: unifiedBridge.isAvailable(),
+          running: unifiedBridge.isRunning(),
+          telemetry: unifiedBridge.getLatestTelemetry(),
+        };
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
