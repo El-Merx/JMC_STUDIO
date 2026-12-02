@@ -171,6 +171,7 @@ struct MonitorChannelAtomic {
     std::atomic<bool> compEnabled{false};
     std::atomic<float> reverbSend{0.0f}; // 0..1
     std::atomic<bool> extFxBypass{false}; // true when routed through external VST3 insert chain (prevents dry+wet double monitor)
+    std::atomic<bool> invalidChannel{false}; // BUG-018: true if requested physical channel is out of range (outputs silence, NEVER clamps)
     std::atomic<uint32_t> eqVersion{0};
     std::atomic<float> peakOut{0.0f};
 };
@@ -348,23 +349,28 @@ public:
                     const bool solo = c.solo.load(std::memory_order_relaxed);
                     const bool audible = !muted && (!anySolo || solo);
 
-                    const int32_t idxL = std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(nIn) - 1, c.inputChL.load(std::memory_order_relaxed)));
-                    const int32_t idxR = std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(nIn) - 1, c.inputChR.load(std::memory_order_relaxed)));
+                    const int32_t rawL = c.inputChL.load(std::memory_order_relaxed);
+                    const int32_t rawR = c.inputChR.load(std::memory_order_relaxed);
                     const bool isStereo = c.stereo.load(std::memory_order_relaxed);
                     const bool isMonoSum = c.monoSum.load(std::memory_order_relaxed);
+                    const bool validL = rawL >= 0 && static_cast<size_t>(rawL) < nIn;
+                    const bool validR = rawR >= 0 && static_cast<size_t>(rawR) < nIn;
+                    const bool chValid = (isStereo || isMonoSum) ? (validL && validR) : validL;
+                    channels_[ch].invalidChannel.store(!chValid, std::memory_order_relaxed);
+                    if (!chValid) continue;
                     const float trim = c.inputTrim.load(std::memory_order_relaxed);
 
                     float sL = 0.0f, sR = 0.0f;
                     if (isStereo) {
-                        sL = row[idxL] * trim;
-                        sR = row[idxR] * trim;
+                        sL = row[static_cast<size_t>(rawL)] * trim;
+                        sR = row[static_cast<size_t>(rawR)] * trim;
                     } else if (isMonoSum) {
-                        float m = (row[idxL] + row[idxR]) * 0.70710678f * trim;
+                        float m = (row[static_cast<size_t>(rawL)] + row[static_cast<size_t>(rawR)]) * 0.70710678f * trim;
                         sL = m;
                         sR = m;
                     } else {
-                        // TRUE MONO INPUT: read physical mono channel once
-                        float m = row[idxL] * trim;
+                        // BUG-018 STRICT MONO ISOLATION: read ONLY physical channel rawL; never touch rawR
+                        float m = row[static_cast<size_t>(rawL)] * trim;
                         sL = m;
                         sR = m;
                     }

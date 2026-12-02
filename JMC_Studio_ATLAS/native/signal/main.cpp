@@ -182,6 +182,11 @@ public:
                             v = static_cast<float>(ch0Amp * std::sin(2.0 * kPi * ch0Freq * t));
                         } else if (c == 1) {
                             v = static_cast<float>(ch1Amp * std::sin(2.0 * kPi * ch1Freq * t));
+                        } else if (c == 2) {
+                            v = static_cast<float>(0.45 * std::sin(2.0 * kPi * 660.0 * t));
+                        } else if (c == 3) {
+                            // Periodic impulse every 4096 samples for channel isolation & timing tests
+                            v = ((total + i) % 4096 == 0) ? 0.8f : 0.0f;
                         } else {
                             v = static_cast<float>(0.25 * std::sin(2.0 * kPi * (110.0 * (c + 1)) * t));
                         }
@@ -196,6 +201,7 @@ public:
                     // Rewind lbPos for the block so read/write align sample-accurately
                     lbPos = (lbPos + lbDelay.size() - (block % lbDelay.size())) % lbDelay.size();
                 }
+                absSamplePos.store(total, std::memory_order_release);
                 cb(inBuf.data(), outBuf.data(), block, nIn, nOut);
                 if (loopbackDelaySamples > 0 && nOut > 0) {
                     for (size_t i = 0; i < block; ++i) {
@@ -555,21 +561,33 @@ static int cmdDuplex() {
     SpscRing extPcmRing(extRingCap, 2);
     std::atomic<uint64_t> extUnderruns{0}, extOverruns{0}, extFramesPushed{0};
 
-    // Lock-free physical input tap ring (ASIO mic -> Node VST3 FX chain e.g. MANTRA -> Master -> ASIO out, BUG-012)
-    SpscRing tapInRing(extRingCap, 2);
-    std::atomic<bool> tapEnabled{false};
-    std::atomic<uint32_t> tapTrackId{0};
-    std::atomic<int32_t> tapChL{0};
-    std::atomic<int32_t> tapChR{1};
-    std::atomic<bool> tapStereo{false};
-    std::atomic<bool> tapMonoSum{false};
+    // Multi-track lock-free physical input tap array (ASIO mics -> Node VST3 FX chains e.g. MANTRA, Section 30)
+    static constexpr size_t kMaxInputTaps = 8;
+    struct InputTapSlot {
+        std::unique_ptr<SpscRing> ring;
+        std::atomic<bool> enabled{false};
+        std::atomic<uint32_t> trackId{0};
+        std::atomic<int32_t> chL{0};
+        std::atomic<int32_t> chR{1};
+        std::atomic<bool> stereo{false};
+        std::atomic<bool> monoSum{false};
+        std::atomic<bool> invalidChannel{false};
+    };
+    std::array<InputTapSlot, kMaxInputTaps> tapSlots;
+    for (size_t i = 0; i < kMaxInputTaps; ++i) {
+        tapSlots[i].ring = std::make_unique<SpscRing>(extRingCap, 2);
+    }
 
-    // ASIO/WASAPI hardware clock tick counters (sent as 16-byte JMCK packets to pace Node engine without drift, BUG-015)
+    // ASIO/WASAPI hardware clock tick counters (32-byte JMCK packets with sessionId, clockEpoch & 64-bit absSamplePos)
+    const uint32_t duplexSessionId = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() & 0x7FFFFFFFu);
     std::atomic<uint32_t> clockSeq{0};
     std::atomic<uint32_t> clockFrames{info.effectiveBuffer};
     std::atomic<uint32_t> clockReadable{0};
+    std::atomic<uint64_t> clockAbsSample{0};
+    std::atomic<uint32_t> clockEpochAtom{dev->clockEpoch.load(std::memory_order_relaxed)};
 
-    // Optional output dump ring for deterministic automated QA verification (Cases A-H)
+    // Optional output dump ring for deterministic automated QA verification (Cases A-I)
     const std::string dumpOutPath = arg("dump-out-wav");
     std::unique_ptr<SpscRing> dumpRing;
     std::atomic<bool> stopDump{false};
@@ -613,9 +631,10 @@ static int cmdDuplex() {
         });
     }
 
-    // Hardened live recording state inside the single authoritative full-duplex session (BUG-008)
+    // Hardened live recording state inside the single authoritative full-duplex session (Capture Core Integrity)
     struct LiveRecState {
         std::atomic<bool> active{false};
+        std::atomic<bool> inCallback{false};
         std::atomic<bool> stopFlag{false};
         std::atomic<bool> storageError{false};
         std::string format = "float32";
@@ -624,8 +643,13 @@ static int cmdDuplex() {
         std::unique_ptr<SpscRing> ring;
         std::vector<float> cbScratch;
         std::thread writerThread;
-        std::atomic<uint64_t> capturedFrames{0};
-        std::atomic<uint64_t> overrunFrames{0};
+        std::atomic<int64_t> firstSamplePos{-1};
+        std::atomic<int64_t> lastSamplePos{-1};
+        std::atomic<uint64_t> receivedFrames{0};
+        std::atomic<uint64_t> capturedFrames{0};   // frames actually written to ring
+        std::atomic<uint64_t> overrunFrames{0};    // frames dropped due to ring full
+        std::atomic<uint64_t> pendingGapPad{0};    // dropped frames to pad with silence in WAV so timeline never shortens
+        std::atomic<uint64_t> gapCount{0};
         std::vector<uint64_t> writtenPerCh;
         std::vector<double> peakPerCh;
         std::vector<double> sumSqPerCh;
@@ -641,7 +665,11 @@ static int cmdDuplex() {
             res.set("recording", JsonValue::makeBool(false));
             return res;
         }
+        // Safe stop: clear active first, wait for any in-flight RT callback to exit capture section, then signal writer drain
         liveRec.active.store(false, std::memory_order_release);
+        for (int spin = 0; spin < 200 && liveRec.inCallback.load(std::memory_order_acquire); ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         liveRec.stopFlag.store(true, std::memory_order_release);
         if (liveRec.writerThread.joinable()) liveRec.writerThread.join();
         uint64_t minWritten = 0;
@@ -665,11 +693,18 @@ static int cmdDuplex() {
         if (hadStorageErr) res.set("error", JsonValue::makeString("disk_write_error"));
         res.set("event", JsonValue::makeString("record_done"));
         res.set("backend", JsonValue::makeString(info.backend));
+        res.set("sessionId", JsonValue::makeInt(static_cast<int64_t>(duplexSessionId)));
+        res.set("clockEpoch", JsonValue::makeInt(static_cast<int64_t>(dev->clockEpoch.load())));
         res.set("sampleRate", JsonValue::makeInt(info.effectiveSampleRate));
         res.set("format", JsonValue::makeString(liveRec.format));
+        res.set("firstSamplePos", JsonValue::makeInt(liveRec.firstSamplePos.load()));
+        res.set("lastSamplePos", JsonValue::makeInt(liveRec.lastSamplePos.load()));
+        res.set("receivedFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.receivedFrames.load())));
         res.set("capturedFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.capturedFrames.load())));
         res.set("writtenFrames", JsonValue::makeInt(static_cast<int64_t>(minWritten)));
+        res.set("droppedFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.overrunFrames.load())));
         res.set("overrunFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.overrunFrames.load())));
+        res.set("gapCount", JsonValue::makeInt(static_cast<int64_t>(liveRec.gapCount.load())));
         res.set("deviceXruns", JsonValue::makeInt(static_cast<int64_t>(dev->deviceXruns.load())));
         res.set("storageError", JsonValue::makeBool(hadStorageErr));
         res.set("files", std::move(files));
@@ -693,8 +728,8 @@ static int cmdDuplex() {
 
     // Start local-only 127.0.0.1 full-duplex binary TCP socket:
     //   RX (Node -> C++): JMCP [0x50434d4a, frames, f32 L/R interleaved] (VSTi/FX Master -> ASIO output)
-    //   TX (C++ -> Node): JMCK [0x4b434d4a, frames, extReadable, seq] (ASIO hardware clock demand tick)
-    //                     JMCI [0x49434d4a, trackId, frames, f32 L/R interleaved] (ASIO physical mic -> MANTRA/VST3 FX)
+    //   TX (C++ -> Node): JMCK [0x4b434d4a, frames, extReadable, seq, sessionId, clockEpoch, absSampleLo, absSampleHi] (32 bytes)
+    //                     JMCI [0x49434d4a, trackId, frames, f32 L/R interleaved] (ASIO physical mics -> VST3 FX chains)
     SockT listenSock = socket(AF_INET, SOCK_STREAM, 0);
     int pcmPort = 0;
     std::atomic<bool> stopNet{false};
@@ -733,7 +768,7 @@ static int cmdDuplex() {
                     int one = 1;
                     setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
 
-                    // Dedicated TX thread on same local TCP socket for JMCK clock ticks + JMCI mic tap
+                    // Dedicated TX thread on same local TCP socket for 32-byte JMCK clock ticks + multi-track JMCI mic taps
                     std::atomic<bool> cliClosed{false};
                     std::thread txThread([&, cli] {
                         uint32_t lastSentSeq = clockSeq.load(std::memory_order_acquire);
@@ -743,31 +778,44 @@ static int cmdDuplex() {
                             uint32_t curSeq = clockSeq.load(std::memory_order_acquire);
                             if (curSeq != lastSentSeq) {
                                 lastSentSeq = curSeq;
-                                uint32_t pkt[4] = {
+                                const uint64_t absPos = clockAbsSample.load(std::memory_order_relaxed);
+                                uint32_t pkt[8] = {
                                     0x4b434d4au, // "JMCK"
                                     clockFrames.load(std::memory_order_relaxed),
                                     clockReadable.load(std::memory_order_relaxed),
                                     curSeq,
+                                    duplexSessionId,
+                                    clockEpochAtom.load(std::memory_order_relaxed),
+                                    static_cast<uint32_t>(absPos & 0xFFFFFFFFu),
+                                    static_cast<uint32_t>((absPos >> 32) & 0xFFFFFFFFu),
                                 };
                                 if (!sendExactSock(cli, pkt, sizeof(pkt))) break;
                                 didWork = true;
                             }
-                            if (tapEnabled.load(std::memory_order_acquire)) {
-                                size_t avail = tapInRing.readableFrames();
+                            bool txFailed = false;
+                            for (size_t s = 0; s < kMaxInputTaps; ++s) {
+                                auto& slot = tapSlots[s];
+                                if (!slot.enabled.load(std::memory_order_acquire) || !slot.ring) continue;
+                                size_t avail = slot.ring->readableFrames();
+                                size_t minChunk = std::min<size_t>(64, info.effectiveBuffer);
                                 size_t chunk = std::min<size_t>(avail, std::max<size_t>(64, info.effectiveBuffer));
-                                if (chunk >= std::min<size_t>(64, info.effectiveBuffer)) {
-                                    size_t got = tapInRing.read(tapBuf.data(), chunk);
+                                if (chunk >= minChunk) {
+                                    size_t got = slot.ring->read(tapBuf.data(), chunk);
                                     if (got > 0) {
                                         uint32_t hdr[3] = {
                                             0x49434d4au, // "JMCI"
-                                            tapTrackId.load(std::memory_order_relaxed),
+                                            slot.trackId.load(std::memory_order_relaxed),
                                             static_cast<uint32_t>(got),
                                         };
-                                        if (!sendExactSock(cli, hdr, sizeof(hdr)) || !sendExactSock(cli, tapBuf.data(), got * 8)) break;
+                                        if (!sendExactSock(cli, hdr, sizeof(hdr)) || !sendExactSock(cli, tapBuf.data(), got * 8)) {
+                                            txFailed = true;
+                                            break;
+                                        }
                                         didWork = true;
                                     }
                                 }
                             }
+                            if (txFailed) break;
                             if (!didWork) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         }
                     });
@@ -782,7 +830,6 @@ static int cmdDuplex() {
                         size_t fr = hdr[1];
                         if (!recvExactSock(cli, rxBuf.data(), fr * 8)) break;
                         // BUG-015 STRICT SPSC INVARIANT: Producer NEVER calls extPcmRing.read()!
-                        // If queue exceeds safe low-latency bound, drop newest excess cleanly on producer side.
                         if (extPcmRing.readableFrames() + fr > extMaxQueued) {
                             ++extOverruns;
                             continue;
@@ -815,45 +862,71 @@ static int cmdDuplex() {
     auto rtCallback = [&](const float* inInterleaved, float* outInterleaved, size_t frames, size_t nIn, size_t nOut) {
         auto cbT0 = std::chrono::steady_clock::now();
         const size_t clamped = std::min(frames, maxCbFrames);
+        const uint64_t blockSamplePos = dev->absSamplePos.load(std::memory_order_acquire);
 
-        // 1. Optional live raw pre-FX capture to lock-free disk ring (true mono WAV per armed channel)
-        if (liveRec.active.load(std::memory_order_acquire) && liveRec.ring && inInterleaved && nIn > 0) {
-            const size_t A = liveRec.arm.size();
-            if (A > 0 && liveRec.cbScratch.size() >= clamped * A) {
-                for (size_t i = 0; i < clamped; ++i) {
-                    for (size_t c = 0; c < A; ++c) {
-                        uint32_t srcCh = liveRec.arm[c];
-                        liveRec.cbScratch[i * A + c] = srcCh < nIn ? inInterleaved[i * nIn + srcCh] : 0.0f;
+        // 1. Optional live raw pre-FX capture to lock-free disk ring (true mono WAV per armed channel, Capture Core Integrity)
+        if (liveRec.active.load(std::memory_order_acquire)) {
+            liveRec.inCallback.store(true, std::memory_order_release);
+            if (liveRec.active.load(std::memory_order_acquire) && liveRec.ring && inInterleaved && nIn > 0) {
+                const size_t A = liveRec.arm.size();
+                if (A > 0 && liveRec.cbScratch.size() >= clamped * A) {
+                    int64_t expectedFirst = -1;
+                    liveRec.firstSamplePos.compare_exchange_strong(expectedFirst, static_cast<int64_t>(blockSamplePos), std::memory_order_acq_rel);
+                    for (size_t i = 0; i < clamped; ++i) {
+                        for (size_t c = 0; c < A; ++c) {
+                            uint32_t srcCh = liveRec.arm[c];
+                            liveRec.cbScratch[i * A + c] = srcCh < nIn ? inInterleaved[i * nIn + srcCh] : 0.0f;
+                        }
                     }
+                    size_t w = liveRec.ring->write(liveRec.cbScratch.data(), clamped);
+                    liveRec.receivedFrames.fetch_add(clamped, std::memory_order_relaxed);
+                    liveRec.capturedFrames.fetch_add(w, std::memory_order_relaxed);
+                    if (w < clamped) {
+                        const uint64_t dropped = static_cast<uint64_t>(clamped - w);
+                        liveRec.overrunFrames.fetch_add(dropped, std::memory_order_relaxed);
+                        liveRec.pendingGapPad.fetch_add(dropped, std::memory_order_release);
+                        liveRec.gapCount.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    liveRec.lastSamplePos.store(static_cast<int64_t>(blockSamplePos + clamped), std::memory_order_release);
                 }
-                size_t w = liveRec.ring->write(liveRec.cbScratch.data(), clamped);
-                if (w < clamped) liveRec.overrunFrames += (clamped - w);
-                liveRec.capturedFrames += clamped;
             }
+            liveRec.inCallback.store(false, std::memory_order_release);
         }
 
-        // 1b. Optional physical ASIO/WASAPI mic tap -> lock-free ring -> Node VST3 FX chain (MANTRA, BUG-012)
-        if (tapEnabled.load(std::memory_order_acquire) && inInterleaved && nIn > 0) {
-            const size_t cL = static_cast<size_t>(std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(nIn) - 1, tapChL.load(std::memory_order_relaxed))));
-            const size_t cR = static_cast<size_t>(std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(nIn) - 1, tapChR.load(std::memory_order_relaxed))));
-            const bool isStereo = tapStereo.load(std::memory_order_relaxed);
-            const bool isMonoSum = tapMonoSum.load(std::memory_order_relaxed);
-            for (size_t i = 0; i < clamped; ++i) {
-                const float* row = inInterleaved + i * nIn;
-                if (isStereo) {
-                    tapScratch[i * 2] = row[cL];
-                    tapScratch[i * 2 + 1] = row[cR];
-                } else if (isMonoSum) {
-                    float m = (row[cL] + row[cR]) * 0.70710678f;
-                    tapScratch[i * 2] = m;
-                    tapScratch[i * 2 + 1] = m;
+        // 1b. Multi-track physical ASIO/WASAPI mic taps -> lock-free rings -> Node VST3 FX chains (MANTRA + multi-track FX)
+        if (inInterleaved && nIn > 0) {
+            for (size_t s = 0; s < kMaxInputTaps; ++s) {
+                auto& slot = tapSlots[s];
+                if (!slot.enabled.load(std::memory_order_acquire) || !slot.ring) continue;
+                const int32_t rawL = slot.chL.load(std::memory_order_relaxed);
+                const int32_t rawR = slot.chR.load(std::memory_order_relaxed);
+                const bool isStereo = slot.stereo.load(std::memory_order_relaxed);
+                const bool isMonoSum = slot.monoSum.load(std::memory_order_relaxed);
+                const bool validL = rawL >= 0 && static_cast<size_t>(rawL) < nIn;
+                const bool validR = rawR >= 0 && static_cast<size_t>(rawR) < nIn;
+                const bool chValid = (isStereo || isMonoSum) ? (validL && validR) : validL;
+                slot.invalidChannel.store(!chValid, std::memory_order_relaxed);
+                if (!chValid) {
+                    std::memset(tapScratch.data(), 0, clamped * 2 * sizeof(float));
                 } else {
-                    float m = row[cL];
-                    tapScratch[i * 2] = m;
-                    tapScratch[i * 2 + 1] = m;
+                    for (size_t i = 0; i < clamped; ++i) {
+                        const float* row = inInterleaved + i * nIn;
+                        if (isStereo) {
+                            tapScratch[i * 2] = row[static_cast<size_t>(rawL)];
+                            tapScratch[i * 2 + 1] = row[static_cast<size_t>(rawR)];
+                        } else if (isMonoSum) {
+                            float m = (row[static_cast<size_t>(rawL)] + row[static_cast<size_t>(rawR)]) * 0.70710678f;
+                            tapScratch[i * 2] = m;
+                            tapScratch[i * 2 + 1] = m;
+                        } else {
+                            float m = row[static_cast<size_t>(rawL)];
+                            tapScratch[i * 2] = m;
+                            tapScratch[i * 2 + 1] = m;
+                        }
+                    }
                 }
+                slot.ring->write(tapScratch.data(), clamped);
             }
-            tapInRing.write(tapScratch.data(), clamped);
         }
 
         // 2. Pull any queued VSTi/playback/FX stereo PCM (zero blocking, strictly consumer side!)
@@ -880,9 +953,11 @@ static int cmdDuplex() {
             dumpRing->write(dumpScratch.data(), clamped);
         }
 
-        // 5. Publish hardware clock tick to pace Node SIGNAL LIVE engine (BUG-015)
+        // 5. Publish 64-bit hardware clock tick to pace Node SIGNAL LIVE engine
         clockFrames.store(static_cast<uint32_t>(clamped), std::memory_order_relaxed);
         clockReadable.store(static_cast<uint32_t>(extPcmRing.readableFrames()), std::memory_order_relaxed);
+        clockAbsSample.store(blockSamplePos + clamped, std::memory_order_relaxed);
+        clockEpochAtom.store(dev->clockEpoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
         clockSeq.fetch_add(1, std::memory_order_release);
 
         auto cbUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - cbT0).count());
@@ -901,6 +976,9 @@ static int cmdDuplex() {
     JsonValue started = duplexInfoToJson(info, pcmPort, outPairL, outPairR);
     started.set("ok", JsonValue::makeBool(true));
     started.set("event", JsonValue::makeString("started"));
+    started.set("sessionId", JsonValue::makeInt(static_cast<int64_t>(duplexSessionId)));
+    started.set("clockEpoch", JsonValue::makeInt(static_cast<int64_t>(dev->clockEpoch.load())));
+    started.set("supportsHardwareTimeInfo", JsonValue::makeBool(dev->supportsHardwareTimeInfo.load()));
     emitLine(std::move(started));
 
     auto buildStatus = [&]() -> JsonValue {
@@ -908,6 +986,11 @@ static int cmdDuplex() {
         st.set("ok", JsonValue::makeBool(true));
         st.set("event", JsonValue::makeString("status"));
         st.set("running", JsonValue::makeBool(true));
+        st.set("sessionId", JsonValue::makeInt(static_cast<int64_t>(duplexSessionId)));
+        st.set("clockEpoch", JsonValue::makeInt(static_cast<int64_t>(dev->clockEpoch.load())));
+        st.set("absSamplePos", JsonValue::makeInt(static_cast<int64_t>(clockAbsSample.load())));
+        st.set("clockDiscontinuities", JsonValue::makeInt(static_cast<int64_t>(dev->clockDiscontinuities.load())));
+        st.set("supportsHardwareTimeInfo", JsonValue::makeBool(dev->supportsHardwareTimeInfo.load()));
         st.set("disconnected", JsonValue::makeBool(dev->disconnected.load()));
         st.set("resetRequested", JsonValue::makeBool(dev->resetRequested.load()));
         st.set("bufferSizeChanged", JsonValue::makeBool(dev->bufferSizeChanged.load()));
@@ -928,10 +1011,31 @@ static int cmdDuplex() {
         st.set("masterPeakL", JsonValue::makeNumber(mixer.masterPeakL.load()));
         st.set("masterPeakR", JsonValue::makeNumber(mixer.masterPeakR.load()));
         st.set("recording", JsonValue::makeBool(liveRec.active.load()));
+        st.set("firstSamplePos", JsonValue::makeInt(liveRec.firstSamplePos.load()));
+        st.set("receivedFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.receivedFrames.load())));
         st.set("capturedFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.capturedFrames.load())));
         st.set("recordOverrunFrames", JsonValue::makeInt(static_cast<int64_t>(liveRec.overrunFrames.load())));
-        st.set("tapEnabled", JsonValue::makeBool(tapEnabled.load()));
-        st.set("tapTrackId", JsonValue::makeInt(static_cast<int64_t>(tapTrackId.load())));
+        st.set("recordGapCount", JsonValue::makeInt(static_cast<int64_t>(liveRec.gapCount.load())));
+        JsonValue activeTapsArr = JsonValue::makeArray();
+        bool anyTap = false;
+        uint32_t firstTapId = 0;
+        for (size_t s = 0; s < kMaxInputTaps; ++s) {
+            if (tapSlots[s].enabled.load(std::memory_order_relaxed)) {
+                if (!anyTap) firstTapId = tapSlots[s].trackId.load(std::memory_order_relaxed);
+                anyTap = true;
+                JsonValue tj = JsonValue::makeObject();
+                tj.set("trackId", JsonValue::makeInt(static_cast<int64_t>(tapSlots[s].trackId.load())));
+                tj.set("inputChL", JsonValue::makeInt(tapSlots[s].chL.load()));
+                tj.set("inputChR", JsonValue::makeInt(tapSlots[s].chR.load()));
+                tj.set("stereo", JsonValue::makeBool(tapSlots[s].stereo.load()));
+                tj.set("monoSum", JsonValue::makeBool(tapSlots[s].monoSum.load()));
+                tj.set("invalidChannel", JsonValue::makeBool(tapSlots[s].invalidChannel.load()));
+                activeTapsArr.push(std::move(tj));
+            }
+        }
+        st.set("tapEnabled", JsonValue::makeBool(anyTap));
+        st.set("tapTrackId", JsonValue::makeInt(static_cast<int64_t>(firstTapId)));
+        st.set("activeTaps", std::move(activeTapsArr));
         JsonValue inPks = JsonValue::makeArray();
         for (uint32_t c = 0; c < std::min<uint32_t>(info.inputChannels, static_cast<uint32_t>(kMaxPhysicalChannels)); ++c) {
             inPks.push(JsonValue::makeNumber(mixer.inputPeaks[c].load()));
@@ -989,18 +1093,46 @@ static int cmdDuplex() {
             ack.set("event", JsonValue::makeString("monitor_updated"));
             ack.set("slot", JsonValue::makeInt(static_cast<int64_t>(slot)));
             emitLine(std::move(ack));
+        } else if (op == "set_input_taps") {
+            const JsonValue* tapsArr = cmd.get("taps");
+            size_t count = 0;
+            if (tapsArr && tapsArr->isArray()) {
+                for (size_t i = 0; i < tapsArr->arrVal.size() && count < kMaxInputTaps; ++i) {
+                    const JsonValue& t = tapsArr->arrVal[i];
+                    if (!t.isObject()) continue;
+                    auto& slot = tapSlots[count];
+                    slot.enabled.store(false, std::memory_order_release);
+                    slot.trackId.store(static_cast<uint32_t>(std::max<int64_t>(0, t.getInt("trackId", 0))), std::memory_order_relaxed);
+                    slot.chL.store(static_cast<int32_t>(t.getInt("inputChL", 0)), std::memory_order_relaxed);
+                    slot.chR.store(static_cast<int32_t>(t.getInt("inputChR", 0)), std::memory_order_relaxed);
+                    slot.stereo.store(t.getBool("stereo", false), std::memory_order_relaxed);
+                    slot.monoSum.store(t.getBool("monoSum", false), std::memory_order_relaxed);
+                    slot.enabled.store(t.getBool("enabled", true), std::memory_order_release);
+                    ++count;
+                }
+            }
+            for (size_t i = count; i < kMaxInputTaps; ++i) {
+                tapSlots[i].enabled.store(false, std::memory_order_release);
+            }
+            JsonValue ack = JsonValue::makeObject();
+            ack.set("ok", JsonValue::makeBool(true));
+            ack.set("event", JsonValue::makeString("input_taps_updated"));
+            ack.set("count", JsonValue::makeInt(static_cast<int64_t>(count)));
+            emitLine(std::move(ack));
         } else if (op == "set_input_tap") {
-            if (cmd.get("trackId")) tapTrackId.store(static_cast<uint32_t>(std::max<int64_t>(0, cmd.getInt("trackId", 0))), std::memory_order_relaxed);
-            if (cmd.get("inputChL")) tapChL.store(static_cast<int32_t>(cmd.getInt("inputChL", 0)), std::memory_order_relaxed);
-            if (cmd.get("inputChR")) tapChR.store(static_cast<int32_t>(cmd.getInt("inputChR", 1)), std::memory_order_relaxed);
-            if (cmd.get("stereo")) tapStereo.store(cmd.getBool("stereo", false), std::memory_order_relaxed);
-            if (cmd.get("monoSum")) tapMonoSum.store(cmd.getBool("monoSum", false), std::memory_order_relaxed);
-            if (cmd.get("enabled")) tapEnabled.store(cmd.getBool("enabled", false), std::memory_order_release);
+            auto& slot = tapSlots[0];
+            if (cmd.get("trackId")) slot.trackId.store(static_cast<uint32_t>(std::max<int64_t>(0, cmd.getInt("trackId", 0))), std::memory_order_relaxed);
+            if (cmd.get("inputChL")) slot.chL.store(static_cast<int32_t>(cmd.getInt("inputChL", 0)), std::memory_order_relaxed);
+            if (cmd.get("inputChR")) slot.chR.store(static_cast<int32_t>(cmd.getInt("inputChR", 0)), std::memory_order_relaxed);
+            if (cmd.get("stereo")) slot.stereo.store(cmd.getBool("stereo", false), std::memory_order_relaxed);
+            if (cmd.get("monoSum")) slot.monoSum.store(cmd.getBool("monoSum", false), std::memory_order_relaxed);
+            if (cmd.get("enabled")) slot.enabled.store(cmd.getBool("enabled", false), std::memory_order_release);
+            for (size_t i = 1; i < kMaxInputTaps; ++i) tapSlots[i].enabled.store(false, std::memory_order_release);
             JsonValue ack = JsonValue::makeObject();
             ack.set("ok", JsonValue::makeBool(true));
             ack.set("event", JsonValue::makeString("input_tap_updated"));
-            ack.set("enabled", JsonValue::makeBool(tapEnabled.load()));
-            ack.set("trackId", JsonValue::makeInt(static_cast<int64_t>(tapTrackId.load())));
+            ack.set("enabled", JsonValue::makeBool(slot.enabled.load()));
+            ack.set("trackId", JsonValue::makeInt(static_cast<int64_t>(slot.trackId.load())));
             emitLine(std::move(ack));
         } else if (op == "set_master") {
             if (cmd.get("gain")) mixer.masterGain.store(static_cast<float>(cmd.getNumber("gain", 1.0)), std::memory_order_relaxed);
@@ -1077,15 +1209,35 @@ static int cmdDuplex() {
             }
             liveRec.ring = std::make_unique<SpscRing>(static_cast<size_t>(info.effectiveSampleRate * 2), A);
             liveRec.cbScratch.assign(maxCbFrames * A, 0.0f);
+            liveRec.firstSamplePos.store(-1);
+            liveRec.lastSamplePos.store(-1);
+            liveRec.receivedFrames.store(0);
             liveRec.capturedFrames.store(0);
             liveRec.overrunFrames.store(0);
+            liveRec.pendingGapPad.store(0);
+            liveRec.gapCount.store(0);
             liveRec.stopFlag.store(false);
             liveRec.writerThread = std::thread([&, writers, A] {
-                std::vector<float> tmp(4096 * A), mono(4096);
+                std::vector<float> tmp(4096 * A), mono(4096), zeros(4096, 0.0f);
                 while (true) {
                     size_t n = liveRec.ring->read(tmp.data(), 4096);
                     if (n == 0) {
-                        if (liveRec.stopFlag.load() && liveRec.ring->readableFrames() == 0) break;
+                        uint64_t pad = liveRec.pendingGapPad.exchange(0, std::memory_order_acq_rel);
+                        if (pad > 0) {
+                            while (pad > 0) {
+                                size_t chunk = static_cast<size_t>(std::min<uint64_t>(pad, zeros.size()));
+                                for (size_t c = 0; c < A; ++c) {
+                                    if (!(*writers)[c].write(zeros.data(), chunk)) {
+                                        liveRec.storageError.store(true, std::memory_order_release);
+                                    } else {
+                                        liveRec.writtenPerCh[c] += chunk;
+                                    }
+                                }
+                                pad -= chunk;
+                            }
+                            continue;
+                        }
+                        if (liveRec.stopFlag.load(std::memory_order_acquire) && liveRec.ring->readableFrames() == 0) break;
                         std::this_thread::sleep_for(std::chrono::milliseconds(2));
                         continue;
                     }
@@ -1110,10 +1262,14 @@ static int cmdDuplex() {
                 }
                 for (size_t c = 0; c < A; ++c) (*writers)[c].close();
             });
+            const int64_t armSamplePos = static_cast<int64_t>(clockAbsSample.load(std::memory_order_acquire));
             liveRec.active.store(true, std::memory_order_release);
             JsonValue ack = JsonValue::makeObject();
             ack.set("ok", JsonValue::makeBool(true));
             ack.set("event", JsonValue::makeString("record_started"));
+            ack.set("sessionId", JsonValue::makeInt(static_cast<int64_t>(duplexSessionId)));
+            ack.set("clockEpoch", JsonValue::makeInt(static_cast<int64_t>(dev->clockEpoch.load())));
+            ack.set("armSamplePos", JsonValue::makeInt(armSamplePos));
             ack.set("armedChannels", JsonValue::makeInt(static_cast<int64_t>(A)));
             ack.set("sampleRate", JsonValue::makeInt(info.effectiveSampleRate));
             ack.set("effectiveBuffer", JsonValue::makeInt(info.effectiveBuffer));

@@ -455,6 +455,7 @@ public:
     bool printEdits = false;
     IEditController* ctrl = nullptr;
     std::function<void(ParamID, ParamValue)> onPerformEdit;
+    std::atomic<int32> restartFlags{0};
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, FUnknown::iid) || FUnknownPrivate::iidEqual(iid, IComponentHandler::iid)) {
@@ -492,6 +493,7 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
+        restartFlags.fetch_or(flags, std::memory_order_acq_rel);
         restartRequested = true;
         if (printEdits) {
             std::printf("{\"event\":\"restart_component\",\"flags\":%d}\n", static_cast<int>(flags));
@@ -504,19 +506,37 @@ public:
 class ParamQueue : public IParamValueQueue {
 public:
     ParamID id = 0;
-    ParamValue value = 0;
+    std::vector<std::pair<int32, ParamValue>> points;
+
     tresult PLUGIN_API queryInterface(const TUID, void** obj) override { *obj = nullptr; return kNoInterface; }
     uint32 PLUGIN_API addRef() override { return 2; }
     uint32 PLUGIN_API release() override { return 1; }
     ParamID PLUGIN_API getParameterId() override { return id; }
-    int32 PLUGIN_API getPointCount() override { return 1; }
+    int32 PLUGIN_API getPointCount() override { return static_cast<int32>(points.size()); }
     tresult PLUGIN_API getPoint(int32 i, int32& off, ParamValue& v) override {
-        if (i != 0) return kResultFalse;
-        off = 0;
-        v = value;
+        if (i < 0 || i >= static_cast<int32>(points.size())) return kResultFalse;
+        off = points[static_cast<size_t>(i)].first;
+        v = points[static_cast<size_t>(i)].second;
         return kResultOk;
     }
-    tresult PLUGIN_API addPoint(int32, ParamValue, int32&) override { return kResultFalse; }
+    tresult PLUGIN_API addPoint(int32 sampleOffset, ParamValue v, int32& index) override {
+        // Keep points ordered by sampleOffset; overwrite if exact offset already present
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (points[i].first == sampleOffset) {
+                points[i].second = v;
+                index = static_cast<int32>(i);
+                return kResultOk;
+            }
+            if (points[i].first > sampleOffset) {
+                points.insert(points.begin() + static_cast<std::ptrdiff_t>(i), {sampleOffset, v});
+                index = static_cast<int32>(i);
+                return kResultOk;
+            }
+        }
+        points.push_back({sampleOffset, v});
+        index = static_cast<int32>(points.size() - 1);
+        return kResultOk;
+    }
 };
 
 class ParamChanges : public IParameterChanges {
@@ -529,7 +549,27 @@ public:
     IParamValueQueue* PLUGIN_API getParameterData(int32 i) override {
         return (i >= 0 && i < static_cast<int32>(queues.size())) ? &queues[static_cast<size_t>(i)] : nullptr;
     }
-    IParamValueQueue* PLUGIN_API addParameterData(const ParamID&, int32&) override { return nullptr; }
+    IParamValueQueue* PLUGIN_API addParameterData(const ParamID& id, int32& index) override {
+        for (size_t i = 0; i < queues.size(); ++i) {
+            if (queues[i].id == id) {
+                index = static_cast<int32>(i);
+                return &queues[i];
+            }
+        }
+        ParamQueue q;
+        q.id = id;
+        queues.push_back(std::move(q));
+        index = static_cast<int32>(queues.size() - 1);
+        return &queues.back();
+    }
+    void addPoint(ParamID id, int32 sampleOffset, ParamValue value) {
+        int32 qIdx = 0;
+        IParamValueQueue* q = addParameterData(id, qIdx);
+        if (q) {
+            int32 pIdx = 0;
+            q->addPoint(sampleOffset, value, pIdx);
+        }
+    }
 };
 
 class EventListImpl : public IEventList {
@@ -608,7 +648,8 @@ public:
         return "tresult(" + std::to_string(r) + ")";
     }
 
-    bool load(const std::string& path, int classIndex, double sr, int block, bool realtime, std::string& err) {
+    bool load(const std::string& path, int classIndex, double sr, int block, bool realtime, std::string& err,
+              const std::vector<uint8_t>* initialState = nullptr) {
         sr_ = sr;
         maxBlock_ = std::max(16, block);
         if (!mod.open(path, err)) return false;
@@ -669,7 +710,54 @@ public:
             ms->release();
         }
 
-        // S05: Proper VST3 bus negotiation (respect mono/stereo/aux/multi-out arrangements and activation flags)
+        if (!negotiateBuses(err)) return false;
+
+        if (proc->canProcessSampleSize(kSample32) != kResultTrue) {
+            err = "stage=canProcessSampleSize: El plugin no soporta procesamiento float32";
+            return false;
+        }
+        ProcessSetup ps;
+        ps.processMode = realtime ? kRealtime : kOffline;
+        procMode_ = ps.processMode;
+        ps.symbolicSampleSize = kSample32;
+        ps.maxSamplesPerBlock = std::max(maxBlock_, 4096);
+        ps.sampleRate = sr_;
+        maxBlock_ = ps.maxSamplesPerBlock;
+        r = proc->setupProcessing(ps);
+        if (r != kResultOk) {
+            err = "stage=setupProcessing: fallo (" + tresultName(r) + ")";
+            return false;
+        }
+
+        // Steinberg VST3 SDK lifecycle: apply initial persisted state BEFORE setActive(true)
+        if (initialState && !initialState->empty()) {
+            if (!applyStateRaw(*initialState, err)) return false;
+            if (handler.restartFlags.load(std::memory_order_acquire) & (kIoChanged | kReloadComponent)) {
+                handler.restartFlags.store(0, std::memory_order_release);
+                handler.restartRequested = false;
+                if (!negotiateBuses(err)) return false;
+            }
+        }
+
+        r = comp->setActive(true);
+        if (r != kResultOk) {
+            err = "stage=setActive: fallo (" + tresultName(r) + ")";
+            return false;
+        }
+        active_ = true;
+        r = proc->setProcessing(true);
+        if (r != kResultOk && r != kNotImplemented) {
+            err = "stage=setProcessing: fallo (" + tresultName(r) + ")";
+            return false;
+        }
+        processing_ = true;
+
+        // Preallocate independent, non-aliased per-bus/per-channel scratch buffers ONCE (zero heap allocs in processSlice)
+        allocateProcessBuffers();
+        return true;
+    }
+
+    bool negotiateBuses(std::string& err) {
         int32 nIn = std::max<int32>(0, comp->getBusCount(kAudio, kInput));
         int32 nOut = std::max<int32>(0, comp->getBusCount(kAudio, kOutput));
         std::vector<SpeakerArrangement> ins(static_cast<size_t>(nIn), SpeakerArr::kStereo);
@@ -698,9 +786,7 @@ public:
             }
         }
 
-        // Request negotiated arrangements (respecting each plugin's native bus layout)
         if (proc->setBusArrangements(ins.empty() ? nullptr : ins.data(), nIn, outs.empty() ? nullptr : outs.data(), nOut) != kResultTrue) {
-            // Re-read authoritative arrangements accepted by plugin
             for (int32 i = 0; i < nIn; ++i) {
                 SpeakerArrangement cur = ins[static_cast<size_t>(i)];
                 if (proc->getBusArrangement(kInput, i, cur) == kResultOk && cur != 0) ins[static_cast<size_t>(i)] = cur;
@@ -745,8 +831,6 @@ public:
                     err = "stage=activateBus(audioOut," + std::to_string(i) + "): fallo (" + tresultName(ar) + ")";
                     return false;
                 }
-                // BUG-005: Commercial multi-out VSTi (EZdrummer 3 16-out, EZbass 3-out) may reject aux bus activation
-                // depending on internal mixer routing; keep main bus active and continue cleanly.
                 isActive = false;
             }
             activeOut_.push_back(isActive);
@@ -762,36 +846,6 @@ public:
                 return false;
             }
         }
-
-        if (proc->canProcessSampleSize(kSample32) != kResultTrue) {
-            err = "stage=canProcessSampleSize: El plugin no soporta procesamiento float32";
-            return false;
-        }
-        ProcessSetup ps;
-        ps.processMode = realtime ? kRealtime : kOffline;
-        procMode_ = ps.processMode;
-        ps.symbolicSampleSize = kSample32;
-        ps.maxSamplesPerBlock = std::max(maxBlock_, 4096);
-        ps.sampleRate = sr_;
-        maxBlock_ = ps.maxSamplesPerBlock;
-        r = proc->setupProcessing(ps);
-        if (r != kResultOk) {
-            err = "stage=setupProcessing: fallo (" + tresultName(r) + ")";
-            return false;
-        }
-        r = comp->setActive(true);
-        if (r != kResultOk) {
-            err = "stage=setActive: fallo (" + tresultName(r) + ")";
-            return false;
-        }
-        r = proc->setProcessing(true);
-        if (r != kResultOk && r != kNotImplemented) {
-            err = "stage=setProcessing: fallo (" + tresultName(r) + ")";
-            return false;
-        }
-
-        // Preallocate independent, non-aliased per-bus/per-channel scratch buffers ONCE (zero heap allocs in processSlice)
-        allocateProcessBuffers();
         return true;
     }
 
@@ -872,7 +926,7 @@ public:
         return jmc::packDualVstState(cb, kb);
     }
 
-    bool setState(const std::vector<uint8_t>& raw, std::string& err) {
+    bool applyStateRaw(const std::vector<uint8_t>& raw, std::string& err) {
         std::vector<uint8_t> cb, kb;
         jmc::unpackDualVstState(raw, cb, kb);
         jmc::MemoryStream* c = new jmc::MemoryStream(cb);
@@ -895,9 +949,83 @@ public:
         return true;
     }
 
+    // Safe VST3 state restoration: suspend processing/active -> setState -> handle IO/latency restart -> resume
+    bool setState(const std::vector<uint8_t>& raw, std::string& err) {
+        const bool wasProcessing = processing_;
+        const bool wasActive = active_;
+        if (wasProcessing && proc) {
+            proc->setProcessing(false);
+            processing_ = false;
+        }
+        if (wasActive && comp) {
+            comp->setActive(false);
+            active_ = false;
+        }
+
+        const bool ok = applyStateRaw(raw, err);
+
+        const int32 rflags = handler.restartFlags.exchange(0, std::memory_order_acq_rel);
+        handler.restartRequested = false;
+        if (ok && (rflags & (kIoChanged | kReloadComponent))) {
+            std::string busErr;
+            if (negotiateBuses(busErr)) {
+                allocateProcessBuffers();
+            }
+        }
+
+        if (wasActive && comp) {
+            comp->setActive(true);
+            active_ = true;
+        }
+        if (wasProcessing && proc) {
+            proc->setProcessing(true);
+            processing_ = true;
+        }
+        return ok;
+    }
+
+    // Handle deferred IComponentHandler::restartComponent(flags) safely between audio blocks
+    bool handlePendingRestart(std::string& err) {
+        if (!handler.restartRequested.exchange(false, std::memory_order_acq_rel)) return true;
+        const int32 flags = handler.restartFlags.exchange(0, std::memory_order_acq_rel);
+        if (flags == 0) return true;
+        const bool needsSuspend = (flags & (kIoChanged | kLatencyChanged | kReloadComponent)) != 0;
+        if (needsSuspend) {
+            if (processing_ && proc) {
+                proc->setProcessing(false);
+                processing_ = false;
+            }
+            if (active_ && comp) {
+                comp->setActive(false);
+                active_ = false;
+            }
+            if (flags & (kIoChanged | kReloadComponent)) {
+                if (!negotiateBuses(err)) return false;
+                allocateProcessBuffers();
+            }
+            if (comp) {
+                tresult r = comp->setActive(true);
+                if (r != kResultOk) {
+                    err = "stage=restartComponent(setActive): fallo (" + tresultName(r) + ")";
+                    return false;
+                }
+                active_ = true;
+            }
+            if (proc) {
+                proc->setProcessing(true);
+                processing_ = true;
+            }
+        }
+        ++restartHandledCount_;
+        return true;
+    }
+
     // Process any number of frames, slicing to the negotiated max block. inL/inR are ignored by pure instruments.
     bool processBlock(const float* inL, const float* inR, float* outL, float* outR, int n, const std::vector<ScheduledEvent>& evs,
                       size_t absPos, std::string& err) {
+        if (handler.restartRequested.load(std::memory_order_acquire)) {
+            if (!handlePendingRestart(err)) return false;
+        }
         int done = 0;
         while (done < n) {
             int cnt = std::min(maxBlock_, n - done);
@@ -937,6 +1065,12 @@ private:
     int32 procMode_ = kOffline;
     int32 busIn_ = 0, busOut_ = 0;
     uint32_t outputBusMask_ = 1u; // U01: Main bus 0 by default; aux buses enabled explicitly to avoid double-summing
+    bool active_ = false;
+    bool processing_ = false;
+    uint64_t restartHandledCount_ = 0;
+    uint64_t eventsProcessedCount_ = 0;
+    uint32_t lastNonZeroBusMask_ = 0;
+    std::vector<float> lastBusPeaks_;
     std::vector<int32> chIn_, chOut_;
     std::vector<bool> activeIn_, activeOut_;
     TransportContextState transportCtx_;
@@ -944,6 +1078,10 @@ private:
 public:
     int32 outputBusCount() const { return busOut_; }
     void setOutputBusMask(uint32_t mask) { outputBusMask_ = mask ? mask : 1u; }
+    uint64_t restartHandledCount() const { return restartHandledCount_; }
+    uint64_t eventsProcessedCount() const { return eventsProcessedCount_; }
+    uint32_t lastNonZeroBusMask() const { return lastNonZeroBusMask_; }
+    const std::vector<float>& lastBusPeaks() const { return lastBusPeaks_; }
 
 private:
     // Preallocated non-aliased per-bus/per-channel scratch storage (S05/S06)
@@ -975,6 +1113,7 @@ private:
         outScratch_.assign(static_cast<size_t>(busOut_), {});
         outPtrs_.assign(static_cast<size_t>(busOut_), {});
         outBusBuffers_.assign(static_cast<size_t>(busOut_), AudioBusBuffers{});
+        lastBusPeaks_.assign(static_cast<size_t>(busOut_), 0.0f);
         for (size_t b = 0; b < static_cast<size_t>(busOut_); ++b) {
             const size_t ch = static_cast<size_t>(std::max<int32>(1, chOut_[b]));
             outScratch_[b].assign(ch, std::vector<float>(cap, 0.0f));
@@ -1024,28 +1163,24 @@ private:
         {
             std::lock_guard<std::mutex> lk(pendingMtx_);
             for (const auto& p : pending_) {
-                ParamQueue q;
-                q.id = p.id;
-                q.value = p.norm;
-                reusedParamChanges_.queues.push_back(q);
+                reusedParamChanges_.addPoint(p.id, 0, p.norm);
             }
             pending_.clear();
         }
 
         reusedEventList_.events.clear();
         for (const ScheduledEvent& e : evs) {
+            ++eventsProcessedCount_;
             if (e.kind == 2) {
-                // S06/F05: Audio-thread safe MIDI CC/PitchBend/Aftertouch via IMidiMapping -> IParameterChanges ONLY
+                // Multi-point sample-accurate MIDI CC/PitchBend/Aftertouch via IMidiMapping -> IParameterChanges
                 if (midiMap_) {
                     auto ctrlNum = static_cast<CtrlNumber>(e.pitch & 0xFFFF);
                     auto ch = static_cast<int16>((e.pitch >> 16) & 0x0F);
                     ParamID pid = 0;
                     if (midiMap_->getMidiControllerAssignment(0, ch, ctrlNum, pid) == kResultOk) {
                         double normVal = std::max(0.0, std::min(1.0, static_cast<double>(e.velocity)));
-                        ParamQueue q;
-                        q.id = pid;
-                        q.value = normVal;
-                        reusedParamChanges_.queues.push_back(q);
+                        int32 sampleOff = std::max<int32>(0, std::min<int32>(n > 0 ? n - 1 : 0, static_cast<int32>(e.frame)));
+                        reusedParamChanges_.addPoint(pid, sampleOff, normVal);
                     }
                 }
                 continue;
@@ -1081,7 +1216,7 @@ private:
             reusedEventList_.events.push_back(ev);
         }
 
-        // S06/U01/BUG-005: Complete ProcessContext (musical time + bar position + systemTime + continousTimeSamples)
+        // Complete ProcessContext (musical time + bar position + systemTime + continousTimeSamples)
         ProcessContext ctx;
         std::memset(&ctx, 0, sizeof(ctx));
         ctx.state = ProcessContext::kTempoValid | ProcessContext::kTimeSigValid |
@@ -1121,23 +1256,25 @@ private:
             return false;
         }
 
-        // U01/BUG-014: Measure per-bus output peaks; copy/sum explicitly enabled active output buses
-        // (default bus 0 main stereo prevents double-summing; if main bus 0 is strictly 0.0 while active aux buses carry signal,
-        // rescue those active aux buses so multi-out kits never render silent).
+        // Measure per-bus output peaks; copy/sum explicitly enabled active output buses
         std::memset(outL, 0, nf * sizeof(float));
         std::memset(outR, 0, nf * sizeof(float));
         uint32_t nonZeroBusMask = 0;
+        if (lastBusPeaks_.size() < outScratch_.size()) lastBusPeaks_.assign(outScratch_.size(), 0.0f);
         for (size_t b = 0; b < outScratch_.size() && b < 32; ++b) {
-            if (b >= activeOut_.size() || !activeOut_[b] || outScratch_[b].empty()) continue;
-            const float* srcL = outScratch_[b][0].data();
-            const float* srcR = outScratch_[b].size() >= 2 ? outScratch_[b][1].data() : srcL;
             float bpk = 0.0f;
-            for (size_t i = 0; i < nf; ++i) {
-                float a = std::max(std::fabs(srcL[i]), std::fabs(srcR[i]));
-                if (a > bpk) bpk = a;
+            if (b < activeOut_.size() && activeOut_[b] && !outScratch_[b].empty()) {
+                const float* srcL = outScratch_[b][0].data();
+                const float* srcR = outScratch_[b].size() >= 2 ? outScratch_[b][1].data() : srcL;
+                for (size_t i = 0; i < nf; ++i) {
+                    float a = std::max(std::fabs(srcL[i]), std::fabs(srcR[i]));
+                    if (a > bpk) bpk = a;
+                }
+                if (bpk > 1e-7f) nonZeroBusMask |= (1u << b);
             }
-            if (bpk > 1e-7f) nonZeroBusMask |= (1u << b);
+            lastBusPeaks_[b] = bpk;
         }
+        lastNonZeroBusMask_ = nonZeroBusMask;
 
         uint32_t mask = outputBusMask_ ? outputBusMask_ : 1u;
         if (mask == 1u && (nonZeroBusMask & 1u) == 0u && nonZeroBusMask != 0u) {

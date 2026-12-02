@@ -181,16 +181,18 @@ static bool loadHosted(Hosted& h, std::string& err) {
     }
     double sr = argNum("sr", 48000);
     int block = static_cast<int>(argNum("block", 512));
-    if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err)) return false;
     std::string stateIn = arg("state-in");
+    std::vector<uint8_t> initialState;
+    const std::vector<uint8_t>* initialStatePtr = nullptr;
     if (!stateIn.empty()) {
-        std::vector<uint8_t> raw = readFileBytes(stateIn);
-        if (raw.empty()) {
+        initialState = readFileBytes(stateIn);
+        if (initialState.empty()) {
             err = "No se pudo leer el estado: " + stateIn;
             return false;
         }
-        if (!h.setState(raw, err)) return false;
+        initialStatePtr = &initialState;
     }
+    if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err, initialStatePtr)) return false;
     std::string params = arg("params");  // "id=plain,id=plain"
     size_t pos = 0;
     while (pos < params.size()) {
@@ -422,17 +424,28 @@ static int cmdStream() {
             h.setOutputBusMask(hdr[1]);
             continue;
         }
-        if (hdr[0] == 0xFFFFFFFCu) {       // BUG-004/005: live preset/state reload from GUI -> stream without restart
+        if (hdr[0] == 0xFFFFFFFCu) {       // Live preset/state reload with explicit binary ACK (never silently swallow failures)
             uint32_t stateLen = hdr[1];
             if (stateLen > 64u * 1024u * 1024u) return failStream("state_frame_too_large");
             std::vector<uint8_t> rawState(stateLen);
             if (stateLen > 0 && !readExact(rawState.data(), stateLen)) return failStream("truncated_state_frame");
+            bool ok = false;
+            std::string stErr;
             if (stateLen > 0) {
-                std::string stErr;
                 touchDeadline(blockTimeout > 0 ? std::max<long long>(blockTimeout, 15000) : 0);
-                h.setState(rawState, stErr);
+                ok = h.setState(rawState, stErr);
                 touchDeadline(0);
+            } else {
+                stErr = "empty_state_payload";
             }
+            uint32_t ack[3] = {
+                0xFFFFFFFCu,
+                ok ? 1u : 0u,
+                static_cast<uint32_t>(stErr.size()),
+            };
+            std::fwrite(ack, 1, sizeof(ack), stdout);
+            if (!stErr.empty()) std::fwrite(stErr.data(), 1, stErr.size(), stdout);
+            std::fflush(stdout);
             continue;
         }
         touchDeadline(blockTimeout);

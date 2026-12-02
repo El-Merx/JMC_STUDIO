@@ -894,11 +894,12 @@ public:
         cbs_.bufferSwitch = &AsioDuplex::onBufferSwitch;
         cbs_.sampleRateDidChange = [](double) {};
         cbs_.asioMessage = &AsioDuplex::onMessage;
-        cbs_.bufferSwitchTimeInfo = [](void*, int32_t idx, asio::Bool direct) -> void* {
-            AsioDuplex::onBufferSwitch(idx, direct);
-            return nullptr;
-        };
+        cbs_.bufferSwitchTimeInfo = &AsioDuplex::onBufferSwitchTimeInfo;
         g_asioDuplex = this;
+        supportsHardwareTimeInfo.store(true, std::memory_order_relaxed);
+        absSamplePos.store(0, std::memory_order_relaxed);
+        clockEpoch.fetch_add(1, std::memory_order_relaxed);
+        clockDiscontinuities.store(0, std::memory_order_relaxed);
 
         asio::Error e = drv_->createBuffers(infos_.data(), static_cast<int32_t>(totalBufs), bufSize_, &cbs_);
         if (e != asio::kOK) {
@@ -918,6 +919,8 @@ public:
     bool start(DuplexCallback cb, std::string& err) override {
         cb_ = std::move(cb);
         running_ = true;
+        absSamplePos.store(0, std::memory_order_relaxed);
+        clockEpoch.fetch_add(1, std::memory_order_relaxed);
         if (drv_->start() != asio::kOK) {
             running_ = false;
             char m[128] = {};
@@ -937,11 +940,36 @@ public:
     const DuplexInfo& info() const override { return info_; }
 
 private:
+    static void* onBufferSwitchTimeInfo(void*, int32_t index, asio::Bool direct) {
+        AsioDuplex::onBufferSwitch(index, direct);
+        return nullptr;
+    }
+
     static void onBufferSwitch(int32_t index, asio::Bool) {
         AsioDuplex* s = g_asioDuplex;
         if (!s || !s->running_.load(std::memory_order_acquire)) return;
         const size_t frames = static_cast<size_t>(s->bufSize_);
         const int bufIdx = index ? 1 : 0;
+
+        // Track monotonic 64-bit hardware sample position & detect clock discontinuities
+        const uint64_t prevPos = s->absSamplePos.load(std::memory_order_relaxed);
+        uint64_t nextPos = prevPos + frames;
+        if (s->drv_) {
+            struct AsioInt64 { uint32_t hi; uint32_t lo; };
+            AsioInt64 sp = {0, 0};
+            AsioInt64 ts = {0, 0};
+            if (s->drv_->getSamplePosition(&sp, &ts) == asio::kOK) {
+                const uint64_t hwPos = (static_cast<uint64_t>(sp.hi) << 32) | static_cast<uint64_t>(sp.lo);
+                if (hwPos > prevPos) {
+                    const uint64_t delta = hwPos - prevPos;
+                    if (prevPos > 0 && (delta > frames * 4 || delta == 0)) {
+                        s->clockDiscontinuities.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    nextPos = hwPos;
+                }
+            }
+        }
+        s->absSamplePos.store(nextPos, std::memory_order_release);
 
         for (uint32_t c = 0; c < s->nIn_; ++c) {
             readAsioChannel(s->infos_[c].buffers[bufIdx], s->inTypes_[c], frames, c, s->nIn_, s->inInterleaved_.data(), s->deviceXruns);
@@ -969,10 +997,12 @@ private:
                            ? 1
                            : 0;
             case asio::kEngineVersion: return 2;
-            case asio::kSupportsTimeInfo: return 0;
+            case asio::kSupportsTimeInfo: return 1;
             case asio::kResetRequest:
                 if (g_asioDuplex) {
                     ++g_asioDuplex->deviceXruns;
+                    g_asioDuplex->clockEpoch.fetch_add(1, std::memory_order_relaxed);
+                    g_asioDuplex->clockDiscontinuities.fetch_add(1, std::memory_order_relaxed);
                     g_asioDuplex->lastAsioSelector.store(asio::kResetRequest, std::memory_order_relaxed);
                     g_asioDuplex->resetRequested.store(true, std::memory_order_release);
                 }
@@ -980,12 +1010,15 @@ private:
             case asio::kResyncRequest:
                 if (g_asioDuplex) {
                     ++g_asioDuplex->deviceXruns;
+                    g_asioDuplex->clockEpoch.fetch_add(1, std::memory_order_relaxed);
+                    g_asioDuplex->clockDiscontinuities.fetch_add(1, std::memory_order_relaxed);
                     g_asioDuplex->lastAsioSelector.store(asio::kResyncRequest, std::memory_order_relaxed);
                     g_asioDuplex->resyncRequested.store(true, std::memory_order_release);
                 }
                 return 1;
             case asio::kBufferSizeChange:
                 if (g_asioDuplex) {
+                    g_asioDuplex->clockEpoch.fetch_add(1, std::memory_order_relaxed);
                     g_asioDuplex->lastAsioSelector.store(asio::kBufferSizeChange, std::memory_order_relaxed);
                     g_asioDuplex->bufferSizeChanged.store(true, std::memory_order_release);
                 }

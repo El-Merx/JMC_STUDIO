@@ -87,6 +87,10 @@ public:
     std::atomic<bool> resyncRequested{false};
     std::atomic<bool> latenciesChanged{false};
     std::atomic<int32_t> lastAsioSelector{0};
+    std::atomic<uint64_t> absSamplePos{0};
+    std::atomic<uint32_t> clockEpoch{1};
+    std::atomic<uint64_t> clockDiscontinuities{0};
+    std::atomic<bool> supportsHardwareTimeInfo{false};
 };
 
 #if defined(_WIN32)
