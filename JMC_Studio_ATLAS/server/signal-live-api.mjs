@@ -22,8 +22,8 @@ async function readJson(req, maxBytes = 4 * 1024 * 1024) {
   return total ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
 }
 
-export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstInstance = null } = {}) {
-  const engine = createSignalLiveEngine({ resolveVstInstance });
+export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstInstance = null, deviceManager = null } = {}) {
+  const engine = createSignalLiveEngine({ resolveVstInstance, deviceManager });
 
   async function handle(req, res, url) {
     try {

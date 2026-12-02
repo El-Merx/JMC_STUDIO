@@ -35,6 +35,7 @@ const storageApi=storageEngineApi();
 const smartApi=smartEngineApi();
 let liveApi = null;
 const vstApi=vstHostApi({
+  deviceManager,
   onGuiParamChange: (inst, paramId, plainVal) => {
     if (!liveApi?.engine) return;
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);
@@ -58,6 +59,7 @@ const signalApi=signalCoreApi({ deviceManager });
 liveApi=signalLiveApi({
   allowedVstRoots: vstApi.allowedRoots,
   resolveVstInstance: vstApi.resolveInstance,
+  deviceManager,
 });
 deviceManager.attachLiveEngine(liveApi.engine);
 const storageManager=createStorageManager({

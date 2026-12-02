@@ -69,6 +69,84 @@ export function vstHostApi(opts = {}) {
   const catalog = createVstCatalogManager(catalogDir);
   let activeOps = 0;
 
+  const deviceManager = opts.deviceManager || null;
+
+  function getActiveUnifiedBridge() {
+    if (!deviceManager) return null;
+    const sess = typeof deviceManager.getDeviceSession === 'function' ? deviceManager.getDeviceSession() : null;
+    if (!sess || sess.owner !== 'unified') return null;
+    const bridge = typeof deviceManager.getUnifiedBridge === 'function' ? deviceManager.getUnifiedBridge() : null;
+    if (!bridge || !bridge.isRunning()) return null;
+    return bridge;
+  }
+
+  function parseNumericTrackId(trackId) {
+    if (typeof trackId === 'number' && Number.isInteger(trackId) && trackId > 0) return trackId;
+    if (typeof trackId === 'string') {
+      const m = trackId.match(/(\d+)/);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isInteger(n) && n > 0) return n;
+      }
+    }
+    return 0;
+  }
+
+  async function ensureUnifiedPluginLoaded(inst, bridge) {
+    const tid = parseNumericTrackId(inst.trackId);
+    if (!bridge || tid <= 0) return { ok: false, error: 'missing_track_id' };
+    const isInstrument = Boolean(inst.instrument);
+    const slot = Number.isInteger(inst.slotIndex) ? inst.slotIndex : 0;
+    if (inst.unifiedEngine && inst.ownerPid === bridge.getPid()) {
+      return { ok: true, trackId: tid, isInstrument, slot };
+    }
+    let res = await bridge.loadPlugin({
+      trackId: tid,
+      isInstrument,
+      slot,
+      path: inst.pluginPath,
+      classIndex: inst.classIndex || 0,
+    });
+    if (!res?.ok && /track no encontrado/i.test(String(res?.error || ''))) {
+      await bridge.configureTrack({
+        trackId: tid,
+        kind: isInstrument ? 'instrument' : 'audio',
+        inputEnabled: !isInstrument,
+        monitorEnabled: true,
+        muted: false,
+        solo: false,
+        gain: 1.0,
+        pan: 0.0,
+      });
+      res = await bridge.loadPlugin({
+        trackId: tid,
+        isInstrument,
+        slot,
+        path: inst.pluginPath,
+        classIndex: inst.classIndex || 0,
+      });
+    }
+    if (!res?.ok) {
+      return { ok: false, error: res?.error || 'unified_load_plugin_failed' };
+    }
+    if (typeof inst.stateBase64 === 'string' && inst.stateBase64.trim()) {
+      await bridge.applyPluginState({ trackId: tid, isInstrument, slot, stateBase64: inst.stateBase64 }).catch(() => {});
+    }
+    if (inst.explicitParams && typeof inst.explicitParams === 'object') {
+      for (const [k, v] of Object.entries(inst.explicitParams)) {
+        const pid = Number(k);
+        const val = Number(v);
+        if (Number.isFinite(pid) && Number.isFinite(val)) {
+          const norm = Math.max(0, Math.min(1, val));
+          await bridge.setParam({ trackId: tid, isInstrument, slot, paramId: pid, value: norm }).catch(() => {});
+        }
+      }
+    }
+    inst.unifiedEngine = true;
+    inst.ownerPid = bridge.getPid();
+    return { ok: true, trackId: tid, isInstrument, slot };
+  }
+
   function allowedRoots() {
     return catalog.allRoots();
   }
@@ -100,6 +178,32 @@ export function vstHostApi(opts = {}) {
     const sess = guiSessions.get(instanceId);
     if (!sess) return { ok: true, closed: false };
     const inst = instances.get(instanceId);
+    if (sess.unified) {
+      const bridge = getActiveUnifiedBridge();
+      if (bridge) {
+        try {
+          const cap = await bridge.capturePluginState({
+            trackId: sess.trackId,
+            isInstrument: sess.isInstrument,
+            slot: sess.slot,
+          });
+          if (cap?.ok && typeof cap.stateBase64 === 'string' && cap.stateBase64.length > 0 && inst) {
+            const changed = inst.stateBase64 !== cap.stateBase64;
+            inst.stateBase64 = cap.stateBase64;
+            if (changed && typeof opts.onGuiStateSaved === 'function') {
+              try { opts.onGuiStateSaved(inst, cap.stateBase64); } catch { /* ignore */ }
+            }
+          }
+        } catch { /* ignore */ }
+        await bridge.closeEditor({
+          trackId: sess.trackId,
+          isInstrument: sess.isInstrument,
+          slot: sess.slot,
+        }).catch(() => {});
+      }
+      guiSessions.delete(instanceId);
+      return { ok: true, closed: true, unified: true, stateSaved: Boolean(inst?.stateBase64) };
+    }
     try {
       if (sess.child && !sess.child.killed && sess.child.exitCode === null) {
         try {
@@ -128,6 +232,66 @@ export function vstHostApi(opts = {}) {
   }
 
   async function openGuiSession(inst) {
+    // ATLAS 4.1 Phase 2: When unified engine owns the audio device, NEVER spawn jmc-vst3-host gui!
+    // Open the IPlugView directly on the SAME Vst3UnifiedInstance inside jmc-audio-engine.
+    const unifiedBridge = getActiveUnifiedBridge();
+    const numericTid = parseNumericTrackId(inst.trackId);
+    if (unifiedBridge && numericTid > 0) {
+      const loaded = await ensureUnifiedPluginLoaded(inst, unifiedBridge);
+      if (!loaded.ok) {
+        return {
+          ok: false,
+          statusCode: 502,
+          status: 'error',
+          unified: true,
+          error: loaded.error,
+          message: `No se pudo cargar el plugin en el motor unificado: ${loaded.error}`,
+        };
+      }
+      const res = await unifiedBridge.openEditor({
+        trackId: loaded.trackId,
+        isInstrument: loaded.isInstrument,
+        slot: loaded.slot,
+        title: inst.name || path.basename(inst.pluginPath || 'ATLAS VST3'),
+      });
+      if (!res?.ok) {
+        return {
+          ok: false,
+          statusCode: process.platform !== 'win32' ? 501 : 502,
+          status: 'error',
+          unified: true,
+          ownerPid: unifiedBridge.getPid(),
+          error: res?.error || 'unified_editor_open_failed',
+          message: res?.error || 'No se pudo abrir el editor nativo en el motor unificado.',
+        };
+      }
+      const sess = {
+        instanceId: inst.instanceId,
+        unified: true,
+        trackId: loaded.trackId,
+        isInstrument: loaded.isInstrument,
+        slot: loaded.slot,
+        pid: unifiedBridge.getPid(),
+        status: 'open',
+        hwnd: res.hwnd || null,
+        width: Number(res.width) || 0,
+        height: Number(res.height) || 0,
+        lastError: null,
+        logs: [],
+      };
+      guiSessions.set(inst.instanceId, sess);
+      return {
+        ok: true,
+        status: 'open',
+        unified: true,
+        launched: true,
+        pid: sess.pid,
+        hwnd: sess.hwnd,
+        width: sess.width,
+        height: sess.height,
+      };
+    }
+
     const existing = guiSessions.get(inst.instanceId);
     if (existing && existing.child && existing.child.exitCode === null && existing.status === 'open') {
       try {
@@ -453,6 +617,7 @@ export function vstHostApi(opts = {}) {
           instanceId,
           pluginPath,
           classIndex,
+          slotIndex: Number.isInteger(body.slotIndex) ? body.slotIndex : 0,
           name: info.name,
           vendor: info.vendor,
           instrument: Boolean(info.instrument),
@@ -464,8 +629,14 @@ export function vstHostApi(opts = {}) {
           dryWet: Number.isFinite(Number(body.dryWet)) ? Math.max(0, Math.min(100, Number(body.dryWet))) : 100,
           stateBase64: typeof body.stateBase64 === 'string' ? body.stateBase64 : null,
           trackId: body.trackId ?? null,
+          unifiedEngine: false,
+          ownerPid: null,
           createdAt: Date.now(),
         };
+        const unifiedBridge = getActiveUnifiedBridge();
+        if (unifiedBridge && parseNumericTrackId(inst.trackId) > 0) {
+          await ensureUnifiedPluginLoaded(inst, unifiedBridge).catch(() => {});
+        }
         instances.set(instanceId, inst);
         return sendJson(res, 201, { ok: true, instance: inst });
       }
@@ -482,12 +653,23 @@ export function vstHostApi(opts = {}) {
         }
         if (!action && req.method === 'DELETE') {
           await closeGuiSession(id);
+          const unifiedBridge = getActiveUnifiedBridge();
+          const numericTid = parseNumericTrackId(inst.trackId);
+          if (unifiedBridge && inst.unifiedEngine && numericTid > 0) {
+            await unifiedBridge.unloadPlugin({
+              trackId: numericTid,
+              isInstrument: Boolean(inst.instrument),
+              slot: Number.isInteger(inst.slotIndex) ? inst.slotIndex : 0,
+            }).catch(() => {});
+          }
           instances.delete(id);
           return sendJson(res, 200, { ok: true, deleted: id });
         }
         if (action === 'params' && req.method === 'POST') {
           const body = JSON.parse((await readBody(req, 256 * 1024)).toString('utf8'));
           const sess = guiSessions.get(id);
+          const unifiedBridge = getActiveUnifiedBridge();
+          const numericTid = parseNumericTrackId(inst.trackId);
           if (body.params && typeof body.params === 'object') {
             for (const [k, v] of Object.entries(body.params)) {
               if (Number.isFinite(Number(v))) {
@@ -495,7 +677,15 @@ export function vstHostApi(opts = {}) {
                 inst.params[String(k)] = num;
                 const desc = (inst.parameters || []).find((d) => String(d.id) === String(k));
                 if (desc) desc.plain = num;
-                if (sess && sess.status === 'open' && sess.child?.exitCode === null) {
+                if (unifiedBridge && inst.unifiedEngine && numericTid > 0) {
+                  await unifiedBridge.setParam({
+                    trackId: numericTid,
+                    isInstrument: Boolean(inst.instrument),
+                    slot: Number.isInteger(inst.slotIndex) ? inst.slotIndex : 0,
+                    paramId: Number(k),
+                    value: num,
+                  }).catch(() => {});
+                } else if (sess && sess.status === 'open' && sess.child?.exitCode === null) {
                   try {
                     sess.child.stdin.write(JSON.stringify({ cmd: 'set_param', id: Number(k), plain: num }) + '\n');
                   } catch { /* ignore */ }
@@ -505,7 +695,17 @@ export function vstHostApi(opts = {}) {
           }
           if (typeof body.bypassed === 'boolean') inst.bypassed = body.bypassed;
           if (Number.isFinite(Number(body.dryWet))) inst.dryWet = Math.max(0, Math.min(100, Number(body.dryWet)));
-          if (typeof body.stateBase64 === 'string') inst.stateBase64 = body.stateBase64;
+          if (typeof body.stateBase64 === 'string') {
+            inst.stateBase64 = body.stateBase64;
+            if (unifiedBridge && inst.unifiedEngine && numericTid > 0 && body.stateBase64.trim()) {
+              await unifiedBridge.applyPluginState({
+                trackId: numericTid,
+                isInstrument: Boolean(inst.instrument),
+                slot: Number.isInteger(inst.slotIndex) ? inst.slotIndex : 0,
+                stateBase64: body.stateBase64,
+              }).catch(() => {});
+            }
+          }
           return sendJson(res, 200, { ok: true, instance: inst });
         }
         if (action === 'render' && req.method === 'POST') {

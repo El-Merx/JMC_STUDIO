@@ -197,8 +197,15 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
                 existing->midiInputDeviceId = patch.midiInputDeviceId;
                 existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
                 existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
+                const bool prevMon = existing->monitorEnabled.load(std::memory_order_relaxed);
                 existing->recArmed.store(patch.recArmed, std::memory_order_release);
                 existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
+                if (existing->kind == TrackKind::Instrument && prevMon && !patch.monitorEnabled) {
+                    RtMidiEvent sustainOff{RtMidiEvent::Kind::ControlChange, 0, 0, 64, 0.0f};
+                    RtMidiEvent allNotesOff{RtMidiEvent::Kind::ControlChange, 0, 0, 123, 0.0f};
+                    existing->liveMidiQueue.push(sustainOff);
+                    existing->liveMidiQueue.push(allNotesOff);
+                }
                 existing->muted.store(patch.muted, std::memory_order_release);
                 existing->solo.store(patch.solo, std::memory_order_release);
                 existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
@@ -360,6 +367,7 @@ bool AudioGraphEngine::loadInstrument(int32_t trackId, const std::string& plugin
         return false;
     }
 
+    std::unique_ptr<Vst3UnifiedInstance> oldInst;
     structuralEditInProgress_.store(true, std::memory_order_release);
     while (rtCallbackActive_.load(std::memory_order_acquire)) {
         std::this_thread::yield();
@@ -369,6 +377,7 @@ bool AudioGraphEngine::loadInstrument(int32_t trackId, const std::string& plugin
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
             t->kind = TrackKind::Instrument;
+            oldInst = std::move(t->instrument);
             t->instrument = std::move(inst);
             recomputePdcLocked();
             ok = true;
@@ -377,10 +386,12 @@ bool AudioGraphEngine::loadInstrument(int32_t trackId, const std::string& plugin
         }
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
+    oldInst.reset();
     return ok;
 }
 
 bool AudioGraphEngine::unloadInstrument(int32_t trackId) {
+    std::unique_ptr<Vst3UnifiedInstance> oldInst;
     structuralEditInProgress_.store(true, std::memory_order_release);
     while (rtCallbackActive_.load(std::memory_order_acquire)) {
         std::this_thread::yield();
@@ -389,12 +400,13 @@ bool AudioGraphEngine::unloadInstrument(int32_t trackId) {
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
-            t->instrument.reset();
+            oldInst = std::move(t->instrument);
             recomputePdcLocked();
             ok = true;
         }
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
+    oldInst.reset();
     return ok;
 }
 
@@ -410,6 +422,7 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
         return false;
     }
 
+    std::unique_ptr<Vst3UnifiedInstance> oldInst;
     structuralEditInProgress_.store(true, std::memory_order_release);
     while (rtCallbackActive_.load(std::memory_order_acquire)) {
         std::this_thread::yield();
@@ -421,6 +434,7 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
             if (static_cast<size_t>(slotIndex) >= t->inserts.size()) {
                 t->inserts.resize(static_cast<size_t>(slotIndex) + 1);
             }
+            oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
             t->inserts[static_cast<size_t>(slotIndex)] = std::move(inst);
             recomputePdcLocked();
             ok = true;
@@ -429,10 +443,12 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
         }
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
+    oldInst.reset();
     return ok;
 }
 
 bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
+    std::unique_ptr<Vst3UnifiedInstance> oldInst;
     structuralEditInProgress_.store(true, std::memory_order_release);
     while (rtCallbackActive_.load(std::memory_order_acquire)) {
         std::this_thread::yield();
@@ -442,13 +458,14 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
             if (slotIndex >= 0 && slotIndex < static_cast<int>(t->inserts.size())) {
-                t->inserts[static_cast<size_t>(slotIndex)].reset();
+                oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
                 recomputePdcLocked();
                 ok = true;
             }
         }
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
+    oldInst.reset();
     return ok;
 }
 
@@ -932,7 +949,11 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             // INSTRUMENT / MIDI TRACK
             RtMidiEvent ev{};
             while (t->liveMidiQueue.pop(ev)) {
-                if ((monOn || ev.kind == RtMidiEvent::Kind::NoteOff) && t->instrument && t->instrument->isLoaded()) {
+                const bool isReleaseEvent =
+                    ev.kind == RtMidiEvent::Kind::NoteOff ||
+                    (ev.kind == RtMidiEvent::Kind::ControlChange &&
+                     (ev.data1 == 123 || ev.data1 == 120 || (ev.data1 == 64 && ev.value <= 0.01f)));
+                if ((monOn || isReleaseEvent) && t->instrument && t->instrument->isLoaded()) {
                     t->instrument->enqueueMidiEvent(ev);
                 }
             }
