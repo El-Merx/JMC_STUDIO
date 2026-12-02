@@ -55,11 +55,18 @@ def main() -> None:
     if vst_license.is_file():
         shutil.copy2(vst_license, dest / 'native/licenses/VST3-PLUGINTERFACES-MIT-LICENSE.txt')
 
-    # Copy precompiled native binaries (Go core + C++17 Signal Core + C++17 VST3 Host)
+    # Copy precompiled native binaries (Go core + Unified C++ Audio Engine + VST3 Scanner + legacy compat)
     (dest / 'native/bin').mkdir(parents=True, exist_ok=True)
-    for exe in ('jmc-native-core.exe', 'jmc-signal-engine.exe', 'jmc-vst3-host.exe'):
+    for exe in (
+        'jmc-native-core.exe',
+        'jmc-audio-engine.exe',
+        'jmc-vst3-scanner.exe',
+        'jmc-vst3-unified-test.exe',
+        'jmc-signal-engine.exe',
+        'jmc-vst3-host.exe',
+    ):
         src_exe = APP / 'native/bin' / exe
-        if exe == 'jmc-native-core.exe' and not src_exe.is_file():
+        if exe in ('jmc-native-core.exe', 'jmc-audio-engine.exe', 'jmc-vst3-scanner.exe') and not src_exe.is_file():
             raise SystemExit(f'Missing required native binary: {src_exe}')
         if src_exe.is_file():
             shutil.copy2(src_exe, dest / 'native/bin' / exe)
@@ -76,8 +83,9 @@ def main() -> None:
                 shutil.copytree(bundle, bundles_dst / bundle.name)
 
     (dest / 'scripts').mkdir(exist_ok=True)
-    for n in ('Uninstall.ps1', 'MusicConfig.ps1', 'Diagnostico.ps1'):
-        shutil.copy2(APP / 'scripts' / n, dest / 'scripts' / n)
+    for n in ('Uninstall.ps1', 'MusicConfig.ps1', 'Diagnostico.ps1', 'certify-atlas-physical.mjs'):
+        if (APP / 'scripts' / n).is_file():
+            shutil.copy2(APP / 'scripts' / n, dest / 'scripts' / n)
     for n in ('Configurar_Musica_ATLAS.cmd', 'Diagnostico_JMC.cmd'):
         shutil.copy2(APP / n, dest / n)
 
