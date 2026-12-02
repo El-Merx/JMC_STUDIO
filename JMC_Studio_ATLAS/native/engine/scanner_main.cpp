@@ -1,0 +1,189 @@
+/**
+ * JMC Studio ATLAS — Out-of-Process VST3 Scanner (`jmc-vst3-scanner`).
+ *
+ * Strictly isolated from the audio engine: scans `.vst3` bundles in provided directories
+ * (or standard OS VST3 roots) using Steinberg VST3 SDK 3.8+ `VST3::Hosting::Module`,
+ * outputting a single canonical JSON catalog to stdout. A corrupt plugin during scan
+ * can NEVER crash `jmc-audio-engine`.
+ *
+ * Usage:
+ *   jmc-vst3-scanner [--dir <path>]... [--bundle <path.vst3>]
+ *   jmc-vst3-scanner --version
+ */
+#include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "public.sdk/source/vst/hosting/module.h"
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+static std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+struct ScannedPlugin {
+    std::string path;
+    std::string name;
+    std::string vendor;
+    std::string version;
+    std::string cid;
+    std::string subCategories;
+    std::string category;
+    int classIndex = 0;
+    bool isInstrument = false;
+};
+
+struct ScanError {
+    std::string path;
+    std::string error;
+};
+
+static void scanSingleBundle(const fs::path& bundlePath,
+                             std::vector<ScannedPlugin>& plugins,
+                             std::vector<ScanError>& errors) {
+    std::string err;
+    auto mod = VST3::Hosting::Module::create(bundlePath.string(), err);
+    if (!mod) {
+        errors.push_back({bundlePath.string(), err.empty() ? "No se pudo cargar modulo VST3." : err});
+        return;
+    }
+    auto factory = mod->getFactory();
+    const std::string factoryVendor = factory.info().vendor();
+    int audioIdx = 0;
+    for (const auto& ci : factory.classInfos()) {
+        if (ci.category() != kVstAudioEffectClass) continue;
+        ScannedPlugin p;
+        p.path = bundlePath.string();
+        p.name = ci.name();
+        p.vendor = ci.vendor().empty() ? factoryVendor : ci.vendor();
+        p.version = ci.version();
+        p.cid = ci.ID().toString();
+        p.subCategories = ci.subCategoriesString();
+        p.isInstrument = (p.subCategories.find("Instrument") != std::string::npos);
+        p.category = p.isInstrument ? "Instrument" : "Fx";
+        p.classIndex = audioIdx++;
+        plugins.push_back(std::move(p));
+    }
+}
+
+static void collectBundlesInDir(const fs::path& dir, std::vector<fs::path>& out) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return;
+    if (dir.extension() == ".vst3") {
+        out.push_back(dir);
+        return;
+    }
+    if (!fs::is_directory(dir, ec)) return;
+    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        const auto& p = it->path();
+        if (p.extension() == ".vst3") {
+            out.push_back(p);
+            if (it->is_directory(ec)) {
+                it.disable_recursion_pending();
+            }
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    std::vector<fs::path> dirs;
+    std::vector<fs::path> explicitBundles;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--version") {
+            std::cout << "{\"scanner\":\"jmc-vst3-scanner\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}\n";
+            return 0;
+        } else if (a == "--dir" && i + 1 < argc) {
+            dirs.emplace_back(argv[++i]);
+        } else if (a == "--bundle" && i + 1 < argc) {
+            explicitBundles.emplace_back(argv[++i]);
+        } else if (a.rfind("--", 0) != 0) {
+            fs::path p(a);
+            if (p.extension() == ".vst3") explicitBundles.push_back(p);
+            else dirs.push_back(p);
+        }
+    }
+
+    if (dirs.empty() && explicitBundles.empty()) {
+#if defined(_WIN32)
+        dirs.emplace_back("C:\\Program Files\\Common Files\\VST3");
+#else
+        if (const char* home = std::getenv("HOME")) {
+            dirs.push_back(fs::path(home) / ".vst3");
+        }
+        dirs.emplace_back("/usr/lib/vst3");
+        dirs.emplace_back("/usr/local/lib/vst3");
+#endif
+    }
+
+    std::vector<fs::path> bundles = explicitBundles;
+    for (const auto& d : dirs) {
+        collectBundlesInDir(d, bundles);
+    }
+    std::sort(bundles.begin(), bundles.end());
+    bundles.erase(std::unique(bundles.begin(), bundles.end()), bundles.end());
+
+    std::vector<ScannedPlugin> plugins;
+    std::vector<ScanError> errors;
+    for (const auto& b : bundles) {
+        scanSingleBundle(b, plugins, errors);
+    }
+
+    std::cout << "{\"ok\":true,\"scanner\":\"jmc-vst3-scanner\",\"sdk\":\"3.8.1-MIT\",\"bundleCount\":"
+              << bundles.size() << ",\"plugins\":[";
+    for (size_t i = 0; i < plugins.size(); ++i) {
+        const auto& p = plugins[i];
+        if (i > 0) std::cout << ",";
+        std::cout << "{"
+                  << "\"path\":\"" << jsonEscape(p.path) << "\","
+                  << "\"name\":\"" << jsonEscape(p.name) << "\","
+                  << "\"vendor\":\"" << jsonEscape(p.vendor) << "\","
+                  << "\"version\":\"" << jsonEscape(p.version) << "\","
+                  << "\"cid\":\"" << jsonEscape(p.cid) << "\","
+                  << "\"subCategories\":\"" << jsonEscape(p.subCategories) << "\","
+                  << "\"category\":\"" << jsonEscape(p.category) << "\","
+                  << "\"classIndex\":" << p.classIndex << ","
+                  << "\"isInstrument\":" << (p.isInstrument ? "true" : "false")
+                  << "}";
+    }
+    std::cout << "],\"errors\":[";
+    for (size_t i = 0; i < errors.size(); ++i) {
+        if (i > 0) std::cout << ",";
+        std::cout << "{\"path\":\"" << jsonEscape(errors[i].path)
+                  << "\",\"error\":\"" << jsonEscape(errors[i].error) << "\"}";
+    }
+    std::cout << "]}\n";
+    return 0;
+}

@@ -269,9 +269,11 @@ test('S08/S10: Real vocal monitoring with ChannelFX works with transport STOPPED
     const unityRms = rms(unityBlock.left);
     assert.ok(unityRms > 0.25, `Expected audible vocal monitor output, got RMS=${unityRms}`);
 
-    // S08: Verify dry WAV file ALREADY has audio samples flushed to disk incrementally BEFORE stop!
+    // S08 / Fase 1: Verify dry WAV file is created asynchronously and accumulates in 128 KB RAM buffer without sync disk blocking
     const midSize = fs.statSync(dryWavPath).size;
-    assert.equal(midSize, 44 + 256 * 2 * 8, 'S08 incremental dry WAV must flush to disk on every block');
+    assert.ok(midSize >= 44, 'S08 async dry WAV header must be initialized before stop');
+    const midSnap = engine.getStatus();
+    assert.equal(midSnap.monitorSessions[0].dryFramesWritten, 256 * 2, 'S08 dryFramesWritten must track every processed block');
 
     const masterRes = await engine.renderRealtimeMasterBlock(256);
     assert.ok(masterRes.masterPeak > 0.25, `Vocal monitor output must appear on Master bus, got peak=${masterRes.masterPeak}`);

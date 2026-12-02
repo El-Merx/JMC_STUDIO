@@ -1,4 +1,7 @@
 import {warmRecorder} from './utils/recorderPreflight';
+import versionInfo from '../version.json';
+import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
+import { nativeMasterClock, syncVideoElementToMasterClock } from './audio/nativeMasterClock';
 import {mapSequential,recordingAnchor,uiInterval} from "./utils/atlas";
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
@@ -360,6 +363,35 @@ export default function App() {
   const recordingTrackIdRef = useRef<number | null>(null);
   const preparingRecordingRef=useRef(false);
   const lastDriftFixMsRef = useRef<Map<number, number>>(new Map());
+
+  // Fase 4: Synchronize VideoTile <video> elements & playhead against C++ absSamplePos / sampleRate
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await fetch('/api/audio/unified/telemetry', { headers: { 'x-jmc-studio': '1' } });
+        if (!alive || !res.ok) return;
+        const data = await res.json();
+        const active = Boolean(data?.running && data?.telemetry);
+        nativeMasterClock.updateFromTelemetry(data?.telemetry ?? null, active);
+        studioAudioEngine.setNativeUnifiedEngineActive(active);
+        if (active && data.telemetry.playing) {
+          const targetSec = nativeMasterClock.getInterpolatedProjectTimeSec();
+          setCurrentTimeSec(targetSec);
+          videoElementsRef.current.forEach((el) => {
+            syncVideoElementToMasterClock(el, targetSec);
+          });
+        }
+      } catch {
+        /* server offline or unified engine idle */
+      }
+    };
+    const timer = window.setInterval(() => { void poll(); }, 100);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
   const referenceBeatGridRef = useRef<MeterBeatGrid | null>(null);
 
   const cameraTracks = useMemo(() => cameras(tracks, template), [tracks, template]);
@@ -2826,7 +2858,7 @@ export default function App() {
         toolbarOpen={toolbarOpen}
         mixerOpen={mixerOpen}
         projectName={currentProjectName}
-        versionLabel="3.5.4"
+        versionLabel={versionInfo.version}
         onRewindToStart={handleRewindToStart}
         onPlayPause={() => void handlePlayPause()}
         onStop={() => { if (statusRef.current === 'recording' || statusRef.current === 'counting_in') void stopRecordingTake(); else stopAll(); }}
@@ -2915,7 +2947,7 @@ export default function App() {
           <div className="flagship-hero-copy">
             <div className="flex items-center gap-2.5 mb-2">
               <img src="/jmc-icon.png" alt="" width="40" height="40" className="rounded-[10px] shrink-0" />
-              <small className="flagship-hero-eyebrow">JMC STUDIO ATLAS · FLAGSHIP GLASS / 3.5.4 · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
+              <small className="flagship-hero-eyebrow">JMC STUDIO ATLAS · FLAGSHIP GLASS / {versionInfo.version} · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
             </div>
             <h1 id="atlas-home-title">JMC Studio</h1>
             <p>Estación audiovisual de precisión: grabación multicámara, SIGNAL Console, VST3/VSTi en tiempo real, MIDI nativo y exportación profesional.</p>
@@ -3127,8 +3159,8 @@ export default function App() {
               mix: {
                 ...createDefaultMixSettings(),
                 vstiInstrument: vsti,
-                monitorMode: 'auto',
-                inputMonitorEnabled: true,
+                monitorMode: 'off',
+                inputMonitorEnabled: false,
                 midiInputDeviceId: 'all',
                 midiInputChannel: 0, // Omni by default so all internal lanes of this physical track play cleanly
               },
@@ -3157,8 +3189,8 @@ export default function App() {
                 channel: 0,
                 vstiPluginPath: tr.mix.vstiInstrument?.pluginPath ?? null,
                 vstiClassIndex: classIndex,
-                armed: true,
-                monitorMode: 'auto',
+                armed: false,
+                monitorMode: 'off',
               }),
             })
               .then(() =>
@@ -3379,11 +3411,7 @@ export default function App() {
           <section className="flagship-rec-dock" data-testid="record-input-dock" aria-label="Dock de entradas y canales de grabación">
             {cameraTracks.map((tr) => {
               const isArmed = tr.id === armedTrackId;
-              const monMode = tr.mix.monitorMode ?? (tr.mix.inputMonitorEnabled ? 'on' : 'off');
-              const cycleMon = () => {
-                const next = monMode === 'off' ? 'auto' : monMode === 'auto' ? 'on' : 'off';
-                handleUpdateTrackMix(tr.id, { monitorMode: next, inputMonitorEnabled: next !== 'off' });
-              };
+              const monEnabled = resolveCanonicalMonitorEnabled(tr);
               return (
                 <div
                   key={tr.id}
@@ -3409,16 +3437,14 @@ export default function App() {
                     >
                       R
                     </button>
-                    <button
-                      type="button"
-                      aria-pressed={monMode !== 'off'}
-                      aria-label={`Monitor ${tr.name}`}
-                      title={`Monitor: ${monMode.toUpperCase()}`}
-                      onClick={cycleMon}
-                      className={`flagship-btn sm mon-btn ${monMode !== 'off' ? 'on' : ''}`}
+                    <span
+                      role="status"
+                      aria-label={`Monitor ${tr.name}: ${monEnabled ? 'ON' : 'OFF'} (solo lectura, cambia en Mezclador)`}
+                      title={`Monitor: ${monEnabled ? 'ON' : 'OFF'} (activar/desactivar únicamente desde el Mezclador)`}
+                      className={`flagship-btn sm mon-btn ${monEnabled ? 'on' : ''}`}
                     >
-                      {monMode === 'on' ? 'ON' : monMode === 'auto' ? 'AU' : 'OFF'}
-                    </button>
+                      {monEnabled ? 'ON' : 'OFF'}
+                    </span>
                     <button
                       type="button"
                       aria-pressed={tr.mix.muted}
@@ -3718,7 +3744,7 @@ export default function App() {
             }),
           }).catch(() => {});
         }}
-        buildLabel={`ATLAS 3.5.4 · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
+        buildLabel={`ATLAS ${versionInfo.version} · ${import.meta.env.VITE_JMC_COMMIT?.slice(0, 12) || 'local'}`}
       />
       </div>
 

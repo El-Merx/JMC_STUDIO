@@ -5,6 +5,7 @@
  * Appearance, Updates/Backup, and Version Info. Never fabricates CPU/GPU/DSP/RAM metrics.
  */
 import { useEffect, useState } from 'react';
+import versionInfo from '../../version.json';
 import {
   Activity,
   Camera,
@@ -36,7 +37,7 @@ import { SignalDiagnostics } from './SignalDiagnostics';
 import { OriginPanel } from './OriginPanel';
 import { SystemCenter } from './SystemCenter';
 import { PluginBrowserDrawer } from './PluginBrowserDrawer';
-import { getVst3Catalog, type VstCatalogResponse } from '../utils/vstHostClient';
+import { usePluginCatalog } from '../hooks/usePluginCatalog';
 import { getAudioDeviceStatus, type AtlasAudioDeviceStatus } from '../utils/audioDeviceClient';
 import { StudioGuideContent } from './StudioGuideModal';
 
@@ -115,7 +116,7 @@ export function SystemWorkspace({
   onBackupNow,
 }: SystemWorkspaceProps) {
   const [section, setSection] = useState<SystemSectionId>(initialSection);
-  const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
+  const { catalog, setCatalog } = usePluginCatalog();
   const [backendStatus, setBackendStatus] = useState<{ version?: string; commit?: string; pid?: number } | null>(null);
   const [deviceStatus, setDeviceStatus] = useState<AtlasAudioDeviceStatus | null>(null);
   const [rtBlockSize, setRtBlockSize] = useState<number>(() => midiLiveService.getSnapshot().blockSize || 128);
@@ -133,7 +134,6 @@ export function SystemWorkspace({
   }, [initialSection]);
 
   useEffect(() => {
-    void getVst3Catalog().then(setCatalog).catch(() => {});
     void getAudioDeviceStatus().then((st) => { if (st) setDeviceStatus(st); }).catch(() => {});
     fetch('/api/desktop/status', { headers: { 'x-jmc-studio': '1' } })
       .then((r) => (r.ok ? r.json() : null))
@@ -155,7 +155,7 @@ export function SystemWorkspace({
       const liveSnap = midiLiveService.getSnapshot();
       const report = {
         app: 'JMC Studio ATLAS Native Engine',
-        version: backendStatus?.version || '3.5.4',
+        version: backendStatus?.version || versionInfo.version,
         commit: backendStatus?.commit || import.meta.env.VITE_JMC_COMMIT || 'local',
         generatedAt: new Date().toISOString(),
         audio: {
@@ -806,7 +806,7 @@ export function SystemWorkspace({
                 </div>
                 <div>
                   <dt>Versión</dt>
-                  <dd>{backendStatus?.version || '3.5.4'}</dd>
+                  <dd>{backendStatus?.version || versionInfo.version}</dd>
                 </div>
                 <div>
                   <dt>Edición UI</dt>

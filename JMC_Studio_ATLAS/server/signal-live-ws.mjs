@@ -104,7 +104,7 @@ export function attachSignalLiveWebSocket(server, { signalLive, port } = {}) {
       );
       socket.setNoDelay?.(true);
 
-      const client = { socket, closed: false, inFlightMonitor: false };
+      const client = { socket, closed: false, inFlightTracks: new Set() };
       clients.add(client);
 
       // Register as realtime PCM output sink (starts monotonic hrtime engine automatically when WebAudio active)
@@ -150,6 +150,7 @@ export function attachSignalLiveWebSocket(server, { signalLive, port } = {}) {
       function cleanup() {
         if (client.closed) return;
         client.closed = true;
+        client.inFlightTracks.clear();
         clients.delete(client);
         unsubscribe();
         try {
@@ -166,7 +167,8 @@ export function attachSignalLiveWebSocket(server, { signalLive, port } = {}) {
         const trackId = payload.readUInt32LE(4);
         const frames = payload.readUInt32LE(8);
         if (frames === 0 || frames > 8192 || payload.length !== 12 + frames * 8) return;
-        if (client.inFlightMonitor) {
+        const trackKey = String(trackId);
+        if (client.inFlightTracks.has(trackKey)) {
           liveEngine.recordWsDrop?.(1);
           return;
         }
@@ -176,12 +178,12 @@ export function attachSignalLiveWebSocket(server, { signalLive, port } = {}) {
           inL[i] = payload.readFloatLE(12 + i * 8);
           inR[i] = payload.readFloatLE(12 + i * 8 + 4);
         }
-        client.inFlightMonitor = true;
+        client.inFlightTracks.add(trackKey);
         void liveEngine
           .processMonitorBlock(trackId, inL, inR, { enqueueToMaster: true })
           .catch(() => { /* session may not be active for this track */ })
           .finally(() => {
-            client.inFlightMonitor = false;
+            client.inFlightTracks.delete(trackKey);
           });
       }
 

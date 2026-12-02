@@ -1,0 +1,197 @@
+/**
+ * JMC Studio ATLAS — Fase 2 Real VST3 Unified Host Verification Runner (`jmc-vst3-unified-test`).
+ *
+ * Verifies real VST3 plugins (reference PolySynth/ChannelFX or commercial plugins like EZdrummer 3 / SRX):
+ *  1. Loads plugin into ONE single `Vst3UnifiedInstance` on dedicated `Vst3UiThread`.
+ *  2. Opens editor (`openEditor` -> Win32 HWND / IPlugView) on the SAME instance.
+ *  3. Sends NoteOn C3 (MIDI 60, vel=100) and processes 30 blocks on RT thread -> verifies RMS > -40 dBFS.
+ *  4. Closes editor (`closeEditor`) on the SAME instance.
+ *  5. Processes 30 more blocks on RT thread -> verifies RMS > -40 dBFS continues uninterrupted.
+ *  6. Captures state (`captureStateBase64`) and hydrates state (`applyStateBase64`: setState + rewind + setComponentState).
+ *  7. Optionally tests an FX insert plugin (`--fx <path.vst3>`) with real sine input.
+ */
+#include "vst3_unified_instance.h"
+
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace jmc::engine;
+
+static double computeRmsDb(const std::vector<float>& L, const std::vector<float>& R) {
+    if (L.empty()) return -120.0;
+    double sumSq = 0.0;
+    for (size_t i = 0; i < L.size(); ++i) {
+        sumSq += 0.5 * (static_cast<double>(L[i]) * L[i] + static_cast<double>(R[i]) * R[i]);
+    }
+    double rms = std::sqrt(sumSq / static_cast<double>(L.size()));
+    if (rms <= 1e-9) return -120.0;
+    return 20.0 * std::log10(rms);
+}
+
+int main(int argc, char** argv) {
+    std::string synthPath;
+    std::string fxPath;
+    int blockSize = 256;
+    double sampleRate = 48000.0;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--synth" && i + 1 < argc) synthPath = argv[++i];
+        else if (a == "--fx" && i + 1 < argc) fxPath = argv[++i];
+        else if (a == "--block" && i + 1 < argc) blockSize = std::atoi(argv[++i]);
+        else if (a == "--rate" && i + 1 < argc) sampleRate = std::atof(argv[++i]);
+    }
+
+    if (synthPath.empty() && fxPath.empty()) {
+        std::cerr << "Uso: jmc-vst3-unified-test --synth <plugin.vst3> [--fx <fx.vst3>]\n";
+        return 2;
+    }
+
+    Vst3UiThread uiThread;
+    if (!uiThread.start()) {
+        std::cerr << "FAIL: No se pudo iniciar Vst3UiThread.\n";
+        return 1;
+    }
+
+    bool allOk = true;
+
+    if (!synthPath.empty()) {
+        Vst3UnifiedInstance inst(uiThread);
+        std::string err;
+        if (!inst.load(synthPath, 0, sampleRate, blockSize, false, err)) {
+            std::cerr << "FAIL[synth-load]: " << err << "\n";
+            uiThread.stop();
+            return 1;
+        }
+        std::cout << "LOADED_SYNTH name=\"" << inst.meta().name
+                  << "\" vendor=\"" << inst.meta().vendor
+                  << "\" latency=" << inst.latencySamples() << "\n";
+
+        // Attempt opening editor on the SAME unified instance (some minimal test plugins may not implement IPlugView)
+        std::string guiErr;
+        bool guiOpened = inst.openEditor("ATLAS T-01 Unified Test", guiErr);
+        std::cout << "EDITOR_OPEN attempted=true opened=" << (guiOpened ? "true" : "false")
+                  << (guiErr.empty() ? "" : (" note=\"" + guiErr + "\"")) << "\n";
+
+        // Send NoteOn C3 (pitch=60, vel=100/127)
+        RtMidiEvent noteOn{};
+        noteOn.kind = RtMidiEvent::Kind::NoteOn;
+        noteOn.sampleOffset = 0;
+        noteOn.channel = 0;
+        noteOn.data1 = 60;
+        noteOn.value = 100.0f / 127.0f;
+        inst.enqueueMidiEvent(noteOn);
+
+        std::vector<float> zeroIn(static_cast<size_t>(blockSize), 0.0f);
+        std::vector<float> outL(static_cast<size_t>(blockSize), 0.0f);
+        std::vector<float> outR(static_cast<size_t>(blockSize), 0.0f);
+
+        std::vector<float> accOpenL, accOpenR;
+        accOpenL.reserve(static_cast<size_t>(blockSize) * 30);
+        accOpenR.reserve(static_cast<size_t>(blockSize) * 30);
+
+        TransportBlockInfo tr{};
+        tr.playing = true;
+        tr.sampleRate = sampleRate;
+        tr.tempo = 120.0;
+        tr.timeSigNum = 4;
+        tr.timeSigDen = 4;
+
+        {
+            RtAudioThreadGuard rtGuard;
+            for (int b = 0; b < 30; ++b) {
+                tr.projectTimeSamples = static_cast<int64_t>(b) * blockSize;
+                inst.processBlock(zeroIn.data(), zeroIn.data(), outL.data(), outR.data(), blockSize, tr);
+                accOpenL.insert(accOpenL.end(), outL.begin(), outL.end());
+                accOpenR.insert(accOpenR.end(), outR.begin(), outR.end());
+            }
+        }
+
+        double rmsOpenDb = computeRmsDb(accOpenL, accOpenR);
+        std::cout << "RMS_EDITOR_OPEN_DB=" << rmsOpenDb << "\n";
+
+        // Close editor on the SAME unified instance and keep processing 30 more blocks
+        inst.closeEditor();
+        std::cout << "EDITOR_CLOSED isEditorOpen=" << (inst.isEditorOpen() ? "true" : "false") << "\n";
+
+        std::vector<float> accClosedL, accClosedR;
+        accClosedL.reserve(static_cast<size_t>(blockSize) * 30);
+        accClosedR.reserve(static_cast<size_t>(blockSize) * 30);
+
+        {
+            RtAudioThreadGuard rtGuard;
+            for (int b = 30; b < 60; ++b) {
+                tr.projectTimeSamples = static_cast<int64_t>(b) * blockSize;
+                inst.processBlock(zeroIn.data(), zeroIn.data(), outL.data(), outR.data(), blockSize, tr);
+                accClosedL.insert(accClosedL.end(), outL.begin(), outL.end());
+                accClosedR.insert(accClosedR.end(), outR.begin(), outR.end());
+            }
+        }
+
+        double rmsClosedDb = computeRmsDb(accClosedL, accClosedR);
+        std::cout << "RMS_EDITOR_CLOSED_DB=" << rmsClosedDb << "\n";
+
+        // Verify state capture & real hydration (component->setState + rewind + controller->setComponentState)
+        std::string b64State;
+        std::string stErr;
+        bool stateCaptured = inst.captureStateBase64(b64State, stErr);
+        bool stateHydrated = stateCaptured && inst.applyStateBase64(b64State, stErr);
+        std::cout << "STATE_ROUNDTRIP captured=" << (stateCaptured ? "true" : "false")
+                  << " hydrated=" << (stateHydrated ? "true" : "false")
+                  << " bytes=" << b64State.size() << "\n";
+
+        uiThread.invokeSync([&]() { inst.pollRtOutputParamsOnUiThread(); });
+
+        if (rmsOpenDb <= -40.0 || rmsClosedDb <= -40.0 || !stateHydrated) {
+            allOk = false;
+            std::cerr << "FAIL[synth-gate]: rmsOpenDb=" << rmsOpenDb
+                      << " rmsClosedDb=" << rmsClosedDb
+                      << " stateHydrated=" << stateHydrated << "\n";
+        }
+        inst.unload();
+    }
+
+    if (!fxPath.empty()) {
+        Vst3UnifiedInstance fx(uiThread);
+        std::string err;
+        if (!fx.load(fxPath, 0, sampleRate, blockSize, false, err)) {
+            std::cerr << "FAIL[fx-load]: " << err << "\n";
+            uiThread.stop();
+            return 1;
+        }
+        std::cout << "LOADED_FX name=\"" << fx.meta().name
+                  << "\" latency=" << fx.latencySamples() << "\n";
+
+        std::vector<float> inL(static_cast<size_t>(blockSize));
+        std::vector<float> inR(static_cast<size_t>(blockSize));
+        std::vector<float> outL(static_cast<size_t>(blockSize));
+        std::vector<float> outR(static_cast<size_t>(blockSize));
+        for (int i = 0; i < blockSize; ++i) {
+            float s = 0.5f * std::sin(2.0f * 3.14159265358979f * 440.0f * static_cast<float>(i) / static_cast<float>(sampleRate));
+            inL[static_cast<size_t>(i)] = s;
+            inR[static_cast<size_t>(i)] = s;
+        }
+        TransportBlockInfo tr{};
+        tr.playing = true;
+        tr.sampleRate = sampleRate;
+        double fxRmsDb = -120.0;
+        for (int b = 0; b < 8; ++b) {
+            tr.projectTimeSamples = static_cast<int64_t>(b) * blockSize;
+            fx.processBlock(inL.data(), inR.data(), outL.data(), outR.data(), blockSize, tr);
+            fxRmsDb = computeRmsDb(outL, outR);
+        }
+        std::cout << "FX_OUTPUT_RMS_DB=" << fxRmsDb << "\n";
+        if (fxRmsDb <= -40.0) {
+            allOk = false;
+            std::cerr << "FAIL[fx-gate]: fxRmsDb=" << fxRmsDb << "\n";
+        }
+        fx.unload();
+    }
+
+    uiThread.stop();
+    std::cout << (allOk ? "UNIFIED_VST3_TEST_PASS\n" : "UNIFIED_VST3_TEST_FAIL\n");
+    return allOk ? 0 : 1;
+}

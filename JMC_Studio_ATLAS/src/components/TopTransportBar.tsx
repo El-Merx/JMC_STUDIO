@@ -8,6 +8,7 @@
  */
 import type { MidiMeterBeat } from '../utils/tempoAnalysis';
 import { useState, useRef } from 'react';
+import versionInfo from '../../version.json';
 import { tapTempo } from '../utils/musicClient';
 import {
   Circle,
@@ -121,7 +122,7 @@ export function TopTransportBar({
   savedProjectsCount,
   toolbarOpen,
   projectName = 'Nueva sesión',
-  versionLabel = '3.5.3',
+  versionLabel = versionInfo.version,
   onRewindToStart,
   onPlayPause,
   onStop,

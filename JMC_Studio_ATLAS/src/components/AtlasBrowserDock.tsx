@@ -3,7 +3,7 @@
  * Persistent collapsible resource browser across all workspaces: Tracks, VSTi Instruments,
  * VST3/DSP Effects, Grid Templates, and Quick Sessions with live search & favorites.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ChevronLeft,
   FolderOpen,
@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { AspectRatio, GridTemplate, TrackState } from '../types/studio';
 import { SIGNAL_DSP_CATALOG } from '../audio/signalDspRack';
-import { getVst3Catalog, type VstCatalogResponse } from '../utils/vstHostClient';
+import { usePluginCatalog } from '../hooks/usePluginCatalog';
 
 export const JMC_PLUGIN_DRAG_MIME = 'application/x-jmc-plugin';
 
@@ -72,7 +72,7 @@ export function AtlasBrowserDock({
 }: AtlasBrowserDockProps) {
   const [category, setCategory] = useState<BrowserCategory>('tracks');
   const [query, setQuery] = useState('');
-  const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
+  const { plugins: catalogPlugins } = usePluginCatalog();
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('jmc.atlas.browser.favorites');
@@ -81,10 +81,6 @@ export function AtlasBrowserDock({
       return [];
     }
   });
-
-  useEffect(() => {
-    void getVst3Catalog().then(setCatalog).catch(() => {});
-  }, []);
 
   const toggleFav = (key: string) => {
     setFavorites((prev) => {
@@ -95,21 +91,17 @@ export function AtlasBrowserDock({
   };
 
   const q = query.trim().toLowerCase();
-  const flatVst = useMemo(() => {
-    const out: { path: string; index: number; name: string; vendor: string; instrument: boolean }[] = [];
-    for (const mod of catalog?.plugins ?? []) {
-      for (const cls of mod.classes ?? []) {
-        out.push({
-          path: mod.path,
-          index: cls.index ?? 0,
-          name: cls.name || mod.path,
-          vendor: cls.vendor || '',
-          instrument: Boolean(cls.instrument),
-        });
-      }
-    }
-    return out;
-  }, [catalog]);
+  const flatVst = useMemo(
+    () =>
+      catalogPlugins.map((p) => ({
+        path: p.path,
+        index: p.classIndex,
+        name: p.name,
+        vendor: p.vendor,
+        instrument: p.isInstrument,
+      })),
+    [catalogPlugins]
+  );
 
   const instruments = useMemo(
     () =>

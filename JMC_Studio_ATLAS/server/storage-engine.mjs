@@ -2675,9 +2675,10 @@ export function storageEngineApi(options = {}) {
         }
         if (action === 'bundle' && req.method === 'GET') {
           const zip = engine.exportPortableBundle(projectId);
+          const safeProjectId = String(projectId || 'project').replace(/[^a-zA-Z0-9_-]/g, '_');
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
-            'Content-Disposition': `attachment; filename="${projectId}.jmcp"`,
+            'Content-Disposition': `attachment; filename="${safeProjectId}.jmcp"`,
             'Content-Length': zip.length,
             'Cache-Control': 'no-store',
           });

@@ -88,6 +88,23 @@ export class StudioAudioEngine {
   private lastMasterExport:{peak:number;overs:number}|null=null;
   private captureStats:{droppedFrames:number;emptyInputFrames:number;suspectZeroRuns:number;flushAcknowledged:boolean}|null=null;
   private lastCaptureEngine:'AudioWorklet'|'ScriptProcessor'|null=null;
+  private nativeUnifiedEngineActive = false;
+
+  /**
+   * Fase 4: When the native C++ ASIO/WASAPI unified engine is active, mute/disable
+   * parallel WebAudio mixing to prevent dual clocks and double audio output.
+   */
+  public setNativeUnifiedEngineActive(active: boolean): void {
+    this.nativeUnifiedEngineActive = Boolean(active);
+    if (this.ctx && this.masterGain) {
+      const now = this.ctx.currentTime;
+      setAudioTarget(this.masterGain.gain, this.nativeUnifiedEngineActive ? 0 : 1, now);
+    }
+  }
+
+  public isNativeUnifiedEngineActive(): boolean {
+    return this.nativeUnifiedEngineActive;
+  }
   private captureSequence=0;
   private captureMissingBlocks=0;
   private inputPostSplitter:ChannelSplitterNode|null=null;

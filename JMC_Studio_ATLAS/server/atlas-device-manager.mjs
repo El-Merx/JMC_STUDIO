@@ -18,6 +18,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { signalEnginePath, signalDevices } from './signal-core.mjs';
+import { createUnifiedEngineBridge } from './unified-engine-bridge.mjs';
 
 const MAGIC_JMCP = 0x50434d4a; // "JMCP" LE
 const MAGIC_JMCK = 0x4b434d4a; // "JMCK" LE
@@ -657,7 +658,9 @@ export function createAtlasDeviceManager(opts = {}) {
       for (const [slot, cfg] of monitorSlots.entries()) {
         sendCommand({ cmd: 'set_monitor', slot, ...cfg });
       }
-      if (inputTapConfig.enabled) {
+      if (inputTapsList.length > 0) {
+        sendCommand({ cmd: 'set_input_taps', taps: inputTapsList });
+      } else if (inputTapConfig.enabled) {
         sendCommand({ cmd: 'set_input_tap', ...inputTapConfig });
       }
       if (pcmPort > 0) await connectPcmBridge(pcmPort);
@@ -887,6 +890,7 @@ export function createAtlasDeviceManager(opts = {}) {
       };
     }
     const ch = Math.max(0, Math.round(Number(inputCh) || 0));
+    activeInfo.loopback = { running: true, completed: false, measuredSamples: -1, measuredMs: -1, measuredPeak: 0 };
     sendCommand({ cmd: 'loopback_pulse', inputCh: ch });
     const deadline = Date.now() + Math.max(500, Math.min(5000, Number(timeoutMs) || 2500));
     while (Date.now() < deadline) {
@@ -922,7 +926,7 @@ export function createAtlasDeviceManager(opts = {}) {
     return {
       generatedAt: new Date().toISOString(),
       app: 'JMC Studio ATLAS — Unified Core',
-      version: process.env.JMC_DESKTOP_VERSION || '3.5.4',
+      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '3.5.4'; } })(),
       commit: process.env.JMC_BUILD_COMMIT || 'unverified',
       host: {
         platform: process.platform,
@@ -983,6 +987,33 @@ export function createAtlasDeviceManager(opts = {}) {
         const result = await runLoopbackCalibration(body);
         return sendJson(res, result.ok ? 200 : 422, result);
       }
+      if (p === '/api/audio/unified/start' && req.method === 'POST') {
+        const body = await readJson(req);
+        const resStart = await unifiedBridge.start();
+        if (body.backend) {
+          const openRes = await unifiedBridge.openDevice(body);
+          if (!openRes.ok) return sendJson(res, 422, openRes);
+        }
+        liveEngineRef?.setUnifiedEngineActive?.(true);
+        return sendJson(res, 200, { ok: true, ...resStart });
+      }
+      if (p === '/api/audio/unified/stop' && req.method === 'POST') {
+        liveEngineRef?.setUnifiedEngineActive?.(false);
+        return sendJson(res, 200, await unifiedBridge.stop());
+      }
+      if (p === '/api/audio/unified/command' && req.method === 'POST') {
+        const body = await readJson(req);
+        if (!unifiedBridge.isRunning()) await unifiedBridge.start();
+        liveEngineRef?.setUnifiedEngineActive?.(true);
+        return sendJson(res, 200, await unifiedBridge.sendCommand(body));
+      }
+      if (p === '/api/audio/unified/telemetry' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          running: unifiedBridge.isRunning(),
+          telemetry: unifiedBridge.getLatestTelemetry(),
+        });
+      }
       if (p === '/api/audio/diagnostics/export' && req.method === 'GET') {
         const report = await buildDiagnosticReport(extraSources);
         res.writeHead(200, {
@@ -998,6 +1029,8 @@ export function createAtlasDeviceManager(opts = {}) {
     }
   }
 
+  const unifiedBridge = createUnifiedEngineBridge();
+
   function attachLiveEngine(engine) {
     liveEngineRef = engine;
     if (pcmBridgeConnected && engine) {
@@ -1011,6 +1044,8 @@ export function createAtlasDeviceManager(opts = {}) {
   }
 
   async function close() {
+    liveEngineRef?.setUnifiedEngineActive?.(false);
+    await unifiedBridge.stop();
     await stopNativeDuplex();
     transitionState('closed', null);
   }
@@ -1019,6 +1054,7 @@ export function createAtlasDeviceManager(opts = {}) {
     configure,
     close,
     getStatus,
+    getUnifiedBridge: () => unifiedBridge,
     startDuplexRecording,
     stopDuplexRecording,
     setMonitorChannel,
@@ -1033,8 +1069,9 @@ export function createAtlasDeviceManager(opts = {}) {
     handle,
     active() {
       return Boolean(
-        proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
-        (state === 'active' || state === 'recording')
+        unifiedBridge.isRunning() ||
+        (proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
+        (state === 'active' || state === 'recording'))
       );
     },
   };

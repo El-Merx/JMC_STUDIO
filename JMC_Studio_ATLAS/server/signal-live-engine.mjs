@@ -40,41 +40,78 @@ function buildFloat32StereoWavHeader(totalFrames, sampleRate) {
 }
 
 /**
- * S08: Incremental O(blockSize) streaming dry RAW WAV writer.
- * Keeps constant RAM regardless of session duration and preserves every flushed sample on disk
- * even if a monitor plugin crashes mid-take.
+ * S08 / Fase 1: Incremental O(blockSize) async streaming dry RAW WAV writer.
+ * Accumulates up to 128 KB in RAM (FLUSH_BYTES = 131072) and flushes via chained
+ * fs.promises.open / fh.write calls so disk I/O NEVER blocks the audio event loop.
  */
 function createIncrementalDryWavWriter(filePath, sampleRate) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const fd = fs.openSync(filePath, 'w');
-  const initialHeader = buildFloat32StereoWavHeader(0, sampleRate);
-  fs.writeSync(fd, initialHeader, 0, 44, 0);
+  const FLUSH_BYTES = 131072; // 128 KB RAM accumulator
   let writePos = 44;
   let totalFrames = 0;
   let closed = false;
-  let scratch = Buffer.allocUnsafe(1024 * 8);
+  let finalizePromise = null;
+  let fh = null;
+  let acc = Buffer.allocUnsafe(FLUSH_BYTES);
+  let accOffset = 0;
+
+  let writeChain = (async () => {
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    fh = await fs.promises.open(filePath, 'w');
+    const initialHeader = buildFloat32StereoWavHeader(0, sampleRate);
+    await fh.write(initialHeader, 0, 44, 0);
+  })();
+
+  function enqueueFlush(buf, pos) {
+    writeChain = writeChain.then(async () => {
+      if (!fh) return;
+      let written = 0;
+      while (written < buf.length) {
+        const res = await fh.write(buf, written, buf.length - written, pos + written);
+        if (!res.bytesWritten) break;
+        written += res.bytesWritten;
+      }
+    });
+  }
+
+  function flushAccumulator() {
+    if (accOffset <= 0) return;
+    const chunk = Buffer.from(acc.subarray(0, accOffset));
+    const pos = writePos;
+    writePos += accOffset;
+    accOffset = 0;
+    enqueueFlush(chunk, pos);
+  }
 
   return {
     filePath,
+    ready: writeChain,
     append(inL, inR, n) {
       if (closed || n <= 0) return;
-      const bytesNeeded = n * 8;
-      if (scratch.length < bytesNeeded) scratch = Buffer.allocUnsafe(bytesNeeded);
       for (let i = 0; i < n; i++) {
-        scratch.writeFloatLE(inL[i], i * 8);
-        scratch.writeFloatLE(inR[i], i * 8 + 4);
+        if (accOffset + 8 > FLUSH_BYTES) {
+          flushAccumulator();
+        }
+        acc.writeFloatLE(inL[i], accOffset);
+        acc.writeFloatLE(inR[i], accOffset + 4);
+        accOffset += 8;
       }
-      fs.writeSync(fd, scratch, 0, bytesNeeded, writePos);
-      writePos += bytesNeeded;
       totalFrames += n;
     },
-    finalize() {
-      if (closed) return { filePath, totalFrames, bytes: 44 + totalFrames * 8 };
+    async finalize() {
+      if (finalizePromise) return finalizePromise;
       closed = true;
-      const finalHeader = buildFloat32StereoWavHeader(totalFrames, sampleRate);
-      fs.writeSync(fd, finalHeader, 0, 44, 0);
-      fs.closeSync(fd);
-      return { filePath, totalFrames, bytes: 44 + totalFrames * 8 };
+      flushAccumulator();
+      const finalFrames = totalFrames;
+      finalizePromise = writeChain.then(async () => {
+        if (fh) {
+          const finalHeader = buildFloat32StereoWavHeader(finalFrames, sampleRate);
+          await fh.write(finalHeader, 0, 44, 0);
+          await fh.close();
+          fh = null;
+        }
+        return { filePath, totalFrames: finalFrames, bytes: 44 + finalFrames * 8 };
+      });
+      return finalizePromise;
     },
     get totalFrames() { return totalFrames; },
   };
@@ -135,6 +172,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
   let lowLatencyMode = false;
   let selectedTrackId = null;
   let nativeOutputActive = false;
+  let unifiedEngineActive = false;
 
   // BUG-015: Authoritative clock tracking ('hrtime' vs 'native-hardware' driven by ASIO JMCK ticks)
   let clockSource = 'hrtime';
@@ -192,6 +230,12 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
       scratchMixR = new Float32Array(frames);
       scratchSilent = new Float32Array(frames);
       scratchPcmBuf = Buffer.allocUnsafe(frames * 8);
+    }
+    for (const b of groupBuses.values()) {
+      if (!b.bufL || b.bufL.length !== frames) {
+        b.bufL = new Float32Array(frames);
+        b.bufR = new Float32Array(frames);
+      }
     }
   }
 
@@ -353,6 +397,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
     const dryWriter = dryRecord
       ? createIncrementalDryWavWriter(path.join(outDir, `track-${String(trackId)}-dry-raw.wav`), sampleRate)
       : null;
+    if (dryWriter) await dryWriter.ready;
 
     const totalLatencySamples = openedChain.reduce((acc, it) => acc + (it.bypassed ? 0 : it.latencySamples), 0);
     const firstInsert = openedChain[0] || null;
@@ -610,7 +655,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
     }
     let dryWav = null;
     if (s.dryWriter) {
-      const res = s.dryWriter.finalize();
+      const res = await s.dryWriter.finalize();
       if (res.totalFrames > 0) dryWav = res;
     }
     return {
@@ -884,6 +929,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
         solo: typeof b.solo === 'boolean' ? b.solo : (prev?.solo ?? false),
         lastPeak: prev?.lastPeak ?? 0,
         lastRms: prev?.lastRms ?? 0,
+        bufL: prev?.bufL?.length === realtimeBlockSize ? prev.bufL : new Float32Array(realtimeBlockSize),
+        bufR: prev?.bufR?.length === realtimeBlockSize ? prev.bufR : new Float32Array(realtimeBlockSize),
       });
     }
     for (const existingId of [...groupBuses.keys()]) {
@@ -1169,7 +1216,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
       ? { ...route.pendingParams, ...(params || {}) }
       : (params || undefined);
     if (route.pendingParams && Object.keys(route.pendingParams).length > 0) route.pendingParams = {};
-    const silent = new Float32Array(frames);
+    if (scratchSilent.length < frames) ensureScratchCapacity(frames);
+    const silent = scratchSilent.length === frames ? scratchSilent : scratchSilent.subarray(0, frames);
     const t0 = performance.now();
     const res = await route.stream.process(silent, silent, { events, params: mergedParams });
     const elapsedMs = performance.now() - t0;
@@ -1400,6 +1448,23 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
    * and soft-knee limiter EXACTLY ONCE across physical mics + VSTi/VST3 stream.
    */
   async function renderRealtimeMasterBlock(frames = realtimeBlockSize) {
+    if (unifiedEngineActive) {
+      return {
+        pcmBuf: scratchPcmBuf.subarray(0, 0),
+        left: new Float32Array(0),
+        right: new Float32Array(0),
+        sequence: sequenceCounter,
+        framePos: framesProcessed,
+        frames: 0,
+        sampleRate: realtimeSampleRate || 48000,
+        masterPeak: 0,
+        masterRms: 0,
+        preClipPeak: 0,
+        clippedSamples: 0,
+        unityPreMaster: true,
+        bypassedForUnifiedEngine: true,
+      };
+    }
     ensureScratchCapacity(frames);
     const mixL = scratchMixL;
     const mixR = scratchMixR;
@@ -1412,10 +1477,10 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
       [...midiRoutes.values()].some((r) => r.solo) ||
       [...monitorSessions.values()].some((s) => s.solo);
 
-    // U08: Per-block bus accumulators (only allocated for existing group buses)
-    const busAccum = new Map();
+    // U08 / Fase 1: Zero preallocated group bus buffers in place (zero per-block GC allocations)
     for (const b of groupBuses.values()) {
-      busAccum.set(b.id, { L: new Float32Array(frames), R: new Float32Array(frames), bus: b });
+      b.bufL.fill(0, 0, frames);
+      b.bufR.fill(0, 0, frames);
     }
 
     // S02/BUG-015: Execute independent VSTi routes CONCURRENTLY with per-route fault & slow-route timeout isolation
@@ -1448,7 +1513,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
 
     if (activeMidiRoutes.length > 0) {
       const blockPeriodMs = (frames / Math.max(8000, sr)) * 1000;
-      const routeBudgetMs = Math.max(120, Math.min(350, Math.round(blockPeriodMs * 16)));
+      const routeBudgetMs = Math.max(4, Math.min(24, Math.ceil(blockPeriodMs * 1.5)));
       const LATE_SENTINEL = Symbol('route_late');
 
       const results = await Promise.allSettled(
@@ -1490,9 +1555,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
         }
         const block = settled.value;
         route.preFaderPeak = Number.isFinite(block.peak) ? block.peak : 0;
-        const targetBus = route.busId && route.busId !== 'master' ? busAccum.get(route.busId) : null;
+        const targetBus = route.busId && route.busId !== 'master' ? groupBuses.get(route.busId) : null;
         // If a track belongs to a soloed group bus, allow it through the bus even if the track itself isn't soloed
-        const busIsSoloed = Boolean(targetBus?.bus.solo);
+        const busIsSoloed = Boolean(targetBus?.solo);
         // Section 12 / BUG-004 strict contract: Mute ALWAYS silences monitoring too (never bypassed by monitorMode==='on')
         const audible = anySolo
           ? ((route.solo && !route.muted) || (busIsSoloed && !route.muted))
@@ -1510,8 +1575,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
           }
         }
 
-        const dstL = targetBus ? targetBus.L : mixL;
-        const dstR = targetBus ? targetBus.R : mixR;
+        const dstL = targetBus ? targetBus.bufL : mixL;
+        const dstR = targetBus ? targetBus.bufR : mixR;
 
         let pk = 0;
         let sumSq = 0;
@@ -1530,7 +1595,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
     }
 
     // U08: Sum real Group Buses into Master ONCE (zero accidental parallel Master double-summing!)
-    for (const { L: bL, R: bR, bus } of busAccum.values()) {
+    for (const bus of groupBuses.values()) {
+      const bL = bus.bufL;
+      const bR = bus.bufR;
       const busAudible = anyBusSolo ? bus.solo : !bus.muted;
       const bGain = busAudible ? bus.gain : 0;
       const bPanAngle = ((bus.pan + 1) * Math.PI) / 4;
@@ -1613,7 +1680,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
     // In WebAudio fallback mode (nativeOutputActive===false), Node applies effMaster + soft-knee ceiling.
     const telemetryMasterGain = masterMuted || monitorMuted ? 0 : masterGainLinear * monitorGain;
     const effMaster = nativeOutputActive ? 1.0 : telemetryMasterGain;
-    const pcmBuf = Buffer.allocUnsafe(frames * 8);
+    const pcmBuf = scratchPcmBuf.length === frames * 8 ? scratchPcmBuf : scratchPcmBuf.subarray(0, frames * 8);
     let mPk = 0;
     let prePk = 0;
     let mSq = 0;
@@ -2106,6 +2173,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
     setSelectedTrack,
     setNativeOutputActive,
     isNativeOutputActive,
+    setUnifiedEngineActive(flag) {
+      unifiedEngineActive = Boolean(flag);
+      if (unifiedEngineActive) stopRealtimeOutput();
+      return { ok: true, unifiedEngineActive };
+    },
+    isUnifiedEngineActive() {
+      return unifiedEngineActive;
+    },
     onHardwareClockTick,
     updateVstiRouteParams,
     updateVstiRouteState,

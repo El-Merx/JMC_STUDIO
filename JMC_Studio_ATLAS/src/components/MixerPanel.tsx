@@ -14,13 +14,13 @@ import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack
 import {
   createVst3Instance,
   deleteVst3Instance,
-  getVst3Catalog,
   getVst3Instance,
   openVst3NativeGui,
   updateVst3Instance,
   type HostedVstInstance,
   type VstCatalogResponse,
 } from '../utils/vstHostClient';
+import { usePluginCatalog } from '../hooks/usePluginCatalog';
 import { RotateCcw } from 'lucide-react';
 import type {
   ChannelInsertItem,
@@ -931,7 +931,7 @@ export function MixerPanel(props: MixerPanelProps) {
   });
   const [rightDock, setRightDock] = useState<RightDockMode>('closed');
   const [rackOpen, setRackOpen] = useState<boolean>(false);
-  const [catalog, setCatalog] = useState<VstCatalogResponse | null>(null);
+  const { catalog, setCatalog } = usePluginCatalog();
   const [targetScope, setTargetScope] = useState<string>(`track:${props.armedTrackId}`);
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
   const [selectedInsert, setSelectedInsert] = useState<{ scopeKey: string; id: string } | null>(null);
@@ -953,7 +953,6 @@ export function MixerPanel(props: MixerPanelProps) {
   const targetLabel = isMasterTarget ? 'Master' : channel?.name || 'Pista 1';
 
   useEffect(() => {
-    void getVst3Catalog().then(setCatalog).catch(() => {});
     void fetch('/api/live/midi/ports', { headers: { 'x-jmc-studio': '1' } })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {

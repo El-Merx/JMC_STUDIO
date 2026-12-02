@@ -5,6 +5,7 @@ import type { TrackState } from '../types/studio';
 import { wavBlob } from '../utils/reference';
 import { parseMidiFileToNativeTracks, type ParsedMidiTrack, type ParsedNativeMidiFile } from '../utils/midiNative';
 import { SmartEnginePanel } from './SmartEnginePanel';
+import { usePluginCatalog } from '../hooks/usePluginCatalog';
 
 export interface NativeMidiTrackSelection {
   parsedTrack: ParsedMidiTrack;
@@ -54,14 +55,15 @@ export function ReferencePanel({guide,rhythmGuide,backing,free,time,bpm,onImport
  const [customMidiNames,setCustomMidiNames]=useState<Record<number,string>>({});
  const [trackVstiMap,setTrackVstiMap]=useState<Record<number,string>>({});
  const [adoptMidiTempo,setAdoptMidiTempo]=useState<boolean>(true);
- const [vstiCatalog,setVstiCatalog]=useState<{uid:string;name:string;path:string;index?:number;vendor?:string;category?:string}[]>([]);
- useEffect(()=>{
-  fetch('/api/vst/catalog',{headers}).then(r=>r.ok?r.json():null).then(data=>{
-   const plugins=Array.isArray(data?.plugins)?data.plugins:[];
-   const insts=plugins.filter((p:{isInstrument?:boolean;instrument?:boolean;category?:string})=>p.isInstrument||p.instrument||/instrument|synth/i.test(String(p.category||'')));
-   setVstiCatalog(insts);
-  }).catch(()=>{});
- },[]);
+ const { instruments: catalogInstruments } = usePluginCatalog();
+ const vstiCatalog = catalogInstruments.map((p) => ({
+  uid: p.uid,
+  name: p.name,
+  path: p.path,
+  index: p.classIndex,
+  vendor: p.vendor,
+  category: p.subCategories,
+ }));
  useEffect(()=>{setTempo(String(tempoTrack?.referenceInfo?.grid?.bpm??bpm));},[tempoTrack?.referenceInfo?.grid?.bpm,bpm]);
  async function run(task:()=>Promise<string>){if(gate.current||locked)return;gate.current=true;onBusy(true);setBusy(true);try{setMessage(await task());}catch(e){setMessage(e instanceof Error?e.message:'Ocurrió un error al importar.');}finally{gate.current=false;setBusy(false);onBusy(false);}}
  async function separate(){

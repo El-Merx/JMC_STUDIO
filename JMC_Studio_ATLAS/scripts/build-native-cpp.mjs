@@ -14,7 +14,9 @@ const exe = (n) => (isWin || crossWin ? `${n}.exe` : n);
 
 if (ifMissing && !crossWin && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-vst3-host')))
   && fs.existsSync(path.join(nativeDir, 'vst3', 'bundles', 'JMC_Reference_ChannelFX.vst3'))
-  && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-signal-engine')))) {
+  && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-signal-engine')))
+  && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-vst3-scanner')))
+  && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-audio-engine')))) {
   process.exit(0);
 }
 
@@ -23,7 +25,8 @@ function run(cmd, args, opts = {}) {
   if (r.status !== 0) { console.error(`[build-native-cpp] fallo: ${cmd} ${args.join(' ')}`); process.exit(r.status || 1); }
 }
 
-for (const comp of ['vst3', 'signal']) {
+const jobs = String(Math.max(1, Math.min(8, (await import('node:os')).availableParallelism())));
+for (const comp of ['vst3', 'signal', 'engine']) {
   const src = path.join(nativeDir, comp);
   if (!fs.existsSync(path.join(src, 'CMakeLists.txt'))) continue;
   const build = path.join(src, crossWin ? 'build-win' : 'build');
@@ -35,6 +38,10 @@ for (const comp of ['vst3', 'signal']) {
     cfg.push('-G', process.env.JMC_CMAKE_GENERATOR || 'MinGW Makefiles');
   }
   run('cmake', cfg);
-  run('cmake', ['--build', build, '--config', 'Release', '-j', String(Math.max(1, Math.min(8, (await import('node:os')).availableParallelism())))]);
+  const buildArgs = ['--build', build, '--config', 'Release', '-j', jobs];
+  if (comp === 'engine') {
+    buildArgs.push('--target', 'jmc-vst3-scanner', 'jmc-vst3-unified-test', 'jmc-audio-engine');
+  }
+  run('cmake', buildArgs);
 }
 console.log('[build-native-cpp] OK');

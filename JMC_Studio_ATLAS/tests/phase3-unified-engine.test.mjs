@@ -1,0 +1,283 @@
+/**
+ * Fase 3 — Unified C++ Audio Engine (`jmc-audio-engine`) Gate Verification Suite.
+ *
+ * Verifies 100% real execution inside `jmc-audio-engine` (zero PCM samples over Node.js):
+ *  1. JSON control plane + 30 Hz telemetry with monotonic `absSamplePos`.
+ *  2. Strict UMC1820 Mono Isolation: Track 1 on Mono In 1 (ch 0) with MON ON,
+ *     signal injected ONLY on In 2 (ch 1) -> Track 1 peak === 0.0 exact!
+ *  3. Independent MON / REC / MUTE contract: MON OFF mutes live mic while clip playback
+ *     remains audible; MUTE ON always silences track output.
+ *  4. Real VSTi (`JMC_Reference_PolySynth.vst3`) + Real VST3 Insert (`JMC_Reference_ChannelFX.vst3`,
+ *     64-sample latency) + automatic PDC alignment (`pdcDelaySamples === 64` on faster track).
+ *  5. Synchronized Overdub & One-Time Latency Trim via SPSC ring buffer + dedicated disk thread:
+ *     loopback pulse measures exact delay, `startRecordingAt` captures Track 2 DRY while Track 1
+ *     plays impulse clip, and cross-correlation residual is < 1.0 ms (<= 48 samples @ 48 kHz).
+ *  6. Offline WAV bounce (`render_offline_wav`) in Float32 & PCM24 using the exact same graph,
+ *     plugins, faders, pans, and PDC.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
+import { createSignalLiveEngine } from '../server/signal-live-engine.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..');
+const BUNDLES_DIR = path.join(ROOT, 'native', 'vst3', 'bundles');
+const SYNTH_BUNDLE = path.join(BUNDLES_DIR, 'JMC_Reference_PolySynth.vst3');
+const FX_BUNDLE = path.join(BUNDLES_DIR, 'JMC_Reference_ChannelFX.vst3');
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readMonoFloat32Wav(filePath) {
+  const buf = fs.readFileSync(filePath);
+  assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+  assert.equal(buf.toString('ascii', 8, 12), 'WAVE');
+  const audioFormat = buf.readUInt16LE(20);
+  const channels = buf.readUInt16LE(22);
+  const sampleRate = buf.readUInt32LE(24);
+  const bits = buf.readUInt16LE(34);
+  const dataBytes = buf.readUInt32LE(40);
+  assert.equal(audioFormat, 3, 'Expected IEEE Float32 WAV');
+  assert.equal(bits, 32);
+  const frameCount = Math.floor(dataBytes / (channels * 4));
+  const samples = new Float32Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    samples[i] = buf.readFloatLE(44 + i * channels * 4);
+  }
+  return { sampleRate, channels, samples };
+}
+
+function wavRmsDb(filePath) {
+  const buf = fs.readFileSync(filePath);
+  assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+  const audioFormat = buf.readUInt16LE(20);
+  const channels = buf.readUInt16LE(22);
+  const bits = buf.readUInt16LE(34);
+  const dataBytes = buf.readUInt32LE(40);
+  let sumSq = 0;
+  let count = 0;
+  if (audioFormat === 3 && bits === 32) {
+    const n = Math.floor(dataBytes / 4);
+    for (let i = 0; i < n; i++) {
+      const s = buf.readFloatLE(44 + i * 4);
+      sumSq += s * s;
+    }
+    count = n;
+  } else if (audioFormat === 1 && bits === 24) {
+    const n = Math.floor(dataBytes / 3);
+    for (let i = 0; i < n; i++) {
+      const off = 44 + i * 3;
+      let v = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
+      if (v & 0x800000) v |= ~0xffffff;
+      const s = v / 8388608;
+      sumSq += s * s;
+    }
+    count = n;
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, count));
+  return rms <= 1e-9 ? -120 : 20 * Math.log10(rms);
+}
+
+test('Fase 3: Node RT mixing is completely bypassed when unifiedEngineActive is enabled', async () => {
+  const live = createSignalLiveEngine();
+  live.setUnifiedEngineActive(true);
+  assert.equal(live.isUnifiedEngineActive(), true);
+  const res = await live.renderRealtimeMasterBlock(256);
+  assert.equal(res.bypassedForUnifiedEngine, true);
+  assert.equal(res.frames, 0);
+  await live.shutdown();
+});
+
+test('Fase 3: Strict UMC1820 Mono Isolation (In 2 ch 1 injected -> Track 1 Mono In 1 ch 0 peak === 0.0)', async () => {
+  const bridge = createUnifiedEngineBridge();
+  assert.equal(bridge.isAvailable(), true, `Missing ${bridge.binaryPath}`);
+  try {
+    await bridge.start();
+    const open = await bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128, inputChannels: 8 });
+    assert.equal(open.ok, true);
+
+    // Track 1: Mono In 1 (ch 0), MON ON
+    await bridge.configureTrack({
+      trackId: 1,
+      kind: 'audio',
+      inputEnabled: true,
+      stereo: false,
+      chL: 0,
+      chR: 1,
+      monitorEnabled: true,
+      muted: false,
+      gain: 1.0,
+    });
+    // Track 2: Mono In 2 (ch 1), MON ON (control track proving signal IS present on ch 1)
+    await bridge.configureTrack({
+      trackId: 2,
+      kind: 'audio',
+      inputEnabled: true,
+      stereo: false,
+      chL: 1,
+      chR: 1,
+      monitorEnabled: true,
+      muted: false,
+      gain: 1.0,
+    });
+
+    // Inject 1 kHz sine ONLY on physical In 2 (ch 1)
+    await bridge.setSyntheticSignal({ channel: 1, freqHz: 1000, amplitude: 0.7, loopbackWire: false });
+    await wait(120);
+
+    const st = await bridge.getStatus();
+    const t1 = st.tracks.find((t) => t.trackId === 1);
+    const t2 = st.tracks.find((t) => t.trackId === 2);
+    assert.ok(t1 && t2);
+    assert.equal(t1.peakL, 0, `Track 1 (Mono ch 0) must have exact 0.0 bleed from ch 1, got ${t1.peakL}`);
+    assert.equal(t1.peakR, 0, `Track 1 (Mono ch 0) must have exact 0.0 bleed from ch 1, got ${t1.peakR}`);
+    assert.ok(t2.peakL > 0.3, `Control Track 2 (Mono ch 1) must hear injected signal, got ${t2.peakL}`);
+
+    // Verify MUTE ON silences Track 2 completely
+    await bridge.configureTrack({
+      trackId: 2,
+      kind: 'audio',
+      inputEnabled: true,
+      stereo: false,
+      chL: 1,
+      chR: 1,
+      monitorEnabled: true,
+      muted: true,
+      gain: 1.0,
+    });
+    await wait(80);
+    const stMuted = await bridge.getStatus();
+    const t2Muted = stMuted.tracks.find((t) => t.trackId === 2);
+    assert.equal(t2Muted.peakL, 0, 'Muted track must output exact 0.0');
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test('Fase 3: Real VSTi + VST3 Insert + automatic PDC + Offline WAV bounce (Float32 & PCM24)', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-f3-bounce-'));
+  try {
+    await bridge.start();
+    await bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 256, inputChannels: 4 });
+
+    // Track 1: VSTi Instrument (0 latency)
+    await bridge.configureTrack({ trackId: 1, kind: 'instrument', monitorEnabled: false, gain: 1.0 });
+    const l1 = await bridge.loadPlugin({ trackId: 1, isInstrument: true, path: SYNTH_BUNDLE, classIndex: 0 });
+    assert.equal(l1.ok, true, `Failed loading PolySynth: ${l1.error}`);
+
+    // Track 2: Audio track with ChannelFX insert (64 samples latency)
+    await bridge.configureTrack({ trackId: 2, kind: 'audio', monitorEnabled: false, gain: 1.0 });
+    const l2 = await bridge.loadPlugin({ trackId: 2, isInstrument: false, slot: 0, path: FX_BUNDLE, classIndex: 0 });
+    assert.equal(l2.ok, true, `Failed loading ChannelFX: ${l2.error}`);
+
+    const st = await bridge.getStatus();
+    const t1 = st.tracks.find((t) => t.trackId === 1);
+    const t2 = st.tracks.find((t) => t.trackId === 2);
+    assert.equal(st.maxGraphLatencySamples, 64, 'Max graph latency must be 64 samples from ChannelFX');
+    assert.equal(t2.latencySamples, 64);
+    assert.equal(t2.pdcDelaySamples, 0);
+    assert.equal(t1.pdcDelaySamples, 64, 'Faster Track 1 must be PDC-delayed by 64 samples to align with Track 2');
+
+    // Program a MIDI clip on Track 1 (even with monitorEnabled === false, clip playback MUST sound!)
+    await bridge.setClipMidi({
+      trackId: 1,
+      notes: [{ startSample: 0, endSample: 20000, channel: 0, pitch: 60, velocity: 0.9 }],
+    });
+
+    // Render offline WAV Float32 and PCM24 using the EXACT same C++ graph & VST3 instances
+    const wav32 = path.join(tmpDir, 'mix-f32.wav');
+    const wav24 = path.join(tmpDir, 'mix-pcm24.wav');
+    const r32 = await bridge.renderOfflineWav({ outPath: wav32, startSec: 0, endSec: 0.5, pcm24: false });
+    const r24 = await bridge.renderOfflineWav({ outPath: wav24, startSec: 0, endSec: 0.5, pcm24: true });
+    assert.equal(r32.ok, true);
+    assert.equal(r24.ok, true);
+
+    const db32 = wavRmsDb(wav32);
+    const db24 = wavRmsDb(wav24);
+    assert.ok(db32 > -40, `Expected audible Float32 offline bounce (> -40 dBFS), got ${db32.toFixed(2)} dBFS`);
+    assert.ok(db24 > -40, `Expected audible PCM24 offline bounce (> -40 dBFS), got ${db24.toFixed(2)} dBFS`);
+    assert.ok(Math.abs(db32 - db24) < 0.2, `Float32 (${db32}) and PCM24 (${db24}) bounces must match`);
+  } finally {
+    await bridge.stop();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fase 3: Loopback calibration + synchronized Overdub SPSC capture with < 1 ms residual alignment', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-f3-overdub-'));
+  try {
+    await bridge.start();
+    // Loopback backend with 256-sample physical roundtrip latency
+    await bridge.openDevice({ backend: 'loopback', sampleRate: 48000, blockSize: 128, inputChannels: 4 });
+    await bridge.setSyntheticSignal({ channel: -1, loopbackWire: true, loopbackDelaySamples: 256 });
+    await bridge.transportPlay();
+
+    // 1. Measure loopback roundtrip latency via loopback_pulse
+    await bridge.loopbackPulse(0);
+    let measured = -1;
+    for (let i = 0; i < 40; i++) {
+      await wait(25);
+      const st = await bridge.getStatus();
+      if (st.loopback?.completed) {
+        measured = st.loopback.measuredSamples;
+        break;
+      }
+    }
+    assert.ok(measured >= 128 && measured <= 512, `Expected real loopback measurement near 256+block, got ${measured}`);
+    await bridge.setLatencyComp(measured);
+
+    // 2. Track 1 plays impulse at sample 2000; Track 2 records DRY from Mono In 1 (ch 0) with MON OFF
+    await bridge.configureTrack({ trackId: 1, kind: 'audio', monitorEnabled: false, recArmed: false, gain: 1.0 });
+    await bridge.setClipImpulse({ trackId: 1, startSample: 0, lengthSamples: 24000, impulseAt: 2000, amplitude: 0.9 });
+
+    await bridge.configureTrack({
+      trackId: 2,
+      kind: 'audio',
+      inputEnabled: true,
+      stereo: false,
+      chL: 0,
+      chR: 0,
+      recArmed: true,
+      monitorEnabled: false,
+      gain: 1.0,
+    });
+
+    const startRec = await bridge.startRecordingAt(0, tmpDir);
+    assert.equal(startRec.ok, true);
+    await wait(350);
+    const stopRec = await bridge.stopRecording();
+    assert.equal(stopRec.ok, true);
+    assert.equal(stopRec.files.length, 1);
+    assert.equal(stopRec.files[0].overruns, 0, 'SPSC recording ring must have 0 overruns');
+    assert.equal(stopRec.files[0].framesTrimmed, measured, 'Compensated latency must be trimmed EXACTLY ONCE');
+
+    // 3. Locate impulse peak in captured Track 2 WAV and verify alignment residual < 1.0 ms (<= 48 samples @ 48 kHz)
+    const wav = readMonoFloat32Wav(stopRec.files[0].filePath);
+    let peakIdx = -1;
+    let peakVal = 0;
+    for (let i = 0; i < wav.samples.length; i++) {
+      const a = Math.abs(wav.samples[i]);
+      if (a > peakVal) {
+        peakVal = a;
+        peakIdx = i;
+      }
+    }
+    assert.ok(peakVal > 0.25, `Captured loopback impulse must be clearly detected, got peak=${peakVal}`);
+    const residualSamples = Math.abs(peakIdx - 2000);
+    const residualMs = (residualSamples * 1000) / 48000;
+    assert.ok(
+      residualSamples <= 48,
+      `Overdub residual must be <= 48 samples (< 1.0 ms), got ${residualSamples} samples (${residualMs.toFixed(3)} ms, peakIdx=${peakIdx})`
+    );
+  } finally {
+    await bridge.stop();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

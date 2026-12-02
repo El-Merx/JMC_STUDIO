@@ -1,0 +1,261 @@
+#pragma once
+/**
+ * JMC Studio ATLAS — Lock-Free SPSC Audio Capture Ring + Dedicated Disk Writer Thread.
+ *
+ * Invariants:
+ *  - RT thread ONLY pushes interleaved float32 frames into a preallocated SPSC ring buffer
+ *    (ZERO syscalls, ZERO locks, ZERO allocations).
+ *  - Dedicated background disk thread drains all armed track rings and writes WAV files.
+ *  - On finalize, trims `compensatedLatencySamples` EXACTLY ONCE from the start of the
+ *    recorded WAV so overdubs align to `absSamplePos` within < 1 ms.
+ */
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace jmc::engine {
+
+class SpscAudioRing {
+public:
+    explicit SpscAudioRing(size_t capacityFrames = 131072)
+        : cap_(nextPow2(capacityFrames)), mask_(cap_ - 1), data_(cap_ * 2, 0.0f) {}
+
+    // Called ONLY by RT audio thread
+    size_t push(const float* L, const float* R, size_t frames) noexcept {
+        const size_t h = head_.load(std::memory_order_relaxed);
+        const size_t t = tail_.load(std::memory_order_acquire);
+        const size_t freeFrames = cap_ - 1 - ((h - t) & mask_);
+        const size_t toWrite = std::min(frames, freeFrames);
+        if (toWrite < frames) {
+            overruns_.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (size_t i = 0; i < toWrite; ++i) {
+            const size_t idx = ((h + i) & mask_) * 2;
+            data_[idx] = L ? L[i] : 0.0f;
+            data_[idx + 1] = R ? R[i] : (L ? L[i] : 0.0f);
+        }
+        head_.store((h + toWrite) & mask_, std::memory_order_release);
+        return toWrite;
+    }
+
+    // Called ONLY by disk writer thread
+    size_t pop(float* interleavedOut, size_t maxFrames) noexcept {
+        const size_t t = tail_.load(std::memory_order_relaxed);
+        const size_t h = head_.load(std::memory_order_acquire);
+        const size_t avail = (h - t) & mask_;
+        const size_t toRead = std::min(maxFrames, avail);
+        for (size_t i = 0; i < toRead; ++i) {
+            const size_t idx = ((t + i) & mask_) * 2;
+            interleavedOut[i * 2] = data_[idx];
+            interleavedOut[i * 2 + 1] = data_[idx + 1];
+        }
+        tail_.store((t + toRead) & mask_, std::memory_order_release);
+        return toRead;
+    }
+
+    void reset() noexcept {
+        head_.store(0, std::memory_order_release);
+        tail_.store(0, std::memory_order_release);
+        overruns_.store(0, std::memory_order_release);
+    }
+
+    uint64_t overruns() const noexcept { return overruns_.load(std::memory_order_relaxed); }
+
+private:
+    static size_t nextPow2(size_t v) {
+        size_t p = 1;
+        while (p < v) p <<= 1;
+        return p;
+    }
+
+    size_t cap_;
+    size_t mask_;
+    std::vector<float> data_;
+    alignas(64) std::atomic<size_t> head_{0};
+    alignas(64) std::atomic<size_t> tail_{0};
+    std::atomic<uint64_t> overruns_{0};
+};
+
+struct WavHeaderSpec {
+    uint32_t sampleRate = 48000;
+    uint16_t channels = 2;
+    bool float32 = true; // true = IEEE Float32, false = PCM24
+};
+
+inline void writeWavHeader(FILE* f, uint64_t totalFrames, const WavHeaderSpec& spec) {
+    const uint16_t bitsPerSample = spec.float32 ? 32 : 24;
+    const uint16_t audioFormat = spec.float32 ? 3 : 1;
+    const uint16_t blockAlign = static_cast<uint16_t>(spec.channels * (bitsPerSample / 8));
+    const uint32_t byteRate = spec.sampleRate * blockAlign;
+    const uint32_t dataBytes = static_cast<uint32_t>(std::min<uint64_t>(totalFrames * blockAlign, 0xFFFFFF00ULL));
+    const uint32_t riffSize = 36 + dataBytes;
+
+    uint8_t hdr[44];
+    std::memcpy(hdr + 0, "RIFF", 4);
+    std::memcpy(hdr + 4, &riffSize, 4);
+    std::memcpy(hdr + 8, "WAVE", 4);
+    std::memcpy(hdr + 12, "fmt ", 4);
+    uint32_t fmtSize = 16;
+    std::memcpy(hdr + 16, &fmtSize, 4);
+    std::memcpy(hdr + 20, &audioFormat, 2);
+    std::memcpy(hdr + 22, &spec.channels, 2);
+    std::memcpy(hdr + 24, &spec.sampleRate, 4);
+    std::memcpy(hdr + 28, &byteRate, 4);
+    std::memcpy(hdr + 32, &blockAlign, 2);
+    std::memcpy(hdr + 34, &bitsPerSample, 2);
+    std::memcpy(hdr + 36, "data", 4);
+    std::memcpy(hdr + 40, &dataBytes, 4);
+
+    std::fseek(f, 0, SEEK_SET);
+    std::fwrite(hdr, 1, 44, f);
+}
+
+struct TrackRecordingTarget {
+    int32_t trackId = 0;
+    std::string filePath;
+    bool stereo = true;
+    int32_t trimSamplesRemaining = 0; // compensatedLatencySamples trimmed ONCE at start of capture
+    SpscAudioRing* ring = nullptr;
+    FILE* file = nullptr;
+    uint64_t framesWritten = 0;
+    uint64_t framesTrimmed = 0;
+};
+
+struct FinishedRecordingInfo {
+    int32_t trackId = 0;
+    std::string filePath;
+    uint64_t framesWritten = 0;
+    uint64_t framesTrimmed = 0;
+    uint64_t ringOverruns = 0;
+};
+
+class AsyncMultitrackDiskWriter {
+public:
+    AsyncMultitrackDiskWriter() = default;
+    ~AsyncMultitrackDiskWriter() { stopAndFinalize(); }
+
+    bool start(std::vector<TrackRecordingTarget> targets, uint32_t sampleRate) {
+        stopAndFinalize();
+        sampleRate_ = sampleRate;
+        targets_ = std::move(targets);
+        for (auto& t : targets_) {
+            t.file = std::fopen(t.filePath.c_str(), "wb");
+            if (!t.file) {
+                closeAllFiles();
+                return false;
+            }
+            WavHeaderSpec spec{sampleRate_, static_cast<uint16_t>(t.stereo ? 2 : 1), true};
+            writeWavHeader(t.file, 0, spec);
+            t.framesWritten = 0;
+            t.framesTrimmed = 0;
+        }
+        stopFlag_.store(false, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
+        worker_ = std::thread([this]() { writerLoop(); });
+        return true;
+    }
+
+    std::vector<FinishedRecordingInfo> stopAndFinalize() {
+        std::vector<FinishedRecordingInfo> result;
+        if (!running_.load(std::memory_order_acquire) && !worker_.joinable()) {
+            return result;
+        }
+        stopFlag_.store(true, std::memory_order_release);
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        running_.store(false, std::memory_order_release);
+
+        // Final drain + header rewrite
+        drainOnce();
+        for (auto& t : targets_) {
+            if (t.file) {
+                WavHeaderSpec spec{sampleRate_, static_cast<uint16_t>(t.stereo ? 2 : 1), true};
+                writeWavHeader(t.file, t.framesWritten, spec);
+                std::fclose(t.file);
+                t.file = nullptr;
+            }
+            result.push_back({
+                t.trackId,
+                t.filePath,
+                t.framesWritten,
+                t.framesTrimmed,
+                t.ring ? t.ring->overruns() : 0
+            });
+        }
+        targets_.clear();
+        return result;
+    }
+
+    bool isRunning() const noexcept { return running_.load(std::memory_order_acquire); }
+
+private:
+    void closeAllFiles() {
+        for (auto& t : targets_) {
+            if (t.file) {
+                std::fclose(t.file);
+                t.file = nullptr;
+            }
+        }
+        targets_.clear();
+    }
+
+    void drainOnce() {
+        constexpr size_t kChunkFrames = 2048;
+        float interleaved[kChunkFrames * 2];
+        float monoBuf[kChunkFrames];
+
+        for (auto& t : targets_) {
+            if (!t.ring || !t.file) continue;
+            while (true) {
+                const size_t n = t.ring->pop(interleaved, kChunkFrames);
+                if (n == 0) break;
+
+                size_t startIdx = 0;
+                if (t.trimSamplesRemaining > 0) {
+                    const size_t skip = std::min<size_t>(n, static_cast<size_t>(t.trimSamplesRemaining));
+                    t.trimSamplesRemaining -= static_cast<int32_t>(skip);
+                    t.framesTrimmed += skip;
+                    startIdx = skip;
+                }
+                const size_t keep = n - startIdx;
+                if (keep == 0) continue;
+
+                if (t.stereo) {
+                    std::fwrite(interleaved + startIdx * 2, sizeof(float) * 2, keep, t.file);
+                } else {
+                    for (size_t i = 0; i < keep; ++i) {
+                        monoBuf[i] = interleaved[(startIdx + i) * 2];
+                    }
+                    std::fwrite(monoBuf, sizeof(float), keep, t.file);
+                }
+                t.framesWritten += keep;
+            }
+        }
+    }
+
+    void writerLoop() {
+        while (!stopFlag_.load(std::memory_order_acquire)) {
+            drainOnce();
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        drainOnce();
+    }
+
+    uint32_t sampleRate_ = 48000;
+    std::vector<TrackRecordingTarget> targets_;
+    std::atomic<bool> stopFlag_{false};
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+};
+
+} // namespace jmc::engine

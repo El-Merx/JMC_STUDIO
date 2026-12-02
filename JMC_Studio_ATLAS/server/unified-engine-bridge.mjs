@@ -1,0 +1,216 @@
+/**
+ * JMC Studio ATLAS — Unified C++ Audio Engine Control-Plane Bridge (Fase 3).
+ *
+ * Strictly CONTROL PLANE ONLY (JSON stdin/stdout + 30 Hz telemetry):
+ *  - ZERO PCM audio samples ever pass through Node.js (no JMCP/JMCI TCP bridge).
+ *  - Controls `jmc-audio-engine[.exe]` directly for device open/close, tracks, VST3
+ *    single-instance plugins & editors, transport, multitrack DRY recording, loopback
+ *    calibration, and `render_offline_wav` bounce for FFmpeg video muxing.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+export const UNIFIED_ENGINE_BIN = path.resolve(
+  HERE,
+  '..',
+  'native',
+  'bin',
+  process.platform === 'win32' ? 'jmc-audio-engine.exe' : 'jmc-audio-engine'
+);
+
+export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = {}) {
+  let proc = null;
+  let rl = null;
+  let reqSeq = 0;
+  let running = false;
+  let latestTelemetry = null;
+  const pending = new Map();
+  const telemetryListeners = new Set();
+
+  function rejectAllPending(reason) {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      pending.delete(id);
+    }
+  }
+
+  async function start({ timeoutMs = 5000 } = {}) {
+    if (proc && proc.exitCode === null && running) {
+      return { ok: true, alreadyRunning: true, pid: proc.pid };
+    }
+    if (!fs.existsSync(binaryPath)) {
+      throw new Error(`Binario motor unificado no encontrado: ${binaryPath}`);
+    }
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(binaryPath, [], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      proc = child;
+      let readySettled = false;
+
+      const readyTimer = setTimeout(() => {
+        if (!readySettled) {
+          readySettled = true;
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          reject(new Error('Timeout esperando ready de jmc-audio-engine.'));
+        }
+      }, timeoutMs);
+      readyTimer.unref?.();
+
+      rl = readline.createInterface({ input: child.stdout });
+      rl.on('line', (line) => {
+        if (!line || !line.trim()) return;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (msg.type === 'ready' && !readySettled) {
+          readySettled = true;
+          running = true;
+          clearTimeout(readyTimer);
+          resolve({ ok: true, pid: child.pid, protocol: msg.protocol });
+          return;
+        }
+        if (msg.type === 'telemetry' || msg.type === 'status') {
+          latestTelemetry = msg;
+          for (const fn of telemetryListeners) {
+            try { fn(msg); } catch { /* isolate listener */ }
+          }
+          if (msg.type === 'status' && pending.has('__status__')) {
+            const entry = pending.get('__status__');
+            pending.delete('__status__');
+            clearTimeout(entry.timer);
+            entry.resolve(msg);
+          }
+          return;
+        }
+        if (msg.type === 'ack' && msg.reqId && pending.has(msg.reqId)) {
+          const entry = pending.get(msg.reqId);
+          pending.delete(msg.reqId);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+      });
+
+      child.on('error', (err) => {
+        running = false;
+        if (!readySettled) {
+          readySettled = true;
+          clearTimeout(readyTimer);
+          reject(err);
+        }
+        rejectAllPending(`Error de proceso jmc-audio-engine: ${err.message}`);
+      });
+
+      child.on('exit', (code, signal) => {
+        running = false;
+        if (proc === child) proc = null;
+        if (!readySettled) {
+          readySettled = true;
+          clearTimeout(readyTimer);
+          reject(new Error(`jmc-audio-engine termino prematuramente (code=${code}, signal=${signal})`));
+        }
+        rejectAllPending(`jmc-audio-engine cerrado (code=${code}, signal=${signal})`);
+      });
+    });
+  }
+
+  function sendCommand(payload, { timeoutMs = 8000 } = {}) {
+    if (!proc || proc.exitCode !== null || !proc.stdin?.writable) {
+      return Promise.reject(new Error('jmc-audio-engine no esta activo.'));
+    }
+    const isStatus = payload?.cmd === 'status';
+    const reqId = isStatus ? '__status__' : `r${++reqSeq}`;
+    const msg = isStatus ? { cmd: 'status' } : { ...payload, reqId };
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(reqId);
+        reject(new Error(`Timeout en comando '${payload?.cmd}' (${timeoutMs} ms).`));
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(reqId, { resolve, reject, timer });
+      try {
+        proc.stdin.write(JSON.stringify(msg) + '\n');
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(reqId);
+        reject(err);
+      }
+    });
+  }
+
+  async function stop() {
+    if (!proc || proc.exitCode !== null) {
+      running = false;
+      proc = null;
+      return { ok: true };
+    }
+    const child = proc;
+    try {
+      await Promise.race([
+        sendCommand({ cmd: 'quit' }, { timeoutMs: 1200 }),
+        new Promise((r) => setTimeout(r, 1200)),
+      ]);
+    } catch { /* ignore */ }
+    if (child.exitCode === null) {
+      try { child.kill(); } catch { /* ignore */ }
+    }
+    try { rl?.close(); } catch { /* ignore */ }
+    rl = null;
+    proc = null;
+    running = false;
+    return { ok: true };
+  }
+
+  function onTelemetry(fn) {
+    telemetryListeners.add(fn);
+    return () => telemetryListeners.delete(fn);
+  }
+
+  return {
+    binaryPath,
+    isAvailable: () => fs.existsSync(binaryPath),
+    isRunning: () => Boolean(running && proc && proc.exitCode === null),
+    start,
+    stop,
+    sendCommand,
+    onTelemetry,
+    getLatestTelemetry: () => latestTelemetry,
+    openDevice: (opts) => sendCommand({ cmd: 'open_device', ...opts }),
+    closeDevice: () => sendCommand({ cmd: 'close_device' }),
+    configureTrack: (cfg) => sendCommand({ cmd: 'configure_track', ...cfg }),
+    removeTrack: (trackId) => sendCommand({ cmd: 'remove_track', trackId }),
+    loadPlugin: (opts) => sendCommand({ cmd: 'load_plugin', ...opts }),
+    unloadPlugin: (opts) => sendCommand({ cmd: 'unload_plugin', ...opts }),
+    openEditor: (opts) => sendCommand({ cmd: 'open_editor', ...opts }),
+    closeEditor: (opts) => sendCommand({ cmd: 'close_editor', ...opts }),
+    setParam: (opts) => sendCommand({ cmd: 'set_param', ...opts }),
+    sendMidi: (opts) => sendCommand({ cmd: 'send_midi', ...opts }),
+    setClipImpulse: (opts) => sendCommand({ cmd: 'set_clip_impulse', ...opts }),
+    setClipMidi: (opts) => sendCommand({ cmd: 'set_clip_midi', ...opts }),
+    setSyntheticSignal: (opts) => sendCommand({ cmd: 'set_synthetic_signal', ...opts }),
+    transportPlay: () => sendCommand({ cmd: 'transport_play' }),
+    transportStop: () => sendCommand({ cmd: 'transport_stop' }),
+    transportSeek: (samplePos) => sendCommand({ cmd: 'transport_seek', samplePos }),
+    setTempo: (tempo, sigNum = 4, sigDen = 4) => sendCommand({ cmd: 'set_tempo', tempo, sigNum, sigDen }),
+    setMetronome: (enabled, gain = 0.35) => sendCommand({ cmd: 'set_metronome', enabled, gain }),
+    setMaster: (gain, muted = false) => sendCommand({ cmd: 'set_master', gain, muted }),
+    setLatencyComp: (samples) => sendCommand({ cmd: 'set_latency_comp', samples }),
+    startRecordingAt: (targetSamplePos, outDir) => sendCommand({ cmd: 'start_recording_at', targetSamplePos, outDir }),
+    stopRecording: () => sendCommand({ cmd: 'stop_recording' }),
+    loopbackPulse: (inputCh = 0) => sendCommand({ cmd: 'loopback_pulse', inputCh }),
+    renderOfflineWav: ({ outPath, startSec = 0, endSec = 1, pcm24 = false }) =>
+      sendCommand({ cmd: 'render_offline_wav', outPath, startSec, endSec, pcm24 }, { timeoutMs: 60000 }),
+    getStatus: () => sendCommand({ cmd: 'status' }),
+  };
+}

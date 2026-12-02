@@ -12,8 +12,71 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { defaultScanRoots, runHost } from './vst-host.mjs';
 import { validateVstFolder } from './vst-inventory.mjs';
+
+const CATALOG_HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCANNER_BIN = path.resolve(
+  CATALOG_HERE,
+  '..',
+  'native',
+  'bin',
+  process.platform === 'win32' ? 'jmc-vst3-scanner.exe' : 'jmc-vst3-scanner'
+);
+
+function runIsolatedScanner(bundlePath, { timeoutMs = 10000 } = {}) {
+  if (!fs.existsSync(SCANNER_BIN)) return null;
+  return new Promise((resolve) => {
+    const child = spawn(SCANNER_BIN, ['--bundle', bundlePath], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      finish({ ok: false, error: 'plugin_timeout' });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { err += d.toString('utf8'); });
+    child.on('error', (e) => finish({ ok: false, error: 'spawn_error', message: e.message }));
+    child.on('close', (code, signal) => {
+      if (signal || (code !== 0 && !out.trim())) {
+        return finish({ ok: false, error: 'plugin_crashed', exitCode: code, signal });
+      }
+      try {
+        const parsed = JSON.parse(out.trim());
+        const classes = (parsed.plugins || []).map((p) => ({
+          name: p.name,
+          vendor: p.vendor,
+          version: p.version,
+          cid: p.cid,
+          subCategories: p.subCategories,
+          category: p.category,
+          classIndex: p.classIndex,
+          isInstrument: Boolean(p.isInstrument),
+        }));
+        if (classes.length > 0) {
+          return finish({ ok: true, plugins: [{ ok: true, path: bundlePath, classes }] });
+        }
+        const firstErr = (parsed.errors || [])[0]?.error || err.trim() || 'El módulo no expone clases de audio VST3 válidas.';
+        return finish({ ok: true, plugins: [{ ok: false, path: bundlePath, error: firstErr }] });
+      } catch {
+        return finish({ ok: false, error: 'load_failed', message: err.trim() || 'Respuesta JSON inválida de jmc-vst3-scanner.' });
+      }
+    });
+  });
+}
 
 function isQaFaultPath(p) {
   return path.basename(String(p || '')).toLowerCase().includes('fault_test_plugin');
@@ -273,7 +336,7 @@ export function createVstCatalogManager(storageDir) {
       };
     }
 
-    const r = await runHost(['scan', cand.path], { timeoutMs });
+    const r = (await runIsolatedScanner(cand.path, { timeoutMs })) || (await runHost(['scan', cand.path], { timeoutMs }));
     if (!r.ok) {
       const status =
         r.error === 'plugin_timeout'

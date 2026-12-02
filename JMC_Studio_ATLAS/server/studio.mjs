@@ -22,12 +22,15 @@ import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { cleanAtlasJobs, createAtlasJobDirectory } from './atlas-jobs.mjs';
+import { selectStemHardwarePolicy } from './model-manager.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url)), root=path.resolve(here,'../dist');
+let appVersion='3.5.4';try{appVersion=JSON.parse(fs.readFileSync(path.resolve(here,'../version.json'),'utf8')).version||appVersion;}catch{}
 const windows=process.platform==='win32';
 const cache=path.resolve(process.env.JMC_STEMS_DIR || path.join(process.env.LOCALAPPDATA || homedir(),'JMCStudio','stems-2')); 
 const jobsRoot=path.join(cache,'atlas-jobs-v1');
-const nativeRender=nativeRenderApi(path.join(cache,'atlas-native-render-v1'));
+const deviceManager=createAtlasDeviceManager();
+const nativeRender=nativeRenderApi(path.join(cache,'atlas-native-render-v1'),{unifiedEngine:deviceManager.getUnifiedBridge()});
 const storageApi=storageEngineApi();
 const smartApi=smartEngineApi();
 let liveApi = null;
@@ -51,7 +54,6 @@ const vstApi=vstHostApi({
     }
   },
 });
-const deviceManager=createAtlasDeviceManager();
 const signalApi=signalCoreApi({ deviceManager });
 liveApi=signalLiveApi({
   allowedVstRoots: vstApi.allowedRoots,
@@ -76,7 +78,19 @@ const limit=176*1024*1024;
 let active=null,systemBusy=false;
 const jobs=new Map();
 const mime={'.html':'text/html; charset=utf-8','.js':'application/javascript','.mjs':'application/javascript','.css':'text/css','.webp':'image/webp','.png':'image/png','.svg':'image/svg+xml','.wav':'audio/wav','.ico':'image/x-icon','.json':'application/json','.webm':'video/webm','.mp4':'video/mp4','.woff2':'font/woff2','.jpg':'image/jpeg','.jpeg':'image/jpeg','.wasm':'application/wasm'};
-async function receiveFile(req,file,max){const fd=await open(file,'wx');let total=0;try{for await(const chunk of req){total+=chunk.length;if(total<=max)await fd.writeFile(chunk);}if(total>max){const e=Error('Archivo demasiado grande.');e.statusCode=413;throw e;}}finally{await fd.close();}}
+async function receiveFile(req,file,max){
+ const fd=await open(file,'wx');let total=0;
+ try{
+  for await(const chunk of req){
+   total+=chunk.length;
+   if(total>max){
+    req.pause();
+    const e=Error('Archivo demasiado grande.');e.statusCode=413;throw e;
+   }
+   await fd.writeFile(chunk);
+  }
+ }finally{await fd.close();}
+}
 function tokenMatches(provided,expected){if(typeof provided!=='string'||typeof expected!=='string'||!expected)return false;const a=Buffer.from(provided,'utf8'),b=Buffer.from(expected,'utf8');return a.length===b.length&&timingSafeEqual(a,b);}
 function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));}
 function command(program,args,cwd,job){
@@ -90,6 +104,18 @@ function command(program,args,cwd,job){
   let spawnError=null;child.on('error',e=>{spawnError=e;});
   child.on('close',async(code,signal)=>{if(job)job.child=null;try{await trace.finish(code,signal,spawnError?.message);if(spawnError)reject(Error(spawnError.code==='ENOENT'?'Instala Python 3.11 de 64 bits con el lanzador py para separar stems.':spawnError.message));else job?.cancelled?reject(Error('Proceso cancelado.')):code===0?resolve():reject(Error('El proceso terminó con error. '+tail.slice(-800)));}catch(e){reject(e);}});
  });
+}
+async function resolveStemHardwarePolicy(){
+ try{
+  const rep=await systemReport();
+  const gpus=Array.isArray(rep?.native?.gpus)?rep.native.gpus:[];
+  const nvidiaGpu=gpus.find(g=>!g.software&&(g.vendor===0x10de||/nvidia/i.test(String(g.name||''))));
+  const vramMb=nvidiaGpu?Math.floor(Number(nvidiaGpu.dedicatedMemory||0)/(1024*1024)):0;
+  const preferGpu=process.env.JMC_STEMS_DEVICE!=='cpu';
+  return selectStemHardwarePolicy({vramMb,cudaAvailable:Boolean(nvidiaGpu&&vramMb>0),preferGpu});
+ }catch{
+  return selectStemHardwarePolicy({vramMb:0,cudaAvailable:false,preferGpu:false});
+ }
 }
 async function separate(job){
  try{
@@ -114,8 +140,9 @@ async function separate(job){
    await command(python,['-m','pip','install','--no-cache-dir',path.resolve(wheel)],cache,job);
    await writeFile(marker,'ok');
   }
-  job.message='Separando con '+job.profile+' en CPU. Deja abierto el estudio.';
-  await command(python,[path.join(here,'separate.py'),job.dir,job.profile,cache],job.dir,job);
+  const hwPolicy=await resolveStemHardwarePolicy();
+  job.message=`Separando con ${job.profile} en ${hwPolicy.device.toUpperCase()}. Deja abierto el estudio.`;
+  await command(python,[path.join(here,'separate.py'),job.dir,job.profile,cache,'--device',hwPolicy.device,'--segment',String(hwPolicy.segmentSec),'--shifts',String(hwPolicy.shifts)],job.dir,job);
   for(const n of profiles[job.profile])if((await stat(path.join(job.dir,n+'.wav'))).size<=44)throw Error('Una pista quedó vacía.');
   // ZIP is generated only if requested; importing WAVs no longer writes an unnecessary duplicate.
   if(job.cancelled)throw Error('Proceso cancelado.');job.state='done';
@@ -155,7 +182,7 @@ async function handle(req,res){
  const host=req.headers.host;
  if(!allowedHosts.has(host))return json(res,403,{message:'Acceso local solamente.'});
  const url=new URL(req.url,'http://'+host);
- if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||'3.5.4',commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
+ if(url.pathname==='/api/desktop/status' && req.method==='GET')return json(res,200,{app:'JMCStudioDesktop',version:process.env.JMC_DESKTOP_VERSION||appVersion,commit:process.env.JMC_BUILD_COMMIT||'unverified',active:!!active||nativeRender.active()||storageApi.active()||smartApi.active()||vstApi.active()||signalApi.active()||liveApi.active()||systemBusy,pid:process.pid});
  if(url.pathname==='/api/system/preferences'){
   const prefDir=process.env.JMC_USER_BASE||path.join(process.env.LOCALAPPDATA||process.env.HOME||os.tmpdir(),'JMCStudioAtlas');
   const prefFile=path.join(prefDir,'ui-prefs.json');
@@ -291,7 +318,7 @@ async function handle(req,res){
  res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream','Content-Length':info.size,'Cache-Control':'no-cache'});
  if(req.method==='HEAD')res.end();else await pipeline(fs.createReadStream(file),res);
 }
-const server=http.createServer((req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Security-Policy',`default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ws://localhost:${port} ws://127.0.0.1:${port}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`);handle(req,res).catch(e=>{if(!res.headersSent&&!res.destroyed)json(res,[400,413].includes(e.statusCode)?e.statusCode:500,{message:e.message});else res.destroy();});});
+const server=http.createServer((req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Content-Security-Policy',`default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ws://localhost:${port} ws://127.0.0.1:${port}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`);handle(req,res).catch(e=>{if(!res.headersSent&&!res.destroyed){if(e.statusCode===413){res.writeHead(413,{'Content-Type':'application/json','Cache-Control':'no-store','Connection':'close'});res.end(JSON.stringify({message:e.message}),()=>{req.destroy();});return;}json(res,[400,413].includes(e.statusCode)?e.statusCode:500,{message:e.message});}else res.destroy();});});
 attachSignalLiveWebSocket(server,{signalLive:liveApi,port});
 server.on('error',e=>{console.error(e.code==='EADDRINUSE'?'El puerto '+port+' está ocupado. Cierra ATLAS o configura JMC_ATLAS_PORT; no se detuvo ningún proceso ajeno.':e.message);process.exitCode=1;});
 await cleanAtlasJobs(jobsRoot).catch(e=>console.warn('Limpieza temporal:',e.message));
