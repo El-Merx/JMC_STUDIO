@@ -244,7 +244,7 @@ test('BUG-001 & BUG-002: AtlasDeviceManager opens 64-smp full-duplex, reconfigur
     if (process.platform !== 'win32') {
       const failRes = await dm.configure({ backend: 'asio', sampleRate: 48000, bufferSize: 128 });
       assert.equal(failRes.ok, false, 'ASIO must explicitly fail on non-Windows without silent fallback');
-      assert.equal(failRes.status.state, 'error');
+      assert.equal(failRes.status.state, 'driver_error');
       assert.equal(failRes.status.nativeActive, false);
       assert.equal(failRes.status.active.openedDevice, '');
       assert.equal(live.getStatus().nativeOutputActive, false);

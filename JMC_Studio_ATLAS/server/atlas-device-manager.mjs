@@ -1,23 +1,27 @@
 /**
- * ATLAS UNIFIED CORE — Authoritative Audio Device Manager (BUG-001, BUG-002, BUG-003).
+ * ATLAS UNIFIED CORE — Authoritative Audio Device Manager (BUG-001, BUG-002, BUG-003, BUG-008, BUG-012, BUG-013, BUG-015, BUG-017).
  *
- * Single source of truth for:
- *  - Requested vs actually opened audio driver/device/sampleRate/buffer/I/O topology
- *  - Persistent configuration on disk (device-config.json)
- *  - Native C++17 full-duplex engine lifecycle (`jmc-signal-engine duplex`)
- *  - Direct local-only TCP binary PCM bridge (`JMCP`) from SIGNAL LIVE -> ASIO/WASAPI output
- *  - Zero-silent-fallback enforcement (if ASIO fails, reports explicit error; never claims ASIO while on WebAudio)
- *  - Real-time software monitor channel sync (Mono-to-Stereo equal-power pan + in-callback DSP)
- *  - Hardware loopback roundtrip latency calibration
- *  - Section 24 comprehensive technical diagnostic report export
+ * Single owner of the physical audio device (`jmc-signal-engine duplex`):
+ *  - Coherent strict state machine: closed | opening | active | recording | resetting | webaudio_active | disconnected | driver_error | storage_error
+ *  - Single-owner duplex REC/STOP (`startDuplexRecording` / `stopDuplexRecording`) with ZERO second ASIO process
+ *  - Bidirectional local-only TCP binary bridge:
+ *      TX Node->C++: JMCP (VSTi/FX pre-Master PCM -> ASIO output)
+ *      RX C++->Node: JMCK (hardware ASIO clock tick pacing Node engine without drift)
+ *                    JMCI (physical ASIO mic input tap -> MANTRA/VST3 FX chain without WebAudio)
+ *  - Multi-channel deterministic monitor slot sync (`0..15`) with stale slot cleanup
+ *  - Zero silent fallback and immediate bridge/state invalidation on disconnect/error
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { signalEnginePath, signalDevices } from './signal-core.mjs';
+
+const MAGIC_JMCP = 0x50434d4a; // "JMCP" LE
+const MAGIC_JMCK = 0x4b434d4a; // "JMCK" LE
+const MAGIC_JMCI = 0x49434d4a; // "JMCI" LE
 
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -75,9 +79,13 @@ export function createAtlasDeviceManager(opts = {}) {
   let closing = false;
   let operationLock = Promise.resolve();
   let lastError = null;
-  let state = persistedConfig.backend === 'webaudio' ? 'webaudio_active' : 'idle';
+  let state = persistedConfig.backend === 'webaudio' ? 'webaudio_active' : 'closed';
+  let clockTicksReceived = 0;
+  let micTapFramesReceived = 0;
+  let micTapInFlight = false;
   const eventLog = [];
   const monitorSlots = new Map(); // slot (0..15) -> config
+  let inputTapConfig = { enabled: false, trackId: 0, inputChL: 0, inputChR: 1, stereo: false, monoSum: false };
   let masterConfig = {
     gain: 1.0,
     muted: false,
@@ -109,17 +117,29 @@ export function createAtlasDeviceManager(opts = {}) {
     outputLatencyFrames: 0,
     discrepancyReason: '',
     disconnected: false,
+    resetRequested: false,
+    bufferSizeChanged: false,
+    resyncRequested: false,
+    latenciesChanged: false,
+    lastAsioSelector: 0,
     callbackCount: 0,
     lastCallbackUs: 0,
     dspLoadPct: 0,
     xruns: 0,
     underruns: 0,
     overruns: 0,
+    extUnderruns: 0,
+    extOverruns: 0,
     extRingFrames: 0,
+    extRingCapacity: 0,
     extFramesPushed: 0,
     masterPeakL: 0,
     masterPeakR: 0,
     recording: false,
+    capturedFrames: 0,
+    recordOverrunFrames: 0,
+    tapEnabled: false,
+    tapTrackId: 0,
     inputPeaks: [],
     loopback: { running: false, completed: false, measuredSamples: -1, measuredMs: -1, measuredPeak: 0 },
   };
@@ -128,7 +148,16 @@ export function createAtlasDeviceManager(opts = {}) {
 
   function logEvent(type, detail = {}) {
     eventLog.push({ ts: new Date().toISOString(), type, ...detail });
-    if (eventLog.length > 80) eventLog.shift();
+    if (eventLog.length > 100) eventLog.shift();
+  }
+
+  function transitionState(nextState, reason = null) {
+    const prev = state;
+    state = nextState;
+    if (reason !== null) lastError = reason;
+    if (prev !== nextState) {
+      logEvent('state_transition', { from: prev, to: nextState, reason: reason || undefined });
+    }
   }
 
   function normalizeConfig(input = {}, base = DEFAULT_CONFIG) {
@@ -159,13 +188,36 @@ export function createAtlasDeviceManager(opts = {}) {
   }
 
   function sendCommand(obj) {
-    if (!proc || proc.exitCode !== null || !proc.stdin?.writable) return false;
+    if (!proc || proc.exitCode !== null || !proc.stdin?.writable || proc.stdin.destroyed) return false;
     try {
-      proc.stdin.write(JSON.stringify(obj) + '\n');
+      proc.stdin.write(JSON.stringify(obj) + '\n', () => {});
       return true;
     } catch {
       return false;
     }
+  }
+
+  function waitForEvent(predicate, timeoutMs = 4000) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const fn = (ev) => {
+        if (!done && predicate(ev)) {
+          done = true;
+          clearTimeout(timer);
+          pendingWaiters.delete(fn);
+          resolve(ev);
+        }
+      };
+      const timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          pendingWaiters.delete(fn);
+          reject(new Error('Tiempo agotado esperando respuesta del motor dúplex nativo.'));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      pendingWaiters.add(fn);
+    });
   }
 
   function disconnectPcmBridge() {
@@ -183,12 +235,63 @@ export function createAtlasDeviceManager(opts = {}) {
     }
   }
 
+  function handleIncomingTcpBinary(rxState, chunk) {
+    rxState.buf = rxState.buf.length > 0 ? Buffer.concat([rxState.buf, chunk]) : chunk;
+    while (rxState.buf.length >= 4) {
+      const magic = rxState.buf.readUInt32LE(0);
+      if (magic === MAGIC_JMCK) {
+        if (rxState.buf.length < 16) return;
+        const frames = rxState.buf.readUInt32LE(4);
+        const extReadable = rxState.buf.readUInt32LE(8);
+        const seq = rxState.buf.readUInt32LE(12);
+        rxState.buf = rxState.buf.subarray(16);
+        clockTicksReceived++;
+        if (liveEngineRef?.onHardwareClockTick && activeInfo.running && pcmBridgeConnected) {
+          liveEngineRef.onHardwareClockTick(frames, extReadable, seq);
+        }
+        continue;
+      }
+      if (magic === MAGIC_JMCI) {
+        if (rxState.buf.length < 12) return;
+        const trackId = rxState.buf.readUInt32LE(4);
+        const frames = rxState.buf.readUInt32LE(8);
+        if (frames === 0 || frames > 8192) {
+          rxState.buf = Buffer.alloc(0);
+          return;
+        }
+        const need = 12 + frames * 8;
+        if (rxState.buf.length < need) return;
+        const L = new Float32Array(frames);
+        const R = new Float32Array(frames);
+        for (let i = 0; i < frames; i++) {
+          L[i] = rxState.buf.readFloatLE(12 + i * 8);
+          R[i] = rxState.buf.readFloatLE(12 + i * 8 + 4);
+        }
+        rxState.buf = rxState.buf.subarray(need);
+        micTapFramesReceived += frames;
+        // BUG-012: Feed physical ASIO microphone block directly into VST3 FX insert chain (e.g. MANTRA)
+        if (liveEngineRef?.processMonitorBlock && !micTapInFlight) {
+          micTapInFlight = true;
+          void liveEngineRef
+            .processMonitorBlock(trackId, L, R, { enqueueToMaster: true })
+            .catch(() => {})
+            .finally(() => { micTapInFlight = false; });
+        }
+        continue;
+      }
+      // Resync stream if unknown magic byte appears
+      rxState.buf = rxState.buf.subarray(1);
+    }
+  }
+
   function connectPcmBridge(port) {
     disconnectPcmBridge();
     if (!port || port <= 0) return;
     const sock = net.createConnection({ host: '127.0.0.1', port });
     sock.setNoDelay(true);
     pcmSocket = sock;
+    const rxState = { buf: Buffer.alloc(0) };
+
     sock.on('connect', () => {
       if (pcmSocket !== sock) return;
       pcmBridgeConnected = true;
@@ -199,6 +302,10 @@ export function createAtlasDeviceManager(opts = {}) {
           pushMasterPcm(pcmBuf, meta?.frames || (pcmBuf.length / 8));
         });
       }
+    });
+    sock.on('data', (chunk) => {
+      if (pcmSocket !== sock) return;
+      handleIncomingTcpBinary(rxState, chunk);
     });
     sock.on('error', (err) => {
       logEvent('pcm_bridge_error', { message: err.message });
@@ -219,9 +326,9 @@ export function createAtlasDeviceManager(opts = {}) {
   function pushMasterPcm(pcmBuf, frames) {
     if (!pcmBridgeConnected || !pcmSocket || pcmSocket.destroyed) return false;
     if (!pcmBuf || !frames || frames <= 0 || frames > 8192) return false;
-    if (pcmSocket.writableLength > 65536) return false; // drop oldest burst rather than queueing latency
+    if (pcmSocket.writableLength > 65536) return false;
     const hdr = Buffer.allocUnsafe(8);
-    hdr.writeUInt32LE(0x50434d4a, 0); // "JMCP"
+    hdr.writeUInt32LE(MAGIC_JMCP, 0);
     hdr.writeUInt32LE(frames >>> 0, 4);
     try {
       pcmSocket.write(Buffer.concat([hdr, pcmBuf]));
@@ -231,6 +338,17 @@ export function createAtlasDeviceManager(opts = {}) {
     }
   }
 
+  function invalidateNativeSession(nextState, errMsg) {
+    if (statusPollTimer) {
+      clearInterval(statusPollTimer);
+      statusPollTimer = null;
+    }
+    activeInfo.running = false;
+    activeInfo.recording = false;
+    disconnectPcmBridge();
+    transitionState(nextState, errMsg);
+  }
+
   function applyStatusPayload(ev) {
     const keys = [
       'backend', 'requestedDevice', 'openedDevice', 'openedOutputDevice',
@@ -238,17 +356,29 @@ export function createAtlasDeviceManager(opts = {}) {
       'minBuffer', 'maxBuffer', 'preferredBuffer', 'bufferGranularity',
       'inputChannels', 'outputChannels', 'inputChannelNames', 'outputChannelNames',
       'mainOutputPairLeft', 'mainOutputPairRight', 'inputLatencyFrames', 'outputLatencyFrames',
-      'discrepancyReason', 'disconnected', 'callbackCount', 'lastCallbackUs', 'dspLoadPct',
-      'xruns', 'underruns', 'overruns', 'extRingFrames', 'extFramesPushed',
-      'masterPeakL', 'masterPeakR', 'recording', 'inputPeaks', 'loopback',
+      'discrepancyReason', 'disconnected', 'resetRequested', 'bufferSizeChanged',
+      'resyncRequested', 'latenciesChanged', 'lastAsioSelector',
+      'callbackCount', 'lastCallbackUs', 'dspLoadPct',
+      'xruns', 'underruns', 'overruns', 'extUnderruns', 'extOverruns',
+      'extRingFrames', 'extRingCapacity', 'extFramesPushed',
+      'masterPeakL', 'masterPeakR', 'recording', 'capturedFrames', 'recordOverrunFrames',
+      'tapEnabled', 'tapTrackId', 'inputPeaks', 'loopback',
     ];
     for (const k of keys) {
       if (ev[k] !== undefined) activeInfo[k] = ev[k];
     }
+    // BUG-013: Coherent state machine — NEVER allow disconnected + pcmBridgeConnected=true + nativeOutputActive=true!
     if (ev.disconnected) {
-      state = 'disconnected';
-      lastError = 'Dispositivo de audio desconectado inesperadamente.';
-      logEvent('device_disconnected', { openedDevice: activeInfo.openedDevice });
+      if (state !== 'disconnected') {
+        invalidateNativeSession('disconnected', 'Dispositivo de audio desconectado físicamente.');
+      }
+    } else if (ev.resetRequested || ev.bufferSizeChanged) {
+      if (state === 'active' || state === 'recording') {
+        transitionState('resetting', `Controlador ASIO solicitó reinicio/cambio de buffer (selector=${ev.lastAsioSelector}).`);
+      }
+    } else if (activeInfo.running) {
+      const targetState = activeInfo.recording ? 'recording' : 'active';
+      if (state !== targetState && state !== 'opening') transitionState(targetState, null);
     }
   }
 
@@ -261,7 +391,11 @@ export function createAtlasDeviceManager(opts = {}) {
     const current = proc;
     proc = null;
     pcmPort = 0;
-    if (!current) return;
+    if (!current) {
+      activeInfo.running = false;
+      activeInfo.recording = false;
+      return;
+    }
     closing = true;
     try {
       if (current.exitCode === null) {
@@ -283,23 +417,25 @@ export function createAtlasDeviceManager(opts = {}) {
     } finally {
       closing = false;
       activeInfo.running = false;
+      activeInfo.recording = false;
     }
   }
 
   function computeLatencyMetrics() {
     const sr = Math.max(8000, Number(activeInfo.effectiveSampleRate) || persistedConfig.sampleRate || 48000);
     const buf = Math.max(32, Number(activeInfo.effectiveBuffer) || persistedConfig.bufferSize || 128);
-    // Theoretical minimum double-buffer roundtrip (in + out = 2 * buffer)
     const calculatedRoundtripMs = Number(((buf * 2 * 1000) / sr).toFixed(2));
-    // Driver-reported roundtrip (ASIOGetLatencies / WASAPI device period)
+    const blockDurationMs = Number(((buf * 1000) / sr).toFixed(2));
     const driverFrames = (Number(activeInfo.inputLatencyFrames) || 0) + (Number(activeInfo.outputLatencyFrames) || 0);
     const driverReportedRoundtripMs = driverFrames > 0 ? Number(((driverFrames * 1000) / sr).toFixed(2)) : null;
-    // Physical or synthetic loopback impulse calibration
+    const extQueueMs = Number((((Number(activeInfo.extRingFrames) || 0) * 1000) / sr).toFixed(2));
     const lbSamples = Number(activeInfo.loopback?.measuredSamples ?? -1);
     const loopbackMeasuredMs = lbSamples >= 0 ? Number(((lbSamples * 1000) / sr).toFixed(2)) : null;
     return {
+      blockDurationMs,
       calculatedRoundtripMs,
       driverReportedRoundtripMs,
+      extQueueMs,
       loopbackMeasuredSamples: lbSamples >= 0 ? lbSamples : null,
       loopbackMeasuredMs,
     };
@@ -307,13 +443,18 @@ export function createAtlasDeviceManager(opts = {}) {
 
   function getStatus() {
     const latency = computeLatencyMetrics();
-    const nativeActive = Boolean(proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected);
+    const nativeActive = Boolean(
+      proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
+      (state === 'active' || state === 'recording')
+    );
     return {
       ok: true,
       state,
       nativeActive,
-      pcmBridgeConnected,
+      pcmBridgeConnected: nativeActive && pcmBridgeConnected,
       fallbackActive: state === 'webaudio_active',
+      clockTicksReceived,
+      micTapFramesReceived,
       lastError,
       requested: { ...persistedConfig },
       active: {
@@ -323,6 +464,7 @@ export function createAtlasDeviceManager(opts = {}) {
       },
       latency,
       monitorSlots: [...monitorSlots.entries()].map(([slot, cfg]) => ({ slot, ...cfg })),
+      inputTap: { ...inputTapConfig },
       master: { ...masterConfig },
       configFile,
     };
@@ -337,14 +479,15 @@ export function createAtlasDeviceManager(opts = {}) {
       await persistConfig();
 
       await stopNativeDuplex();
+      clockTicksReceived = 0;
+      micTapFramesReceived = 0;
 
-      // Explicit WebAudio selection (honest, never pretends to be ASIO/WASAPI)
       if (nextCfg.backend === 'webaudio') {
-        state = 'webaudio_active';
-        lastError = null;
+        transitionState('webaudio_active', null);
         activeInfo = {
           ...activeInfo,
           running: false,
+          recording: false,
           backend: 'webaudio',
           requestedDevice: nextCfg.deviceId || 'default',
           openedDevice: 'WebAudio del navegador (sin motor ASIO/WASAPI nativo activo)',
@@ -359,6 +502,8 @@ export function createAtlasDeviceManager(opts = {}) {
           outputLatencyFrames: nextCfg.bufferSize,
           discrepancyReason: '',
           disconnected: false,
+          resetRequested: false,
+          bufferSizeChanged: false,
           dspLoadPct: 0,
           xruns: 0,
         };
@@ -367,20 +512,16 @@ export function createAtlasDeviceManager(opts = {}) {
             liveEngineRef.startRealtimeOutput({ sampleRate: nextCfg.sampleRate, blockSize: nextCfg.bufferSize });
           } catch { /* non-fatal */ }
         }
-        logEvent('configured_webaudio', { sampleRate: nextCfg.sampleRate, bufferSize: nextCfg.bufferSize });
         return { ok: true, status: getStatus() };
       }
 
       const bin = signalEnginePath();
       if (!bin) {
-        state = 'error';
-        lastError = 'jmc-signal-engine no está compilado en esta instalación.';
-        logEvent('configure_error', { backend: nextCfg.backend, error: lastError });
+        transitionState('driver_error', 'jmc-signal-engine no está compilado en esta instalación.');
         return { ok: false, error: lastError, status: getStatus() };
       }
 
-      state = 'opening';
-      lastError = null;
+      transitionState('opening', null);
       const args = [
         'duplex',
         '--backend', nextCfg.backend,
@@ -410,10 +551,11 @@ export function createAtlasDeviceManager(opts = {}) {
         let stdoutBuf = '';
         let stderrTail = '';
         const finish = (res) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(res);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(res);
+          }
         };
         const timer = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch { /* ignore */ }
@@ -437,9 +579,12 @@ export function createAtlasDeviceManager(opts = {}) {
 
             if (ev.event === 'started' && ev.ok) {
               activeInfo.running = true;
+              activeInfo.disconnected = false;
+              activeInfo.resetRequested = false;
+              activeInfo.bufferSizeChanged = false;
               applyStatusPayload(ev);
               pcmPort = Number(ev.pcmPort) || 0;
-              state = 'active';
+              transitionState('active', null);
               finish({ ok: true, ev });
             } else if (ev.ok === false && !settled) {
               finish({ ok: false, error: ev.error || 'No se pudo abrir el dispositivo de audio.' });
@@ -461,30 +606,26 @@ export function createAtlasDeviceManager(opts = {}) {
             finish({ ok: false, error: stderrTail.trim() || `jmc-signal-engine terminó inesperadamente (code=${code}, sig=${signal}).` });
           } else if (!closing && proc === child) {
             proc = null;
-            activeInfo.running = false;
-            disconnectPcmBridge();
-            state = 'disconnected';
-            lastError = `Motor de audio nativo cerrado inesperadamente (code=${code ?? signal}).`;
-            logEvent('duplex_exited', { code, signal });
+            invalidateNativeSession('disconnected', `Motor de audio nativo cerrado inesperadamente (code=${code ?? signal}).`);
           }
         });
       });
 
       if (!startResult.ok) {
         await stopNativeDuplex();
-        state = 'error';
-        lastError = startResult.error;
-        activeInfo.running = false;
         activeInfo.openedDevice = '';
         activeInfo.openedOutputDevice = '';
-        logEvent('configure_failed', { backend: nextCfg.backend, deviceId: nextCfg.deviceId, error: lastError });
+        transitionState('driver_error', startResult.error);
         return { ok: false, error: lastError, status: getStatus() };
       }
 
-      // Re-apply master + monitor slots and connect TCP PCM bridge for VSTi/playback -> ASIO/WASAPI
+      // Re-apply master + all monitor slots + physical input tap + TCP bridge
       sendCommand({ cmd: 'set_master', ...masterConfig });
       for (const [slot, cfg] of monitorSlots.entries()) {
         sendCommand({ cmd: 'set_monitor', slot, ...cfg });
+      }
+      if (inputTapConfig.enabled) {
+        sendCommand({ cmd: 'set_input_tap', ...inputTapConfig });
       }
       if (pcmPort > 0) connectPcmBridge(pcmPort);
 
@@ -498,9 +639,8 @@ export function createAtlasDeviceManager(opts = {}) {
         } catch { /* non-fatal */ }
       }
 
-      // Poll telemetry gently every 500 ms while active
       statusPollTimer = setInterval(() => {
-        sendCommand({ cmd: 'status' });
+        if (proc && proc.exitCode === null) sendCommand({ cmd: 'status' });
       }, 500);
       statusPollTimer.unref?.();
 
@@ -517,6 +657,82 @@ export function createAtlasDeviceManager(opts = {}) {
     return run;
   }
 
+  /**
+   * BUG-008: Single-owner duplex recording inside the ALREADY OPEN ASIO/WASAPI session!
+   * Never spawns a second process, never reopens ASIO, never interrupts live monitoring.
+   */
+  async function startDuplexRecording({ arm = [0], outDir, prefix = 'take', format = 'float32' } = {}) {
+    if (!proc || proc.exitCode !== null || !activeInfo.running || activeInfo.disconnected) {
+      return { ok: false, error: 'El dispositivo nativo de audio no está activo. Ábrelo antes de grabar.' };
+    }
+    if (activeInfo.recording) {
+      return { ok: false, error: 'Ya existe una grabación activa en la sesión dúplex.' };
+    }
+    const cleanArm = (Array.isArray(arm) ? arm : [0])
+      .map(Number)
+      .filter((c) => Number.isInteger(c) && c >= 0 && c < Math.max(1, activeInfo.inputChannels || 32));
+    if (cleanArm.length === 0) {
+      return { ok: false, error: 'Ningún canal físico válido armado para grabación.' };
+    }
+    const waiter = waitForEvent((ev) => ev.event === 'record_started' || ev.event === 'record_error', 4000);
+    const sent = sendCommand({
+      cmd: 'start_record',
+      outDir: String(outDir),
+      prefix: String(prefix || 'take'),
+      format: format === 'pcm24' ? 'pcm24' : 'float32',
+      arm: cleanArm,
+    });
+    if (!sent) return { ok: false, error: 'No se pudo enviar comando start_record al motor dúplex.' };
+    try {
+      const ev = await waiter;
+      if (!ev.ok) {
+        if (ev.error === 'cannot_open_wav') transitionState('storage_error', 'No se pudo abrir archivo WAV en disco.');
+        return { ok: false, error: ev.error || 'Error iniciando grabación dúplex.' };
+      }
+      activeInfo.recording = true;
+      transitionState('recording', null);
+      logEvent('duplex_record_started', { arm: cleanArm, format, sampleRate: activeInfo.effectiveSampleRate, buffer: activeInfo.effectiveBuffer });
+      return {
+        ok: true,
+        backend: activeInfo.backend,
+        sampleRate: activeInfo.effectiveSampleRate,
+        effectiveBuffer: activeInfo.effectiveBuffer,
+        arm: cleanArm,
+        format: format === 'pcm24' ? 'pcm24' : 'float32',
+      };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  async function stopDuplexRecording() {
+    if (!proc || proc.exitCode !== null) {
+      activeInfo.recording = false;
+      return { ok: false, error: 'Motor dúplex no está en ejecución.' };
+    }
+    const waiter = waitForEvent((ev) => ev.event === 'record_done' || (ev.recording === false && ev.ok === true), 6000);
+    sendCommand({ cmd: 'stop_record' });
+    try {
+      const ev = await waiter;
+      activeInfo.recording = false;
+      if (ev.storageError) {
+        transitionState('storage_error', 'Error de escritura en disco durante la grabación (toma parcial preservada).');
+      } else if (activeInfo.running && !activeInfo.disconnected) {
+        transitionState('active', null);
+      }
+      logEvent('duplex_record_stopped', {
+        capturedFrames: ev.capturedFrames ?? 0,
+        writtenFrames: ev.writtenFrames ?? 0,
+        overrunFrames: ev.overrunFrames ?? 0,
+        storageError: Boolean(ev.storageError),
+      });
+      return ev;
+    } catch (e) {
+      activeInfo.recording = false;
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
   function setMonitorChannel(cfg = {}) {
     const slot = Math.max(0, Math.min(15, Math.round(Number(cfg.slot ?? 0))));
     const prev = monitorSlots.get(slot) || {
@@ -530,6 +746,7 @@ export function createAtlasDeviceManager(opts = {}) {
       pan: 0.0,
       muted: false,
       solo: false,
+      extFxBypass: false,
       eqLow: 0,
       eqMid: 0,
       eqHigh: 0,
@@ -547,6 +764,7 @@ export function createAtlasDeviceManager(opts = {}) {
     if (cfg.pan != null && Number.isFinite(Number(cfg.pan))) next.pan = Math.max(-1, Math.min(1, Number(cfg.pan)));
     if (typeof cfg.muted === 'boolean') next.muted = cfg.muted;
     if (typeof cfg.solo === 'boolean') next.solo = cfg.solo;
+    if (typeof cfg.extFxBypass === 'boolean') next.extFxBypass = cfg.extFxBypass;
     if (cfg.eqLow != null && Number.isFinite(Number(cfg.eqLow))) next.eqLow = Math.max(-18, Math.min(18, Number(cfg.eqLow)));
     if (cfg.eqMid != null && Number.isFinite(Number(cfg.eqMid))) next.eqMid = Math.max(-18, Math.min(18, Number(cfg.eqMid)));
     if (cfg.eqHigh != null && Number.isFinite(Number(cfg.eqHigh))) next.eqHigh = Math.max(-18, Math.min(18, Number(cfg.eqHigh)));
@@ -555,6 +773,41 @@ export function createAtlasDeviceManager(opts = {}) {
     monitorSlots.set(slot, next);
     const sent = sendCommand({ cmd: 'set_monitor', slot, ...next });
     return { ok: true, slot, appliedToNative: sent, config: next };
+  }
+
+  /**
+   * BUG-017: Deterministically synchronize all active physical monitor channels (0..15)
+   * and disable any stale slots no longer present.
+   */
+  function setMonitorChannels(list = []) {
+    const activeSlots = new Set();
+    const results = [];
+    for (const item of Array.isArray(list) ? list : []) {
+      const r = setMonitorChannel(item);
+      activeSlots.add(r.slot);
+      results.push(r);
+    }
+    for (const existingSlot of [...monitorSlots.keys()]) {
+      if (!activeSlots.has(existingSlot)) {
+        const disabled = setMonitorChannel({ slot: existingSlot, enabled: false, muted: true, gain: 0, solo: false, extFxBypass: false });
+        monitorSlots.delete(existingSlot);
+        results.push(disabled);
+      }
+    }
+    return { ok: true, count: activeSlots.size, results };
+  }
+
+  function setInputTap(cfg = {}) {
+    inputTapConfig = {
+      enabled: Boolean(cfg.enabled),
+      trackId: Math.max(0, Math.round(Number(cfg.trackId ?? inputTapConfig.trackId) || 0)),
+      inputChL: Math.max(0, Math.round(Number(cfg.inputChL ?? inputTapConfig.inputChL) || 0)),
+      inputChR: Math.max(0, Math.round(Number(cfg.inputChR ?? inputTapConfig.inputChR) || 0)),
+      stereo: Boolean(cfg.stereo),
+      monoSum: Boolean(cfg.monoSum),
+    };
+    const sent = sendCommand({ cmd: 'set_input_tap', ...inputTapConfig });
+    return { ok: true, appliedToNative: sent, inputTap: { ...inputTapConfig } };
   }
 
   function setMaster(cfg = {}) {
@@ -599,11 +852,7 @@ export function createAtlasDeviceManager(opts = {}) {
         };
       }
     }
-    return {
-      ok: false,
-      completed: false,
-      error: 'Tiempo agotado esperando calibración loopback.',
-    };
+    return { ok: false, completed: false, error: 'Tiempo agotado esperando calibración loopback.' };
   }
 
   async function buildDiagnosticReport(extraSources = {}) {
@@ -646,12 +895,20 @@ export function createAtlasDeviceManager(opts = {}) {
       }
       if (p === '/api/audio/device/close' && req.method === 'POST') {
         await stopNativeDuplex();
-        state = 'idle';
+        transitionState('closed', null);
         return sendJson(res, 200, { ok: true, status: getStatus() });
       }
       if (p === '/api/audio/device/monitor' && req.method === 'POST') {
         const body = await readJson(req);
         return sendJson(res, 200, setMonitorChannel(body));
+      }
+      if (p === '/api/audio/device/monitors' && req.method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, setMonitorChannels(body.channels || []));
+      }
+      if (p === '/api/audio/device/input-tap' && req.method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, setInputTap(body));
       }
       if (p === '/api/audio/device/master' && req.method === 'POST') {
         const body = await readJson(req);
@@ -693,7 +950,11 @@ export function createAtlasDeviceManager(opts = {}) {
     configure,
     close: stopNativeDuplex,
     getStatus,
+    startDuplexRecording,
+    stopDuplexRecording,
     setMonitorChannel,
+    setMonitorChannels,
+    setInputTap,
     setMaster,
     pushMasterPcm,
     runLoopbackCalibration,
@@ -701,7 +962,10 @@ export function createAtlasDeviceManager(opts = {}) {
     attachLiveEngine,
     handle,
     active() {
-      return Boolean(proc && proc.exitCode === null && activeInfo.running);
+      return Boolean(
+        proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
+        (state === 'active' || state === 'recording')
+      );
     },
   };
 }

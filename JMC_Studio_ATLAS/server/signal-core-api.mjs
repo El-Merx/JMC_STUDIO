@@ -31,14 +31,18 @@ async function readJsonBody(req, maxBytes = 64 * 1024) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
 }
 
-export function signalCoreApi() {
+export function signalCoreApi({ deviceManager = null } = {}) {
   const sessions = new Map();
   let activeRecordingId = null;
 
   async function cleanupSession(sess) {
     if (!sess) return;
-    if (sess.state === 'recording' && sess.handle) {
-      try { await sess.handle.stop(); } catch { try { sess.handle.kill(); } catch { /* ignore */ } }
+    if (sess.state === 'recording') {
+      if (sess.viaDuplex && deviceManager) {
+        try { await deviceManager.stopDuplexRecording(); } catch { /* ignore */ }
+      } else if (sess.handle) {
+        try { await sess.handle.stop(); } catch { try { sess.handle.kill(); } catch { /* ignore */ } }
+      }
     }
     if (activeRecordingId === sess.id) activeRecordingId = null;
     sessions.delete(sess.id);
@@ -78,6 +82,7 @@ export function signalCoreApi() {
           sampleRate,
           format,
           arm,
+          viaDuplex: false,
           state: 'starting',
           startedAt: Date.now(),
           progress: { elapsedSec: 0, capturedFrames: 0, overrunFrames: 0, ringFill: 0 },
@@ -86,6 +91,40 @@ export function signalCoreApi() {
         };
         sessions.set(id, sess);
         activeRecordingId = id;
+
+        // BUG-008: SINGLE-OWNER DEVICE OWNERSHIP!
+        // If AtlasDeviceManager already owns an open native full-duplex session (ASIO/WASAPI/synthetic),
+        // record INSIDE that live session — ZERO second process, ZERO ASIO reopen, ZERO monitor drop!
+        if (deviceManager && deviceManager.active()) {
+          const dRec = await deviceManager.startDuplexRecording({
+            arm,
+            outDir: dir,
+            prefix: 'take',
+            format,
+          });
+          if (!dRec.ok) {
+            await cleanupSession(sess);
+            return sendJson(res, 409, { ok: false, message: dRec.error || 'No se pudo iniciar grabación en la sesión dúplex activa.' });
+          }
+          sess.viaDuplex = true;
+          sess.backend = dRec.backend || backend;
+          sess.sampleRate = dRec.sampleRate || sampleRate;
+          sess.arm = dRec.arm || arm;
+          sess.state = 'recording';
+          sess.startedInfo = dRec;
+          return sendJson(res, 201, {
+            ok: true,
+            sessionId: id,
+            state: 'recording',
+            viaDuplex: true,
+            backend: sess.backend,
+            sampleRate: sess.sampleRate,
+            effectiveBuffer: dRec.effectiveBuffer,
+            format,
+            arm: sess.arm,
+            startedInfo: dRec,
+          });
+        }
 
         try {
           const h = startRecording({
@@ -116,7 +155,6 @@ export function signalCoreApi() {
             if (activeRecordingId === id) activeRecordingId = null;
           });
 
-          // Wait briefly for either started event or early failure
           await Promise.race([
             new Promise((resolve) => h.once('started', resolve)),
             h.done,
@@ -131,6 +169,7 @@ export function signalCoreApi() {
             ok: true,
             sessionId: id,
             state: sess.state,
+            viaDuplex: false,
             backend,
             sampleRate,
             format,
@@ -151,26 +190,46 @@ export function signalCoreApi() {
         if (!sess) return sendJson(res, 404, { ok: false, message: 'Sesión de grabación no encontrada.' });
 
         if (action === 'status' && req.method === 'GET') {
+          let progress = sess.progress;
+          if (sess.viaDuplex && deviceManager) {
+            const st = deviceManager.getStatus();
+            const cap = Number(st.active.capturedFrames || 0);
+            progress = {
+              elapsedSec: cap / Math.max(8000, sess.sampleRate),
+              capturedFrames: cap,
+              overrunFrames: Number(st.active.recordOverrunFrames || 0),
+              ringFill: 0,
+            };
+          }
           return sendJson(res, 200, {
             ok: true,
             sessionId: sess.id,
             state: sess.state,
+            viaDuplex: sess.viaDuplex,
             backend: sess.backend,
             sampleRate: sess.sampleRate,
             format: sess.format,
             arm: sess.arm,
-            progress: sess.progress,
+            progress,
             result: sess.result,
           });
         }
         if (action === 'stop' && req.method === 'POST') {
-          const finalRes = sess.result || (sess.handle ? await sess.handle.stop() : null);
+          let finalRes = sess.result;
+          if (!finalRes) {
+            if (sess.viaDuplex && deviceManager) {
+              finalRes = await deviceManager.stopDuplexRecording();
+            } else if (sess.handle) {
+              finalRes = await sess.handle.stop();
+            }
+          }
           sess.result = finalRes;
           sess.state = finalRes?.ok ? 'done' : 'error';
           if (activeRecordingId === id) activeRecordingId = null;
           return sendJson(res, finalRes?.ok ? 200 : 500, {
             ok: Boolean(finalRes?.ok),
             sessionId: sess.id,
+            viaDuplex: sess.viaDuplex,
             state: sess.state,
             result: finalRes,
           });

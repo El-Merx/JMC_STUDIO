@@ -132,8 +132,9 @@ export function openPluginStream({
   sampleRate = 48000,
   block = 512,
   params,
+  stateBase64 = null,
   timeoutMs = 2000,
-  startupTimeoutMs = 15000,
+  startupTimeoutMs = 45000,
   tempo = 120,
   sigNum = 4,
   sigDen = 4,
@@ -209,6 +210,10 @@ export function openPluginStream({
           finishReady(false, Object.assign(new Error(ready.error || 'stream_failed'), { stage: 'ready', stderrTail: stderrTail.trim() }));
           try { child.kill(); } catch { /* ignore */ }
           return;
+        }
+        // BUG-010/011/012: Immediately hydrate plugin stream with canonical GUI/project preset state before block 0
+        if (typeof stateBase64 === 'string' && stateBase64.trim()) {
+          api.setStateBase64(stateBase64);
         }
         finishReady(true, api);
       }

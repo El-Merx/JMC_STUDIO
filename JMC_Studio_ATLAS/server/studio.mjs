@@ -37,7 +37,7 @@ const vstApi=vstHostApi({
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);
     if (m) {
       const tid = Number(m[1]);
-      try { liveApi.engine.updateMonitorParams(tid, { params: { [paramId]: plainVal } }); } catch { /* not active */ }
+      try { liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, params: { [paramId]: plainVal } }); } catch { /* not active */ }
       try { liveApi.engine.updateVstiRouteParams(tid, { [paramId]: plainVal }); } catch { /* not active */ }
     }
   },
@@ -46,13 +46,17 @@ const vstApi=vstHostApi({
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);
     if (m) {
       const tid = Number(m[1]);
+      try { liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, stateBase64 }); } catch { /* not active */ }
       try { liveApi.engine.updateVstiRouteState(tid, stateBase64); } catch { /* not active */ }
     }
   },
 });
-const signalApi=signalCoreApi();
-liveApi=signalLiveApi({ allowedVstRoots: vstApi.allowedRoots });
 const deviceManager=createAtlasDeviceManager();
+const signalApi=signalCoreApi({ deviceManager });
+liveApi=signalLiveApi({
+  allowedVstRoots: vstApi.allowedRoots,
+  resolveVstInstance: vstApi.resolveInstance,
+});
 deviceManager.attachLiveEngine(liveApi.engine);
 const storageManager=createStorageManager({
   appRoot: path.resolve(here, '..'),

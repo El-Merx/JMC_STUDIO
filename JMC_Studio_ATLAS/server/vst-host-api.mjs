@@ -245,6 +245,10 @@ export function vstHostApi(opts = {}) {
             sess.hwnd = ev.hwnd || null;
             sess.width = Number(ev.width) || 0;
             sess.height = Number(ev.height) || 0;
+            sess.clientWidth = Number(ev.clientWidth) || sess.width;
+            sess.clientHeight = Number(ev.clientHeight) || sess.height;
+            sess.dpi = Number(ev.dpi) || 96;
+            sess.scaleFactor = Number(ev.scaleFactor) || 1;
             settle({
               ok: true,
               status: 'open',
@@ -253,6 +257,10 @@ export function vstHostApi(opts = {}) {
               hwnd: sess.hwnd,
               width: sess.width,
               height: sess.height,
+              clientWidth: sess.clientWidth,
+              clientHeight: sess.clientHeight,
+              dpi: sess.dpi,
+              scaleFactor: sess.scaleFactor,
               headlessQa: Boolean(ev.headlessQa),
             });
           } else if (ev.ok === false && ev.error && !settled) {
@@ -596,6 +604,10 @@ export function vstHostApi(opts = {}) {
               hwnd: sess?.hwnd || null,
               width: sess?.width || 0,
               height: sess?.height || 0,
+              clientWidth: sess?.clientWidth || sess?.width || 0,
+              clientHeight: sess?.clientHeight || sess?.height || 0,
+              dpi: sess?.dpi || 96,
+              scaleFactor: sess?.scaleFactor || 1,
               lastError: sess?.lastError || null,
               logs: sess?.logs || [],
             });
@@ -636,5 +648,10 @@ export function vstHostApi(opts = {}) {
     }
   }
 
-  return { handle, active: () => activeOps > 0, instances, guiSessions, allowedRoots, shutdown };
+  function resolveInstance(instanceId) {
+    if (!instanceId) return null;
+    return instances.get(String(instanceId)) || null;
+  }
+
+  return { handle, active: () => activeOps > 0, instances, resolveInstance, guiSessions, allowedRoots, shutdown };
 }

@@ -22,8 +22,8 @@ async function readJson(req, maxBytes = 4 * 1024 * 1024) {
   return total ? JSON.parse(Buffer.concat(chunks, total).toString('utf8')) : {};
 }
 
-export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
-  const engine = createSignalLiveEngine();
+export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstInstance = null } = {}) {
+  const engine = createSignalLiveEngine({ resolveVstInstance });
 
   async function handle(req, res, url) {
     try {
@@ -39,16 +39,24 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
       }
 
       if (p === '/api/live/monitor/start' && req.method === 'POST') {
-        const body = await readJson(req, 64 * 1024);
-        if (body.pluginPath && !isAuthorizedVstPath(body.pluginPath, allowedVstRoots())) {
+        const body = await readJson(req, 16 * 1024 * 1024);
+        const roots = allowedVstRoots();
+        if (body.pluginPath && !isAuthorizedVstPath(body.pluginPath, roots)) {
           return sendJson(res, 403, { ok: false, message: 'Ruta de plugin .vst3 no autorizada.' });
+        }
+        if (Array.isArray(body.inserts)) {
+          for (const ins of body.inserts) {
+            if (ins?.pluginPath && !isAuthorizedVstPath(ins.pluginPath, roots)) {
+              return sendJson(res, 403, { ok: false, message: `Ruta de plugin .vst3 no autorizada: ${ins.pluginPath}` });
+            }
+          }
         }
         const result = await engine.startMonitorSession(body);
         return sendJson(res, 200, result);
       }
 
       if (p === '/api/live/monitor/params' && req.method === 'POST') {
-        const body = await readJson(req, 64 * 1024);
+        const body = await readJson(req, 16 * 1024 * 1024);
         return sendJson(res, 200, engine.updateMonitorParams(body.trackId, body));
       }
 
@@ -93,7 +101,7 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots } = {}) {
       }
 
       if (p === '/api/live/midi/route' && req.method === 'POST') {
-        const body = await readJson(req, 64 * 1024);
+        const body = await readJson(req, 16 * 1024 * 1024);
         if (body.vstiPluginPath && !isAuthorizedVstPath(body.vstiPluginPath, allowedVstRoots())) {
           return sendJson(res, 403, { ok: false, message: 'Ruta de instrumento .vst3 no autorizada.' });
         }

@@ -107,9 +107,11 @@ export function attachSignalLiveWebSocket(server, { signalLive, port } = {}) {
       const client = { socket, closed: false, inFlightMonitor: false };
       clients.add(client);
 
-      // Register as realtime PCM output sink (starts monotonic hrtime engine automatically)
+      // Register as realtime PCM output sink (starts monotonic hrtime engine automatically when WebAudio active)
       const unsubscribe = liveEngine.addOutputSink((pcmBuf, meta) => {
         if (client.closed || socket.destroyed) return;
+        // BUG-015: When native ASIO/WASAPI duplex owns physical output, do not push duplicate PCM to WebAudio Worklet
+        if (liveEngine.isNativeOutputActive?.()) return;
         // S03: Explicit backpressure drop accounting (never silently drop PCM frames!)
         if (socket.writableLength > 65536) {
           liveEngine.recordWsDrop?.(1);
