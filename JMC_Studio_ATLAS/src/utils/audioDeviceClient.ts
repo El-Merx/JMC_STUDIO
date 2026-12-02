@@ -18,6 +18,13 @@ export interface AtlasAudioDeviceStatus {
     | 'storage_error'
     | 'disconnected';
   nativeActive: boolean;
+  owner?: 'unified' | 'legacy' | 'webaudio' | 'none';
+  ownerPid?: number | null;
+  sessionEpoch?: number;
+  processReady?: boolean;
+  driverOpened?: boolean;
+  callbackRunning?: boolean;
+  graphReady?: boolean;
   pcmBridgeConnected: boolean;
   fallbackActive: boolean;
   recordingActive?: boolean;
@@ -94,6 +101,7 @@ export interface AtlasAudioDeviceStatus {
 
 export interface NativeMonitorSlotConfig {
   slot: number;
+  trackId?: number;
   enabled: boolean;
   stereo: boolean;
   monoSum?: boolean;

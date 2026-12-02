@@ -787,6 +787,7 @@ export default function App() {
       }
       nativeSlots.push({
         slot: idx,
+        trackId: t.id,
         enabled: !t.mix.muted,
         stereo,
         monoSum,

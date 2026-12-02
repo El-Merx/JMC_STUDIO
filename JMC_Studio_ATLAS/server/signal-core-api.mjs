@@ -107,6 +107,9 @@ export function signalCoreApi({ deviceManager = null } = {}) {
             return sendJson(res, 409, { ok: false, message: dRec.error || 'No se pudo iniciar grabación en la sesión dúplex activa.' });
           }
           sess.viaDuplex = true;
+          sess.owner = dRec.owner || 'legacy';
+          sess.ownerPid = dRec.ownerPid || 0;
+          sess.sessionEpoch = dRec.sessionEpoch || 0;
           sess.backend = dRec.backend || backend;
           sess.sampleRate = dRec.sampleRate || sampleRate;
           sess.arm = dRec.arm || arm;
@@ -117,6 +120,9 @@ export function signalCoreApi({ deviceManager = null } = {}) {
             sessionId: id,
             state: 'recording',
             viaDuplex: true,
+            owner: sess.owner,
+            ownerPid: sess.ownerPid,
+            sessionEpoch: sess.sessionEpoch,
             backend: sess.backend,
             sampleRate: sess.sampleRate,
             effectiveBuffer: dRec.effectiveBuffer,

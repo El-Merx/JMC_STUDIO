@@ -181,6 +181,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
     binaryPath,
     isAvailable: () => fs.existsSync(binaryPath),
     isRunning: () => Boolean(running && proc && proc.exitCode === null),
+    getPid: () => (proc && proc.exitCode === null ? proc.pid : 0),
     start,
     stop,
     sendCommand,

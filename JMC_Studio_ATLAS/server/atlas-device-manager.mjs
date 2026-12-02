@@ -471,15 +471,128 @@ export function createAtlasDeviceManager(opts = {}) {
     };
   }
 
+  // ATLAS 4.1 P0: Single authoritative DeviceSession state shared across status, monitor, REC, VST3, MIDI & diagnostics
+  const deviceSession = {
+    owner: 'none', // 'none' | 'unified' | 'legacy' | 'webaudio'
+    ownerPid: 0,
+    sessionEpoch: 0,
+    processReady: false,
+    driverOpened: false,
+    callbackRunning: false,
+    graphReady: false,
+    recording: false,
+  };
+  let unifiedRecTrackMap = new Map(); // trackId -> { ch, slot, prevMonitorEnabled }
+
+  function syncUnifiedTelemetryIntoSession() {
+    if (deviceSession.owner !== 'unified') return null;
+    const running = unifiedBridge.isRunning();
+    deviceSession.processReady = running;
+    deviceSession.ownerPid = running ? unifiedBridge.getPid() : 0;
+    if (!running) {
+      deviceSession.driverOpened = false;
+      deviceSession.callbackRunning = false;
+      deviceSession.graphReady = false;
+      deviceSession.recording = false;
+      return null;
+    }
+    const u = unifiedBridge.getLatestTelemetry();
+    if (u) {
+      deviceSession.callbackRunning = Number(u.callbacksProcessed || 0) > 0 && !u.disconnected;
+      deviceSession.recording = Boolean(u.recording);
+      if (u.disconnected) {
+        deviceSession.driverOpened = false;
+      }
+    }
+    return u;
+  }
+
   function getStatus() {
     const latency = computeLatencyMetrics();
+    if (deviceSession.owner === 'unified') {
+      const u = syncUnifiedTelemetryIntoSession();
+      const driverOpen = Boolean(deviceSession.processReady && deviceSession.driverOpened && !u?.disconnected);
+      const effectiveState = u?.disconnected
+        ? 'disconnected'
+        : deviceSession.recording
+        ? 'recording'
+        : driverOpen
+        ? 'active'
+        : state;
+      const mergedActive = {
+        ...activeInfo,
+        running: driverOpen,
+        recording: deviceSession.recording,
+        backend: u?.effectiveBackend || activeInfo.backend,
+        openedDevice: u?.driverName || activeInfo.openedDevice,
+        effectiveSampleRate: u?.sampleRate || activeInfo.effectiveSampleRate,
+        effectiveBuffer: u?.blockSize || activeInfo.effectiveBuffer,
+        inputChannels: u?.inputChannels ?? activeInfo.inputChannels,
+        outputChannels: u?.outputChannels ?? activeInfo.outputChannels,
+        inputLatencyFrames: u?.inputLatencySamples ?? activeInfo.inputLatencyFrames,
+        outputLatencyFrames: u?.outputLatencySamples ?? activeInfo.outputLatencyFrames,
+        disconnected: Boolean(u?.disconnected),
+        callbackCount: u?.callbacksProcessed || 0,
+        xruns: u?.xruns || 0,
+        overruns: u?.overruns || 0,
+        masterPeakL: u?.masterPeakL || 0,
+        masterPeakR: u?.masterPeakR || 0,
+        absSamplePos: u?.absSamplePos ?? activeInfo.absSamplePos ?? 0,
+        loopback: u?.loopback || activeInfo.loopback,
+        pcmPort: 0,
+      };
+      return {
+        ok: true,
+        state: effectiveState,
+        owner: 'unified',
+        ownerPid: deviceSession.ownerPid,
+        sessionEpoch: deviceSession.sessionEpoch,
+        processReady: deviceSession.processReady,
+        driverOpened: driverOpen,
+        callbackRunning: deviceSession.callbackRunning,
+        graphReady: deviceSession.graphReady,
+        recording: deviceSession.recording,
+        nativeActive: driverOpen,
+        pcmBridgeConnected: false,
+        fallbackActive: false,
+        clockTicksReceived,
+        micTapFramesReceived,
+        sessionId: deviceSession.sessionEpoch,
+        clockEpoch: u?.clockEpoch ?? deviceSession.sessionEpoch,
+        absSamplePos: mergedActive.absSamplePos,
+        lastError,
+        requested: { ...persistedConfig },
+        active: mergedActive,
+        unifiedEngine: { running: deviceSession.processReady, telemetry: u },
+        latency,
+        monitorSlots: [...monitorSlots.entries()].map(([slot, cfg]) => ({ slot, ...cfg })),
+        inputTap: { ...inputTapConfig },
+        inputTaps: [...inputTapsList],
+        master: { ...masterConfig },
+        configFile,
+      };
+    }
+
     const nativeActive = Boolean(
       proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
       (state === 'active' || state === 'recording')
     );
+    deviceSession.processReady = Boolean(proc && proc.exitCode === null);
+    deviceSession.driverOpened = nativeActive;
+    deviceSession.ownerPid = nativeActive && proc ? proc.pid : 0;
+    deviceSession.callbackRunning = nativeActive && Number(activeInfo.callbackCount || 0) > 0;
+    deviceSession.recording = Boolean(nativeActive && activeInfo.recording);
     return {
       ok: true,
       state,
+      owner: nativeActive ? 'legacy' : (state === 'webaudio_active' ? 'webaudio' : 'none'),
+      ownerPid: deviceSession.ownerPid,
+      sessionEpoch: deviceSession.sessionEpoch,
+      processReady: deviceSession.processReady,
+      driverOpened: deviceSession.driverOpened,
+      callbackRunning: deviceSession.callbackRunning,
+      graphReady: nativeActive,
+      recording: deviceSession.recording,
       nativeActive,
       pcmBridgeConnected: nativeActive && pcmBridgeConnected,
       fallbackActive: state === 'webaudio_active',
@@ -517,6 +630,16 @@ export function createAtlasDeviceManager(opts = {}) {
       micTapFramesReceived = 0;
 
       if (nextCfg.backend === 'webaudio') {
+        liveEngineRef?.setUnifiedEngineActive?.(false);
+        if (unifiedBridge.isRunning()) {
+          await unifiedBridge.closeDevice().catch(() => {});
+        }
+        deviceSession.owner = 'webaudio';
+        deviceSession.ownerPid = 0;
+        deviceSession.driverOpened = false;
+        deviceSession.callbackRunning = false;
+        deviceSession.graphReady = false;
+        deviceSession.recording = false;
         transitionState('webaudio_active', null);
         activeInfo = {
           ...activeInfo,
@@ -548,6 +671,117 @@ export function createAtlasDeviceManager(opts = {}) {
         }
         return { ok: true, status: getStatus() };
       }
+
+      // ATLAS 4.1 P0: Route physical backends (and explicit engine='unified' synthetic) through single unified owner
+      const reqBackend = String(nextCfg.backend || '').toLowerCase();
+      const wantsUnified =
+        input.engine !== 'legacy' &&
+        unifiedBridge.isAvailable() &&
+        (reqBackend === 'asio' ||
+          reqBackend === 'wasapi-exclusive' ||
+          reqBackend === 'wasapi-shared' ||
+          (reqBackend === 'synthetic' && input.engine === 'unified'));
+
+      if (wantsUnified) {
+        transitionState('opening', null);
+        try {
+          if (!unifiedBridge.isRunning()) {
+            await unifiedBridge.start();
+          }
+          const openRes = await unifiedBridge.openDevice({
+            backend: reqBackend,
+            inputDeviceId: nextCfg.deviceId || input.inputDeviceId || '',
+            outputDeviceId: nextCfg.outputDeviceId || '',
+            sampleRate: nextCfg.sampleRate,
+            blockSize: nextCfg.bufferSize,
+            outPairL: nextCfg.mainOutputPairLeft,
+            outPairR: nextCfg.mainOutputPairRight,
+          });
+          if (!openRes?.ok) {
+            deviceSession.owner = 'none';
+            deviceSession.driverOpened = false;
+            deviceSession.graphReady = false;
+            liveEngineRef?.setUnifiedEngineActive?.(false);
+            transitionState('driver_error', openRes?.error || `Error abriendo ${reqBackend}`);
+            return { ok: false, unified: true, error: openRes?.error || `No se pudo abrir ${reqBackend}`, status: getStatus() };
+          }
+          deviceSession.owner = 'unified';
+          deviceSession.ownerPid = unifiedBridge.getPid();
+          deviceSession.sessionEpoch += 1;
+          deviceSession.processReady = true;
+          deviceSession.driverOpened = true;
+          deviceSession.graphReady = true;
+          deviceSession.recording = false;
+
+          activeInfo = {
+            ...activeInfo,
+            running: true,
+            recording: false,
+            backend: openRes.backend || reqBackend,
+            requestedDevice: nextCfg.deviceId || 'default',
+            openedDevice: openRes.driverName || nextCfg.deviceId || reqBackend,
+            openedOutputDevice: openRes.driverName || nextCfg.outputDeviceId || reqBackend,
+            requestedSampleRate: nextCfg.sampleRate,
+            effectiveSampleRate: Number(openRes.sampleRate) || nextCfg.sampleRate,
+            requestedBuffer: nextCfg.bufferSize,
+            effectiveBuffer: Number(openRes.blockSize) || nextCfg.bufferSize,
+            inputChannels: Number(openRes.inputChannels) || 2,
+            outputChannels: Number(openRes.outputChannels) || 2,
+            inputLatencyFrames: Number(openRes.inputLatencySamples) || 0,
+            outputLatencyFrames: Number(openRes.outputLatencySamples) || 0,
+            discrepancyReason: openRes.discrepancyReason || '',
+            disconnected: false,
+          };
+
+          // Hydrate master & monitor slots into unified engine BEFORE enabling unified output authority
+          await unifiedBridge.setMaster(masterConfig.gain, masterConfig.muted).catch(() => {});
+          for (const [slot, cfg] of monitorSlots.entries()) {
+            const trackId = Number.isInteger(cfg.trackId) && cfg.trackId > 0 ? cfg.trackId : (slot + 1);
+            await unifiedBridge.configureTrack({
+              trackId,
+              kind: 'audio',
+              inputEnabled: Boolean(cfg.enabled),
+              stereo: Boolean(cfg.stereo),
+              chL: cfg.inputChL,
+              chR: cfg.inputChR,
+              monitorEnabled: Boolean(cfg.enabled && !cfg.muted),
+              recArmed: Boolean(cfg.recArmed),
+              muted: Boolean(cfg.muted),
+              solo: Boolean(cfg.solo),
+              gain: cfg.gain,
+              pan: cfg.pan,
+            }).catch(() => {});
+          }
+
+          liveEngineRef?.setUnifiedEngineActive?.(true);
+          transitionState('active', null);
+          logEvent('configured_unified', {
+            backend: activeInfo.backend,
+            openedDevice: activeInfo.openedDevice,
+            ownerPid: deviceSession.ownerPid,
+            sessionEpoch: deviceSession.sessionEpoch,
+            effectiveSampleRate: activeInfo.effectiveSampleRate,
+            effectiveBuffer: activeInfo.effectiveBuffer,
+          });
+          return { ok: true, unified: true, device: openRes, status: getStatus() };
+        } catch (err) {
+          deviceSession.owner = 'none';
+          deviceSession.driverOpened = false;
+          deviceSession.graphReady = false;
+          liveEngineRef?.setUnifiedEngineActive?.(false);
+          const msg = err instanceof Error ? err.message : String(err);
+          transitionState('driver_error', msg);
+          return { ok: false, unified: true, error: msg, status: getStatus() };
+        }
+      }
+
+      // Legacy duplex fallback (only for explicit legacy/synthetic tests)
+      liveEngineRef?.setUnifiedEngineActive?.(false);
+      if (unifiedBridge.isRunning()) {
+        await unifiedBridge.closeDevice().catch(() => {});
+      }
+      deviceSession.owner = 'legacy';
+      deviceSession.sessionEpoch += 1;
 
       const bin = signalEnginePath();
       if (!bin) {
@@ -694,10 +928,93 @@ export function createAtlasDeviceManager(opts = {}) {
   }
 
   /**
-   * BUG-008: Single-owner duplex recording inside the ALREADY OPEN ASIO/WASAPI session!
-   * Never spawns a second process, never reopens ASIO, never interrupts live monitoring.
+   * ATLAS 4.1 P0 / BUG-008: Single-owner recording inside the ALREADY OPEN session (unified OR legacy)!
+   * Never spawns a second process, never reopens ASIO, never changes PID/epoch, never drops live monitoring.
    */
   async function startDuplexRecording({ arm = [0], outDir, prefix = 'take', format = 'float32' } = {}) {
+    if (deviceSession.owner === 'unified') {
+      syncUnifiedTelemetryIntoSession();
+      if (!deviceSession.processReady || !deviceSession.driverOpened) {
+        return { ok: false, error: 'El dispositivo nativo de audio no está activo. Ábrelo antes de grabar.' };
+      }
+      if (deviceSession.recording) {
+        return { ok: false, error: 'Ya existe una grabación activa en el motor unificado.' };
+      }
+      const maxIn = Math.max(1, Number(activeInfo.inputChannels) || 32);
+      const cleanArm = (Array.isArray(arm) ? arm : [0])
+        .map(Number)
+        .filter((c) => Number.isInteger(c) && c >= 0 && c < maxIn);
+      if (cleanArm.length === 0) {
+        return { ok: false, error: 'Ningún canal físico válido armado para grabación.' };
+      }
+      try {
+        unifiedRecTrackMap = new Map();
+        for (let i = 0; i < cleanArm.length; i++) {
+          const ch = cleanArm[i];
+          // Reuse existing monitor slot matching this physical input if present, else assign deterministic trackId
+          let existingSlot = null;
+          for (const [slotIdx, cfg] of monitorSlots.entries()) {
+            if (cfg.inputChL === ch) {
+              existingSlot = { slotIdx, cfg };
+              break;
+            }
+          }
+          const trackId = existingSlot
+            ? (Number.isInteger(existingSlot.cfg.trackId) && existingSlot.cfg.trackId > 0 ? existingSlot.cfg.trackId : (existingSlot.slotIdx + 1))
+            : (1000 + ch);
+          const monOn = existingSlot ? Boolean(existingSlot.cfg.enabled && !existingSlot.cfg.muted) : false;
+          unifiedRecTrackMap.set(trackId, { ch, trackId, existingSlot });
+          await unifiedBridge.configureTrack({
+            trackId,
+            kind: 'audio',
+            inputEnabled: true,
+            stereo: existingSlot ? Boolean(existingSlot.cfg.stereo) : false,
+            chL: ch,
+            chR: existingSlot ? existingSlot.cfg.inputChR : ch,
+            monitorEnabled: monOn,
+            recArmed: true,
+            muted: existingSlot ? Boolean(existingSlot.cfg.muted) : false,
+            solo: existingSlot ? Boolean(existingSlot.cfg.solo) : false,
+            gain: existingSlot ? existingSlot.cfg.gain : 1.0,
+            pan: existingSlot ? existingSlot.cfg.pan : 0.0,
+          });
+        }
+        const tele = unifiedBridge.getLatestTelemetry();
+        const targetSamplePos = Number(tele?.absSamplePos || 0);
+        const recAck = await unifiedBridge.startRecordingAt(targetSamplePos, String(outDir));
+        if (!recAck?.ok) {
+          return { ok: false, error: recAck?.error || 'Error iniciando grabación en motor unificado.' };
+        }
+        deviceSession.recording = true;
+        activeInfo.recording = true;
+        transitionState('recording', null);
+        logEvent('unified_record_started', {
+          ownerPid: deviceSession.ownerPid,
+          sessionEpoch: deviceSession.sessionEpoch,
+          arm: cleanArm,
+          targetSamplePos,
+          sampleRate: activeInfo.effectiveSampleRate,
+          buffer: activeInfo.effectiveBuffer,
+        });
+        return {
+          ok: true,
+          owner: 'unified',
+          ownerPid: deviceSession.ownerPid,
+          sessionEpoch: deviceSession.sessionEpoch,
+          backend: activeInfo.backend,
+          sampleRate: activeInfo.effectiveSampleRate,
+          effectiveBuffer: activeInfo.effectiveBuffer,
+          arm: cleanArm,
+          format: format === 'pcm24' ? 'pcm24' : 'float32',
+          sessionId: deviceSession.sessionEpoch,
+          clockEpoch: tele?.clockEpoch ?? deviceSession.sessionEpoch,
+          armSamplePos: targetSamplePos,
+        };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+
     if (!proc || proc.exitCode !== null || !activeInfo.running || activeInfo.disconnected) {
       return { ok: false, error: 'El dispositivo nativo de audio no está activo. Ábrelo antes de grabar.' };
     }
@@ -730,6 +1047,9 @@ export function createAtlasDeviceManager(opts = {}) {
       logEvent('duplex_record_started', { arm: cleanArm, format, sampleRate: activeInfo.effectiveSampleRate, buffer: activeInfo.effectiveBuffer });
       return {
         ok: true,
+        owner: 'legacy',
+        ownerPid: proc ? proc.pid : 0,
+        sessionEpoch: deviceSession.sessionEpoch,
         backend: activeInfo.backend,
         sampleRate: activeInfo.effectiveSampleRate,
         effectiveBuffer: activeInfo.effectiveBuffer,
@@ -745,6 +1065,85 @@ export function createAtlasDeviceManager(opts = {}) {
   }
 
   async function stopDuplexRecording() {
+    if (deviceSession.owner === 'unified') {
+      if (!unifiedBridge.isRunning()) {
+        deviceSession.recording = false;
+        activeInfo.recording = false;
+        return { ok: false, error: 'Motor unificado no está en ejecución.' };
+      }
+      try {
+        const stopAck = await unifiedBridge.stopRecording();
+        deviceSession.recording = false;
+        activeInfo.recording = false;
+        // Disarm temporary recording tracks without altering user MON state
+        for (const [trackId, meta] of unifiedRecTrackMap.entries()) {
+          if (meta.existingSlot) {
+            const c = meta.existingSlot.cfg;
+            await unifiedBridge.configureTrack({
+              trackId,
+              kind: 'audio',
+              inputEnabled: Boolean(c.enabled),
+              stereo: Boolean(c.stereo),
+              chL: c.inputChL,
+              chR: c.inputChR,
+              monitorEnabled: Boolean(c.enabled && !c.muted),
+              recArmed: false,
+              muted: Boolean(c.muted),
+              solo: Boolean(c.solo),
+              gain: c.gain,
+              pan: c.pan,
+            }).catch(() => {});
+          } else {
+            await unifiedBridge.removeTrack(trackId).catch(() => {});
+          }
+        }
+        const files = (Array.isArray(stopAck?.files) ? stopAck.files : []).map((f) => {
+          const meta = unifiedRecTrackMap.get(Number(f.trackId));
+          const ch = meta ? meta.ch : Math.max(0, Number(f.trackId) >= 1000 ? Number(f.trackId) - 1000 : Number(f.trackId) - 1);
+          return {
+            channel: ch,
+            trackId: Number(f.trackId),
+            path: f.filePath,
+            frames: Number(f.framesWritten || 0),
+            framesTrimmed: Number(f.framesTrimmed || 0),
+            overruns: Number(f.overruns || 0),
+          };
+        });
+        unifiedRecTrackMap.clear();
+        if (deviceSession.driverOpened && !activeInfo.disconnected) {
+          transitionState('active', null);
+        }
+        const writtenFrames = files.length > 0 ? Math.min(...files.map((f) => f.frames)) : 0;
+        const overrunFrames = files.reduce((s, f) => s + f.overruns, 0);
+        logEvent('unified_record_stopped', {
+          ownerPid: deviceSession.ownerPid,
+          sessionEpoch: deviceSession.sessionEpoch,
+          files: files.length,
+          writtenFrames,
+          overrunFrames,
+        });
+        return {
+          ok: Boolean(stopAck?.ok),
+          event: 'record_done',
+          owner: 'unified',
+          ownerPid: deviceSession.ownerPid,
+          sessionEpoch: deviceSession.sessionEpoch,
+          backend: activeInfo.backend,
+          sampleRate: activeInfo.effectiveSampleRate,
+          capturedFrames: writtenFrames,
+          writtenFrames,
+          overrunFrames,
+          storageError: false,
+          files,
+          midiEvents: stopAck?.midiEvents || [],
+        };
+      } catch (e) {
+        deviceSession.recording = false;
+        activeInfo.recording = false;
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    }
+
     if (!proc || proc.exitCode !== null) {
       activeInfo.recording = false;
       return { ok: false, error: 'Motor dúplex no está en ejecución.' };
@@ -775,6 +1174,7 @@ export function createAtlasDeviceManager(opts = {}) {
   function setMonitorChannel(cfg = {}) {
     const slot = Math.max(0, Math.min(15, Math.round(Number(cfg.slot ?? 0))));
     const prev = monitorSlots.get(slot) || {
+      trackId: slot + 1,
       enabled: false,
       stereo: false,
       monoSum: false,
@@ -785,6 +1185,7 @@ export function createAtlasDeviceManager(opts = {}) {
       pan: 0.0,
       muted: false,
       solo: false,
+      recArmed: false,
       extFxBypass: false,
       eqLow: 0,
       eqMid: 0,
@@ -793,6 +1194,7 @@ export function createAtlasDeviceManager(opts = {}) {
       reverb: 0,
     };
     const next = { ...prev };
+    if (cfg.trackId != null && Number.isInteger(Number(cfg.trackId)) && Number(cfg.trackId) > 0) next.trackId = Number(cfg.trackId);
     if (typeof cfg.enabled === 'boolean') next.enabled = cfg.enabled;
     if (typeof cfg.stereo === 'boolean') next.stereo = cfg.stereo;
     if (typeof cfg.monoSum === 'boolean') next.monoSum = cfg.monoSum;
@@ -803,6 +1205,7 @@ export function createAtlasDeviceManager(opts = {}) {
     if (cfg.pan != null && Number.isFinite(Number(cfg.pan))) next.pan = Math.max(-1, Math.min(1, Number(cfg.pan)));
     if (typeof cfg.muted === 'boolean') next.muted = cfg.muted;
     if (typeof cfg.solo === 'boolean') next.solo = cfg.solo;
+    if (typeof cfg.recArmed === 'boolean') next.recArmed = cfg.recArmed;
     if (typeof cfg.extFxBypass === 'boolean') next.extFxBypass = cfg.extFxBypass;
     if (cfg.eqLow != null && Number.isFinite(Number(cfg.eqLow))) next.eqLow = Math.max(-18, Math.min(18, Number(cfg.eqLow)));
     if (cfg.eqMid != null && Number.isFinite(Number(cfg.eqMid))) next.eqMid = Math.max(-18, Math.min(18, Number(cfg.eqMid)));
@@ -810,8 +1213,28 @@ export function createAtlasDeviceManager(opts = {}) {
     if (typeof cfg.comp === 'boolean') next.comp = cfg.comp;
     if (cfg.reverb != null && Number.isFinite(Number(cfg.reverb))) next.reverb = Math.max(0, Math.min(1, Number(cfg.reverb)));
     monitorSlots.set(slot, next);
+
+    if (deviceSession.owner === 'unified' && deviceSession.driverOpened && unifiedBridge.isRunning()) {
+      const trackId = Number.isInteger(next.trackId) && next.trackId > 0 ? next.trackId : (slot + 1);
+      void unifiedBridge.configureTrack({
+        trackId,
+        kind: 'audio',
+        inputEnabled: Boolean(next.enabled),
+        stereo: Boolean(next.stereo),
+        chL: next.inputChL,
+        chR: next.inputChR,
+        monitorEnabled: Boolean(next.enabled && !next.muted),
+        recArmed: Boolean(next.recArmed),
+        muted: Boolean(next.muted),
+        solo: Boolean(next.solo),
+        gain: next.gain,
+        pan: next.pan,
+      }).catch(() => {});
+      return { ok: true, slot, trackId, owner: 'unified', appliedToNative: true, config: next };
+    }
+
     const sent = sendCommand({ cmd: 'set_monitor', slot, ...next });
-    return { ok: true, slot, appliedToNative: sent, config: next };
+    return { ok: true, slot, owner: 'legacy', appliedToNative: sent, config: next };
   }
 
   /**
@@ -878,18 +1301,54 @@ export function createAtlasDeviceManager(opts = {}) {
     if (typeof cfg.muted === 'boolean') masterConfig.muted = cfg.muted;
     if (cfg.outPairL != null) masterConfig.outPairL = Math.max(0, Math.round(Number(cfg.outPairL)));
     if (cfg.outPairR != null) masterConfig.outPairR = Math.max(0, Math.round(Number(cfg.outPairR)));
+    if (deviceSession.owner === 'unified' && deviceSession.driverOpened && unifiedBridge.isRunning()) {
+      void unifiedBridge.setMaster(masterConfig.gain, masterConfig.muted).catch(() => {});
+      return { ok: true, owner: 'unified', appliedToNative: true, master: { ...masterConfig } };
+    }
     const sent = sendCommand({ cmd: 'set_master', ...masterConfig });
-    return { ok: true, appliedToNative: sent, master: { ...masterConfig } };
+    return { ok: true, owner: 'legacy', appliedToNative: sent, master: { ...masterConfig } };
   }
 
   async function runLoopbackCalibration({ inputCh = 0, timeoutMs = 2500 } = {}) {
+    const ch = Math.max(0, Math.round(Number(inputCh) || 0));
+    if (deviceSession.owner === 'unified' && deviceSession.driverOpened && unifiedBridge.isRunning()) {
+      activeInfo.loopback = { running: true, completed: false, measuredSamples: -1, measuredMs: -1, measuredPeak: 0 };
+      await unifiedBridge.loopbackPulse(ch);
+      const deadline = Date.now() + Math.max(500, Math.min(5000, Number(timeoutMs) || 2500));
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        const tele = await unifiedBridge.getStatus().catch(() => unifiedBridge.getLatestTelemetry());
+        const lb = tele?.loopback;
+        if (lb?.completed) {
+          const sr = Math.max(8000, Number(tele?.sampleRate || activeInfo.effectiveSampleRate) || 48000);
+          const samples = Number(lb.measuredSamples);
+          const measuredMs = samples >= 0 ? Number(((samples * 1000) / sr).toFixed(2)) : null;
+          activeInfo.loopback = lb;
+          logEvent('loopback_calibrated', { owner: 'unified', inputCh: ch, samples, measuredMs, peak: lb.measuredPeak });
+          return {
+            ok: samples >= 0,
+            owner: 'unified',
+            completed: true,
+            inputCh: ch,
+            measuredSamples: samples,
+            measuredMs,
+            measuredPeak: lb.measuredPeak,
+            sampleRate: sr,
+            message: samples >= 0
+              ? `Latencia real medida por loopback: ${measuredMs} ms (${samples} muestras @ ${sr} Hz)`
+              : 'No se detectó el impulso de retorno. Conecta físicamente Out 1 -> In 1 con un cable TRS/TS y sube la ganancia.',
+          };
+        }
+      }
+      return { ok: false, completed: false, error: 'Tiempo agotado esperando calibración loopback.' };
+    }
+
     if (!proc || proc.exitCode !== null || !activeInfo.running) {
       return {
         ok: false,
         error: 'El motor full-duplex nativo (ASIO/WASAPI) no está activo. Abre un dispositivo nativo primero.',
       };
     }
-    const ch = Math.max(0, Math.round(Number(inputCh) || 0));
     activeInfo.loopback = { running: true, completed: false, measuredSamples: -1, measuredMs: -1, measuredPeak: 0 };
     sendCommand({ cmd: 'loopback_pulse', inputCh: ch });
     const deadline = Date.now() + Math.max(500, Math.min(5000, Number(timeoutMs) || 2500));
@@ -926,7 +1385,7 @@ export function createAtlasDeviceManager(opts = {}) {
     return {
       generatedAt: new Date().toISOString(),
       app: 'JMC Studio ATLAS — Unified Core',
-      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.0.0'; } })(),
+      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.0'; } })(),
       commit: process.env.JMC_BUILD_COMMIT || 'unverified',
       host: {
         platform: process.platform,
@@ -949,61 +1408,11 @@ export function createAtlasDeviceManager(opts = {}) {
     try {
       const p = url.pathname;
       if (p === '/api/audio/device/status' && req.method === 'GET') {
-        if (proc && proc.exitCode === null) sendCommand({ cmd: 'status' });
-        const st = getStatus();
-        if (unifiedBridge.isRunning()) {
-          const u = unifiedBridge.getLatestTelemetry();
-          st.unifiedEngine = { running: true, telemetry: u };
-          if (u) {
-            st.nativeActive = Boolean(u.isPhysical);
-            st.active = {
-              ...st.active,
-              running: true,
-              backend: u.effectiveBackend || st.active.backend,
-              openedDevice: u.driverName || st.active.openedDevice,
-              effectiveSampleRate: u.sampleRate || st.active.effectiveSampleRate,
-              effectiveBuffer: u.blockSize || st.active.effectiveBuffer,
-              inputChannels: u.inputChannels ?? st.active.inputChannels,
-              outputChannels: u.outputChannels ?? st.active.outputChannels,
-              inputLatencyFrames: u.inputLatencySamples ?? st.active.inputLatencyFrames,
-              outputLatencyFrames: u.outputLatencySamples ?? st.active.outputLatencyFrames,
-              disconnected: Boolean(u.disconnected),
-              callbackCount: u.callbacksProcessed || 0,
-              xruns: u.xruns || 0,
-              overruns: u.overruns || 0,
-              masterPeakL: u.masterPeakL || 0,
-              masterPeakR: u.masterPeakR || 0,
-              loopback: u.loopback || st.active.loopback,
-            };
-            st.state = u.disconnected ? 'disconnected' : (u.recording ? 'recording' : 'active');
-          }
-        }
-        return sendJson(res, 200, st);
+        if (deviceSession.owner === 'legacy' && proc && proc.exitCode === null) sendCommand({ cmd: 'status' });
+        return sendJson(res, 200, getStatus());
       }
       if (p === '/api/audio/device/configure' && req.method === 'POST') {
         const body = await readJson(req);
-        const reqBackend = String(body.backend || '').toLowerCase();
-        const isUnifiedBackend = reqBackend === 'asio' || reqBackend === 'wasapi-exclusive' || reqBackend === 'wasapi-shared';
-        if (isUnifiedBackend && body.engine !== 'legacy' && unifiedBridge.isAvailable()) {
-          await stopNativeDuplex();
-          if (!unifiedBridge.isRunning()) await unifiedBridge.start();
-          const openRes = await unifiedBridge.openDevice({
-            backend: reqBackend,
-            inputDeviceId: body.deviceId || body.inputDeviceId || '',
-            outputDeviceId: body.outputDeviceId || '',
-            sampleRate: Number(body.sampleRate) || 48000,
-            blockSize: Number(body.bufferSize || body.blockSize) || 128,
-            outPairL: Number(body.mainOutputPairLeft ?? 0),
-            outPairR: Number(body.mainOutputPairRight ?? 1),
-          });
-          if (!openRes.ok) {
-            transitionState('driver_error', openRes.error || `Error abriendo ${reqBackend}`);
-            return sendJson(res, 422, { ok: false, error: openRes.error || `No se pudo abrir ${reqBackend}`, status: getStatus() });
-          }
-          liveEngineRef?.setUnifiedEngineActive?.(true);
-          transitionState('active', null);
-          return sendJson(res, 200, { ok: true, unified: true, device: openRes, status: getStatus() });
-        }
         const result = await configure(body);
         return sendJson(res, result.ok ? 200 : 422, result);
       }
@@ -1013,6 +1422,12 @@ export function createAtlasDeviceManager(opts = {}) {
           await unifiedBridge.closeDevice().catch(() => {});
         }
         await stopNativeDuplex();
+        deviceSession.owner = 'none';
+        deviceSession.ownerPid = 0;
+        deviceSession.driverOpened = false;
+        deviceSession.callbackRunning = false;
+        deviceSession.graphReady = false;
+        deviceSession.recording = false;
         transitionState('closed', null);
         return sendJson(res, 200, { ok: true, status: getStatus() });
       }
@@ -1034,9 +1449,6 @@ export function createAtlasDeviceManager(opts = {}) {
       }
       if (p === '/api/audio/device/master' && req.method === 'POST') {
         const body = await readJson(req);
-        if (unifiedBridge.isRunning()) {
-          await unifiedBridge.setMaster(Number(body.gain ?? 1.0), Boolean(body.muted)).catch(() => {});
-        }
         return sendJson(res, 200, setMaster(body));
       }
       if (p === '/api/audio/device/loopback' && req.method === 'POST') {
@@ -1048,33 +1460,41 @@ export function createAtlasDeviceManager(opts = {}) {
         if (!unifiedBridge.isAvailable()) {
           return sendJson(res, 503, { ok: false, error: 'jmc-audio-engine no disponible.' });
         }
+        // Enumerating devices starts the process if needed, NEVER marks driverOpened or silences active audio
         if (!unifiedBridge.isRunning()) await unifiedBridge.start();
         return sendJson(res, 200, await unifiedBridge.listDevices());
       }
       if (p === '/api/audio/unified/start' && req.method === 'POST') {
         const body = await readJson(req);
-        const resStart = await unifiedBridge.start();
-        let openRes = null;
         if (body.backend) {
-          openRes = await unifiedBridge.openDevice(body);
-          if (!openRes.ok) return sendJson(res, 422, openRes);
+          const cfgRes = await configure({ ...body, engine: 'unified' });
+          return sendJson(res, cfgRes.ok ? 200 : 422, cfgRes);
         }
-        liveEngineRef?.setUnifiedEngineActive?.(true);
-        return sendJson(res, 200, { ok: true, ...resStart, ...(openRes ? { device: openRes } : {}) });
+        const resStart = await unifiedBridge.start();
+        return sendJson(res, 200, { ok: true, ...resStart });
       }
       if (p === '/api/audio/unified/stop' && req.method === 'POST') {
         liveEngineRef?.setUnifiedEngineActive?.(false);
+        deviceSession.owner = 'none';
+        deviceSession.ownerPid = 0;
+        deviceSession.driverOpened = false;
+        deviceSession.callbackRunning = false;
+        deviceSession.graphReady = false;
+        deviceSession.recording = false;
         return sendJson(res, 200, await unifiedBridge.stop());
       }
       if (p === '/api/audio/unified/command' && req.method === 'POST') {
         const body = await readJson(req);
         if (!unifiedBridge.isRunning()) await unifiedBridge.start();
-        liveEngineRef?.setUnifiedEngineActive?.(true);
         return sendJson(res, 200, await unifiedBridge.sendCommand(body));
       }
       if (p === '/api/audio/unified/telemetry' && req.method === 'GET') {
         return sendJson(res, 200, {
           ok: true,
+          owner: deviceSession.owner,
+          ownerPid: deviceSession.ownerPid,
+          sessionEpoch: deviceSession.sessionEpoch,
+          driverOpened: deviceSession.driverOpened,
           running: unifiedBridge.isRunning(),
           telemetry: unifiedBridge.getLatestTelemetry(),
         });
@@ -1084,6 +1504,9 @@ export function createAtlasDeviceManager(opts = {}) {
         report.unifiedEngine = {
           available: unifiedBridge.isAvailable(),
           running: unifiedBridge.isRunning(),
+          ownerPid: deviceSession.ownerPid,
+          sessionEpoch: deviceSession.sessionEpoch,
+          driverOpened: deviceSession.driverOpened,
           telemetry: unifiedBridge.getLatestTelemetry(),
         };
         res.writeHead(200, {
@@ -1117,6 +1540,12 @@ export function createAtlasDeviceManager(opts = {}) {
     liveEngineRef?.setUnifiedEngineActive?.(false);
     await unifiedBridge.stop();
     await stopNativeDuplex();
+    deviceSession.owner = 'none';
+    deviceSession.ownerPid = 0;
+    deviceSession.driverOpened = false;
+    deviceSession.callbackRunning = false;
+    deviceSession.graphReady = false;
+    deviceSession.recording = false;
     transitionState('closed', null);
   }
 
@@ -1124,6 +1553,7 @@ export function createAtlasDeviceManager(opts = {}) {
     configure,
     close,
     getStatus,
+    getDeviceSession: () => ({ ...deviceSession }),
     getUnifiedBridge: () => unifiedBridge,
     startDuplexRecording,
     stopDuplexRecording,
@@ -1138,10 +1568,13 @@ export function createAtlasDeviceManager(opts = {}) {
     attachLiveEngine,
     handle,
     active() {
+      if (deviceSession.owner === 'unified') {
+        const u = syncUnifiedTelemetryIntoSession();
+        return Boolean(deviceSession.processReady && deviceSession.driverOpened && !u?.disconnected);
+      }
       return Boolean(
-        unifiedBridge.isRunning() ||
-        (proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
-        (state === 'active' || state === 'recording'))
+        proc && proc.exitCode === null && activeInfo.running && !activeInfo.disconnected &&
+        (state === 'active' || state === 'recording')
       );
     },
   };
