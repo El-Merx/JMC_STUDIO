@@ -217,7 +217,14 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
     setMetronome: (enabled, gain = 0.35) => sendCommand({ cmd: 'set_metronome', enabled, gain }),
     setMaster: (gain, muted = false) => sendCommand({ cmd: 'set_master', gain, muted }),
     setLatencyComp: (samples) => sendCommand({ cmd: 'set_latency_comp', samples }),
-    startRecordingAt: (targetSamplePos, outDir) => sendCommand({ cmd: 'start_recording_at', targetSamplePos, outDir }),
+    startRecordingAt: (targetSamplePos, outDir, opts = {}) =>
+      sendCommand({
+        cmd: 'start_recording_at',
+        targetSamplePos,
+        outDir,
+        ...(Number.isFinite(Number(opts?.targetDeviceSamplePos)) ? { targetDeviceSamplePos: Number(opts.targetDeviceSamplePos) } : {}),
+        ...(typeof opts?.preserveRaw === 'boolean' ? { preserveRaw: opts.preserveRaw } : {}),
+      }),
     stopRecording: () => sendCommand({ cmd: 'stop_recording' }),
     loopbackPulse: (inputCh = 0) => sendCommand({ cmd: 'loopback_pulse', inputCh }),
     renderOfflineWav: ({ outPath, startSec = 0, endSec = 1, pcm24 = false }) =>

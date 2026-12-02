@@ -981,7 +981,9 @@ export function createAtlasDeviceManager(opts = {}) {
         }
         const tele = unifiedBridge.getLatestTelemetry();
         const targetSamplePos = Number(tele?.absSamplePos || 0);
-        const recAck = await unifiedBridge.startRecordingAt(targetSamplePos, String(outDir));
+        const recAck = await unifiedBridge.startRecordingAt(targetSamplePos, String(outDir), {
+          preserveRaw: true,
+        });
         if (!recAck?.ok) {
           return { ok: false, error: recAck?.error || 'Error iniciando grabación en motor unificado.' };
         }
@@ -993,6 +995,7 @@ export function createAtlasDeviceManager(opts = {}) {
           sessionEpoch: deviceSession.sessionEpoch,
           arm: cleanArm,
           targetSamplePos,
+          nonDestructive: true,
           sampleRate: activeInfo.effectiveSampleRate,
           buffer: activeInfo.effectiveBuffer,
         });
@@ -1009,6 +1012,7 @@ export function createAtlasDeviceManager(opts = {}) {
           sessionId: deviceSession.sessionEpoch,
           clockEpoch: tele?.clockEpoch ?? deviceSession.sessionEpoch,
           armSamplePos: targetSamplePos,
+          nonDestructive: true,
         };
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -1107,6 +1111,14 @@ export function createAtlasDeviceManager(opts = {}) {
             frames: Number(f.framesWritten || 0),
             framesTrimmed: Number(f.framesTrimmed || 0),
             overruns: Number(f.overruns || 0),
+            firstDeviceSamplePos: Number(f.firstDeviceSamplePos ?? -1),
+            lastDeviceSamplePos: Number(f.lastDeviceSamplePos ?? -1),
+            projectStartSample: Number(f.projectStartSample ?? 0),
+            clockEpoch: Number(f.clockEpoch ?? deviceSession.sessionEpoch),
+            compensationOffsetSamples: Number(f.compensationOffsetSamples ?? 0),
+            sampleRate: Number(f.sampleRate || activeInfo.effectiveSampleRate || 48000),
+            channels: Number(f.channels || 1),
+            nonDestructive: Boolean(f.nonDestructive),
           };
         });
         unifiedRecTrackMap.clear();

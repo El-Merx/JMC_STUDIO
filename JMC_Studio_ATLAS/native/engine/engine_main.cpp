@@ -706,9 +706,11 @@ int main(int argc, char** argv) {
             ack(true);
         } else if (cmd == "start_recording_at") {
             int64_t targetPos = static_cast<int64_t>(jNum(msg, "targetSamplePos", 0));
+            int64_t targetDevPos = static_cast<int64_t>(jNum(msg, "targetDeviceSamplePos", -1));
+            bool preserveRaw = jBool(msg, "preserveRaw", false);
             std::string outDir = jStr(msg, "outDir", ".");
             std::string err;
-            bool ok = graph.startRecordingAt(targetPos, outDir, err);
+            bool ok = graph.startRecordingAt(targetPos, outDir, err, targetDevPos, preserveRaw);
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "stop_recording") {
             std::vector<RecordedMidiEvent> midiEvents;
@@ -721,7 +723,16 @@ int main(int argc, char** argv) {
                    << ",\"filePath\":\"" << jsonEsc(files[i].filePath) << "\""
                    << ",\"framesWritten\":" << files[i].framesWritten
                    << ",\"framesTrimmed\":" << files[i].framesTrimmed
-                   << ",\"overruns\":" << files[i].ringOverruns << "}";
+                   << ",\"overruns\":" << files[i].ringOverruns
+                   << ",\"firstDeviceSamplePos\":" << files[i].firstDeviceSamplePos
+                   << ",\"lastDeviceSamplePos\":" << files[i].lastDeviceSamplePos
+                   << ",\"projectStartSample\":" << files[i].projectStartSample
+                   << ",\"clockEpoch\":" << files[i].clockEpoch
+                   << ",\"compensationOffsetSamples\":" << files[i].compensationOffsetSamples
+                   << ",\"sampleRate\":" << files[i].sampleRate
+                   << ",\"channels\":" << files[i].channels
+                   << ",\"nonDestructive\":" << (files[i].nonDestructive ? "true" : "false")
+                   << "}";
             }
             os << "],\"midiEvents\":[";
             for (size_t i = 0; i < midiEvents.size(); ++i) {

@@ -123,7 +123,11 @@ struct TrackRecordingTarget {
     int32_t trackId = 0;
     std::string filePath;
     bool stereo = true;
-    int32_t trimSamplesRemaining = 0; // compensatedLatencySamples trimmed ONCE at start of capture
+    int32_t trimSamplesRemaining = 0; // 0 when nonDestructive == true
+    int32_t compensationOffsetSamples = 0;
+    int64_t projectStartSample = 0;
+    uint64_t clockEpoch = 1;
+    bool nonDestructive = false;
     SpscAudioRing* ring = nullptr;
     FILE* file = nullptr;
     uint64_t framesWritten = 0;
@@ -136,6 +140,14 @@ struct FinishedRecordingInfo {
     uint64_t framesWritten = 0;
     uint64_t framesTrimmed = 0;
     uint64_t ringOverruns = 0;
+    int64_t firstDeviceSamplePos = -1;
+    int64_t lastDeviceSamplePos = -1;
+    int64_t projectStartSample = 0;
+    uint64_t clockEpoch = 1;
+    int32_t compensationOffsetSamples = 0;
+    uint32_t sampleRate = 48000;
+    uint16_t channels = 2;
+    bool nonDestructive = false;
 };
 
 class AsyncMultitrackDiskWriter {
@@ -184,13 +196,19 @@ public:
                 std::fclose(t.file);
                 t.file = nullptr;
             }
-            result.push_back({
-                t.trackId,
-                t.filePath,
-                t.framesWritten,
-                t.framesTrimmed,
-                t.ring ? t.ring->overruns() : 0
-            });
+            FinishedRecordingInfo info{};
+            info.trackId = t.trackId;
+            info.filePath = t.filePath;
+            info.framesWritten = t.framesWritten;
+            info.framesTrimmed = t.framesTrimmed;
+            info.ringOverruns = t.ring ? t.ring->overruns() : 0;
+            info.projectStartSample = t.projectStartSample;
+            info.clockEpoch = t.clockEpoch;
+            info.compensationOffsetSamples = t.compensationOffsetSamples;
+            info.sampleRate = sampleRate_;
+            info.channels = static_cast<uint16_t>(t.stereo ? 2 : 1);
+            info.nonDestructive = t.nonDestructive;
+            result.push_back(std::move(info));
         }
         targets_.clear();
         return result;

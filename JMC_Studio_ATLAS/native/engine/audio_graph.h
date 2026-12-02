@@ -294,7 +294,11 @@ public:
     void setCompensatedLatencySamples(int32_t samples);
 
     // Multitrack DRY + MIDI recording
-    bool startRecordingAt(int64_t targetSamplePos, const std::string& outDir, std::string& errOut);
+    bool startRecordingAt(int64_t targetSamplePos,
+                          const std::string& outDir,
+                          std::string& errOut,
+                          int64_t targetDeviceSamplePos = -1,
+                          bool preserveRaw = false);
     std::vector<FinishedRecordingInfo> stopRecording(std::vector<RecordedMidiEvent>* outMidiEvents = nullptr);
 
     // Hardware loopback impulse calibration
@@ -373,7 +377,11 @@ private:
 
     // Recording & latency compensation
     std::atomic<bool> recording_{false};
+    std::atomic<bool> recordingScheduled_{false};
+    std::atomic<int64_t> scheduledRecDeviceSamplePos_{-1};
     std::atomic<int64_t> recStartSamplePos_{0};
+    std::atomic<int64_t> recFirstDeviceSamplePos_{-1};
+    std::atomic<int64_t> recLastDeviceSamplePos_{-1};
     std::atomic<int32_t> compensatedLatencySamples_{0};
     std::atomic<int32_t> maxGraphLatencySamples_{0};
     AsyncMultitrackDiskWriter diskWriter_;
