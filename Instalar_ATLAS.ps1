@@ -79,16 +79,33 @@ function Run-Logged([string]$exe,[string[]]$arguments,[string]$opLabel='') {
  $label=$exe+' '+($arguments -join ' ')
  Write-SetupLog ('Ejecutando: '+[IO.Path]::GetFileName($exe)+' '+($arguments -join ' '))
  $id=[guid]::NewGuid().ToString('N');$stdout=$detailLog+'.'+$id+'.stdout';$stderr=$detailLog+'.'+$id+'.stderr'
- $proc=Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
- $null=$proc.Handle
+ $psi=New-Object System.Diagnostics.ProcessStartInfo
+ $psi.FileName=$exe
+ $psi.Arguments=(($arguments | ForEach-Object { if($_ -match '\s|"'){ '"'+($_ -replace '"','\"')+'"' } else { $_ } }) -join ' ')
+ $psi.UseShellExecute=$false
+ $psi.CreateNoWindow=$true
+ $psi.RedirectStandardOutput=$true
+ $psi.RedirectStandardError=$true
+ $proc=New-Object System.Diagnostics.Process
+ $proc.StartInfo=$psi
+ [void]$proc.Start()
+ $outTask=$proc.StandardOutput.ReadToEndAsync()
+ $errTask=$proc.StandardError.ReadToEndAsync()
  while(!$proc.WaitForExit(40)){
   Pump-Ui
  }
+ $proc.WaitForExit()
  $code=$proc.ExitCode
+ $outText='';$errText=''
+ try { $outText=$outTask.GetAwaiter().GetResult() } catch {}
+ try { $errText=$errTask.GetAwaiter().GetResult() } catch {}
+ try { [IO.File]::WriteAllText($stdout,$outText,[Text.UTF8Encoding]::new($false)) } catch {}
+ try { [IO.File]::WriteAllText($stderr,$errText,[Text.UTF8Encoding]::new($false)) } catch {}
+ try { $proc.Dispose() } catch {}
  try { Add-Content -LiteralPath $detailLog -Value "EXIT: $code; stdout=$stdout; stderr=$stderr" -Encoding UTF8 } catch {}
  if($Silent){
-  try { Get-Content -LiteralPath $stdout -ErrorAction SilentlyContinue | Out-Host } catch {}
-  try { Get-Content -LiteralPath $stderr -ErrorAction SilentlyContinue | Out-Host } catch {}
+  if($outText){ try { $outText.TrimEnd() | Out-Host } catch {} }
+  if($errText){ try { $errText.TrimEnd() | Out-Host } catch {} }
  }
  if($code -ne 0){throw ('Comando fallo con codigo '+$code+': '+$label)}
 }
