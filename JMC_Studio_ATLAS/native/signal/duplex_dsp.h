@@ -170,6 +170,7 @@ struct MonitorChannelAtomic {
     std::atomic<float> eqHighDb{0.0f};
     std::atomic<bool> compEnabled{false};
     std::atomic<float> reverbSend{0.0f}; // 0..1
+    std::atomic<bool> extFxBypass{false}; // true when routed through external VST3 insert chain (prevents dry+wet double monitor)
     std::atomic<uint32_t> eqVersion{0};
     std::atomic<float> peakOut{0.0f};
 };
@@ -341,6 +342,7 @@ public:
                 for (size_t ch = 0; ch < kMaxMonitorChannels; ++ch) {
                     const auto& c = channels_[ch];
                     if (!c.enabled.load(std::memory_order_relaxed)) continue;
+                    if (c.extFxBypass.load(std::memory_order_relaxed)) continue;
                     // STRICT Section 7/10 contract: Mute ALWAYS silences channel including monitoring!
                     const bool muted = c.muted.load(std::memory_order_relaxed);
                     const bool solo = c.solo.load(std::memory_order_relaxed);

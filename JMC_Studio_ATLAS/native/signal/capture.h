@@ -82,6 +82,11 @@ public:
     std::atomic<uint64_t> underruns{0};
     std::atomic<uint64_t> overruns{0};
     std::atomic<bool> disconnected{false};
+    std::atomic<bool> resetRequested{false};
+    std::atomic<bool> bufferSizeChanged{false};
+    std::atomic<bool> resyncRequested{false};
+    std::atomic<bool> latenciesChanged{false};
+    std::atomic<int32_t> lastAsioSelector{0};
 };
 
 #if defined(_WIN32)

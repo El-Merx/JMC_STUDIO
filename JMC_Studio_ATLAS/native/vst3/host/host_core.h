@@ -3,6 +3,7 @@
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -436,6 +437,7 @@ public:
             FUnknownPrivate::iidEqual(_iid, IMidiMapping::iid) ||
             FUnknownPrivate::iidEqual(_iid, IUnitInfo::iid) ||
             FUnknownPrivate::iidEqual(_iid, IPlugView::iid) ||
+            FUnknownPrivate::iidEqual(_iid, IPlugViewContentScaleSupport::iid) ||
             FUnknownPrivate::iidEqual(_iid, IMessage::iid) ||
             FUnknownPrivate::iidEqual(_iid, IAttributeList::iid) ||
             FUnknownPrivate::iidEqual(_iid, IHostApplication::iid) ||
@@ -1119,11 +1121,29 @@ private:
             return false;
         }
 
-        // U01: Copy/sum only explicitly enabled active output buses (default bus 0 main stereo; prevents double-summing aux)
+        // U01/BUG-014: Measure per-bus output peaks; copy/sum explicitly enabled active output buses
+        // (default bus 0 main stereo prevents double-summing; if main bus 0 is strictly 0.0 while active aux buses carry signal,
+        // rescue those active aux buses so multi-out kits never render silent).
         std::memset(outL, 0, nf * sizeof(float));
         std::memset(outR, 0, nf * sizeof(float));
+        uint32_t nonZeroBusMask = 0;
+        for (size_t b = 0; b < outScratch_.size() && b < 32; ++b) {
+            if (b >= activeOut_.size() || !activeOut_[b] || outScratch_[b].empty()) continue;
+            const float* srcL = outScratch_[b][0].data();
+            const float* srcR = outScratch_[b].size() >= 2 ? outScratch_[b][1].data() : srcL;
+            float bpk = 0.0f;
+            for (size_t i = 0; i < nf; ++i) {
+                float a = std::max(std::fabs(srcL[i]), std::fabs(srcR[i]));
+                if (a > bpk) bpk = a;
+            }
+            if (bpk > 1e-7f) nonZeroBusMask |= (1u << b);
+        }
+
+        uint32_t mask = outputBusMask_ ? outputBusMask_ : 1u;
+        if (mask == 1u && (nonZeroBusMask & 1u) == 0u && nonZeroBusMask != 0u) {
+            mask = nonZeroBusMask;
+        }
         bool copiedFirst = false;
-        const uint32_t mask = outputBusMask_ ? outputBusMask_ : 1u;
         for (size_t b = 0; b < outScratch_.size() && b < 32; ++b) {
             if ((mask & (1u << b)) == 0) continue;
             if (b >= activeOut_.size() || !activeOut_[b] || outScratch_[b].empty()) continue;

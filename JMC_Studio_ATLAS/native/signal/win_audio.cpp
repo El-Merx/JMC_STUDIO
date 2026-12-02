@@ -973,16 +973,28 @@ private:
             case asio::kResetRequest:
                 if (g_asioDuplex) {
                     ++g_asioDuplex->deviceXruns;
-                    g_asioDuplex->disconnected.store(true, std::memory_order_release);
+                    g_asioDuplex->lastAsioSelector.store(asio::kResetRequest, std::memory_order_relaxed);
+                    g_asioDuplex->resetRequested.store(true, std::memory_order_release);
                 }
                 return 1;
             case asio::kResyncRequest:
-                if (g_asioDuplex) ++g_asioDuplex->deviceXruns;
+                if (g_asioDuplex) {
+                    ++g_asioDuplex->deviceXruns;
+                    g_asioDuplex->lastAsioSelector.store(asio::kResyncRequest, std::memory_order_relaxed);
+                    g_asioDuplex->resyncRequested.store(true, std::memory_order_release);
+                }
                 return 1;
             case asio::kBufferSizeChange:
-                if (g_asioDuplex) g_asioDuplex->disconnected.store(true, std::memory_order_release);
+                if (g_asioDuplex) {
+                    g_asioDuplex->lastAsioSelector.store(asio::kBufferSizeChange, std::memory_order_relaxed);
+                    g_asioDuplex->bufferSizeChanged.store(true, std::memory_order_release);
+                }
                 return 1;
             case asio::kLatenciesChanged:
+                if (g_asioDuplex) {
+                    g_asioDuplex->lastAsioSelector.store(asio::kLatenciesChanged, std::memory_order_relaxed);
+                    g_asioDuplex->latenciesChanged.store(true, std::memory_order_release);
+                }
                 return 1;
             default: return 0;
         }

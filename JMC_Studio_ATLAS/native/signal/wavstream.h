@@ -23,10 +23,12 @@ public:
         frames_ = 0;
         return true;
     }
-    void write(const float* x, size_t n) {
-        if (!f_) return;
+    bool write(const float* x, size_t n) {
+        if (!f_) return false;
+        if (n == 0) return true;
+        bool ok = false;
         if (!pcm24_) {
-            std::fwrite(x, sizeof(float), n, f_);
+            ok = (std::fwrite(x, sizeof(float), n, f_) == n) && !std::ferror(f_);
         } else {
             tmp_.resize(n * 3);
             for (size_t i = 0; i < n; ++i) {
@@ -36,9 +38,10 @@ public:
                 tmp_[i * 3 + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
                 tmp_[i * 3 + 2] = static_cast<uint8_t>((s >> 16) & 0xFF);
             }
-            std::fwrite(tmp_.data(), 1, tmp_.size(), f_);
+            ok = (std::fwrite(tmp_.data(), 1, tmp_.size(), f_) == tmp_.size()) && !std::ferror(f_);
         }
-        frames_ += n;
+        if (ok) frames_ += n;
+        return ok;
     }
     bool close() {
         if (!f_) return true;
@@ -50,10 +53,8 @@ public:
         std::memcpy(h, "RIFF", 4); p32(4, 36 + dataBytes); std::memcpy(h + 8, "WAVEfmt ", 8); p32(16, 16);
         p16(20, pcm24_ ? 1 : 3); p16(22, 1); p32(24, sr_); p32(28, sr_ * bps); p16(32, static_cast<uint16_t>(bps)); p16(34, static_cast<uint16_t>(bps * 8));
         std::memcpy(h + 36, "data", 4); p32(40, dataBytes);
-        std::fflush(f_);
-        std::fseek(f_, 0, SEEK_SET);
-        std::fwrite(h, 1, 44, f_);
-        bool ok = std::fclose(f_) == 0;
+        bool ok = (std::fflush(f_) == 0) && (std::fseek(f_, 0, SEEK_SET) == 0) && (std::fwrite(h, 1, 44, f_) == 44) && !std::ferror(f_);
+        ok = (std::fclose(f_) == 0) && ok;
         f_ = nullptr;
         return ok;
     }
