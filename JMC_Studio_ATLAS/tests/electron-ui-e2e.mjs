@@ -605,6 +605,8 @@ try {
   await waitUntil(cdp, `Boolean(document.querySelector('.atlas-mix-inspector'))`, 'S11 Inspector opens on explicit user click');
   await cdp.eval(`document.querySelector('.atlas-rightdock-close')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="console-right-dock"]')`, 'Right dock closes cleanly');
+  await cdp.eval(`document.querySelector('[aria-label="Plegar JMC Browser"]')?.click(); true;`);
+  await waitUntil(cdp, `!document.querySelector('aside[aria-label="JMC Browser Universal"]')`, 'Single JMC Browser closes cleanly');
 
   recordStep('signal_console_351', {
     redundantTabsRemoved: true,
