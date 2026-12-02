@@ -16,7 +16,7 @@ import (
 )
 
 const installerVersion = "3.5.4"
-const hotfixVersion = "3.5.4.2"
+const hotfixVersion = "3.5.4.3"
 
 type setupOptions struct {
 	verifyOnly bool

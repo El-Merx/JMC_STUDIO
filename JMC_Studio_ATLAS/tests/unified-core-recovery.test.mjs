@@ -351,7 +351,21 @@ test('BUG-010, BUG-011, BUG-014: VSTi instanceId/stateBase64 hydration, coherent
   const polySynth = findPlugin('PolySynth');
   assert.ok(polySynth, 'Reference PolySynth.vst3 must be compiled');
 
-  const fakeStateB64 = Buffer.from('ATLAS_STATE_MARKER_V1').toString('base64');
+  const { renderThroughPlugin } = await import('../server/vst-host.mjs');
+  const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jmc-bug010-'));
+  const statePath = path.join(tmpStateDir, 'poly.state');
+  const wavPath = path.join(tmpStateDir, 'poly.wav');
+  await renderThroughPlugin({
+    pluginPath: polySynth,
+    outputWav: wavPath,
+    durationSec: 0.05,
+    sampleRate: 48000,
+    block: 128,
+    stateOut: statePath,
+  });
+  const realStateB64 = fs.readFileSync(statePath).toString('base64');
+  fs.rmSync(tmpStateDir, { recursive: true, force: true });
+
   const canonicalInstances = new Map([
     [
       'inst-poly-1',
@@ -360,7 +374,7 @@ test('BUG-010, BUG-011, BUG-014: VSTi instanceId/stateBase64 hydration, coherent
         pluginPath: polySynth,
         classIndex: 0,
         params: {},
-        stateBase64: fakeStateB64,
+        stateBase64: realStateB64,
       },
     ],
   ]);
@@ -370,7 +384,7 @@ test('BUG-010, BUG-011, BUG-014: VSTi instanceId/stateBase64 hydration, coherent
   });
 
   try {
-    // 1. Configure route with canonical vstiInstanceId -> must hydrate stateBase64 automatically!
+    // 1. Configure route with canonical vstiInstanceId -> must hydrate real stateBase64 with host ACK!
     const cfg = await live.configureMidiRoute({
       trackId: 21,
       vstiInstanceId: 'inst-poly-1',
@@ -468,7 +482,7 @@ test('BUG-015: Hardware ASIO JMCK clock drives signal-live-engine across 64/128/
   }
 });
 
-test('BUG-009, BUG-015 WS Gate & Installer 3.5.4.2 structural contract verification', () => {
+test('BUG-009, BUG-015 WS Gate & Installer 3.5.4.3 structural contract verification', () => {
   const guiWin32 = fs.readFileSync(path.join(atlasRoot, 'native', 'vst3', 'host', 'host_gui_win32.cpp'), 'utf8');
   assert.ok(guiWin32.includes('SetProcessDpiAwarenessContext'), 'BUG-009: must enable Per-Monitor DPI V2');
   assert.ok(guiWin32.includes('AdjustWindowRectExForDpi'), 'BUG-009: must use DPI-aware AdjustWindowRectExForDpi');
@@ -479,7 +493,7 @@ test('BUG-009, BUG-015 WS Gate & Installer 3.5.4.2 structural contract verificat
 
   const hostCore = fs.readFileSync(path.join(atlasRoot, 'native', 'vst3', 'host', 'host_core.h'), 'utf8');
   assert.ok(hostCore.includes('IPlugViewContentScaleSupport::iid'), 'BUG-009: HostApp must advertise IPlugViewContentScaleSupport');
-  assert.ok(hostCore.includes('rescue those active aux buses'), 'BUG-014: Host must rescue silent-main multi-out auxiliary buses');
+  assert.ok(hostCore.includes('mask = nonZeroBusMask;'), 'BUG-014: Host must rescue silent-main multi-out auxiliary buses');
 
   const signalMain = fs.readFileSync(path.join(atlasRoot, 'native', 'signal', 'main.cpp'), 'utf8');
   assert.ok(!signalMain.includes('extPcmRing.read(discard'), 'BUG-015: Producer netThread must NEVER call extPcmRing.read (SPSC violation)');
@@ -493,9 +507,9 @@ test('BUG-009, BUG-015 WS Gate & Installer 3.5.4.2 structural contract verificat
   assert.ok(appTsx.includes('hwArmZeroBased'), 'BUG-008: App.tsx must convert 1-based UI channels to 0-based hardware arm indices');
   assert.ok(appTsx.includes('block: bufferFrames'), 'BUG-008: App.tsx must forward configured bufferFrames');
   assert.ok(appTsx.includes('syncNativeMonitorChannels'), 'BUG-017: App.tsx must sync all monitored audio channels 0..15');
-  assert.ok(appTsx.includes('syncNativeInputTap'), 'BUG-012: App.tsx must route ASIO mic tap to VST3 FX chains');
+  assert.ok(appTsx.includes('syncNativeInputTaps'), 'BUG-012: App.tsx must route ASIO mic taps to VST3 FX chains');
 
   const setupGo = fs.readFileSync(path.join(repoRoot, 'constructor_setup', 'main.go'), 'utf8');
   assert.ok(setupGo.includes('const installerVersion = "3.5.4"'), 'App version must stay 3.5.4');
-  assert.ok(setupGo.includes('const hotfixVersion = "3.5.4.2"'), 'Installer differentiation must be 3.5.4.2');
+  assert.ok(setupGo.includes('const hotfixVersion = "3.5.4.3"'), 'Installer differentiation must be 3.5.4.3');
 });

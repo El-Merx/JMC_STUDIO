@@ -487,7 +487,9 @@ test('BUG-005: VST3 stream supports 0xFFFFFFFC live state reload without process
       const rUnity = rms(bUnity.L);
       assert.ok(rUnity > 0.3, `Expected unity RMS > 0.3, got ${rUnity}`);
 
-      assert.equal(stream.setStateBase64(stateB64), true, '0xFFFFFFFC setStateBase64 must succeed on active stream');
+      const stAck = await stream.setStateBase64(stateB64);
+      assert.equal(stAck.ok, true, '0xFFFFFFFC setStateBase64 must succeed on active stream');
+      assert.equal(stAck.accepted, true, '0xFFFFFFFC setStateBase64 must be accepted by plugin');
       let rAtten = 0;
       for (let i = 0; i < 4; i++) {
         const b = await stream.process(s, s);

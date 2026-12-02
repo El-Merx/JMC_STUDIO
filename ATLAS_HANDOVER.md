@@ -43,7 +43,10 @@
 
 ## 3. Cómo Retomar o Validar
 
+- **Tag de respaldo previo a 3.5.4.3 (`BUG-018`..`BUG-022`):** `backup/pre-3543-audio-arch-recovery` → `0608441` (preserva candidato `3.5.4.2`, CI `46786676085`).
+- **Documentación arquitectónica 3.5.4.3:** `ATLAS_AUDIO_ARCHITECTURE.md`, `ATLAS_TRANSPORT_ARCHITECTURE.md`, `ATLAS_ROUTING_ARCHITECTURE.md`, `ATLAS_CAPTURE_ARCHITECTURE.md`, `VST_HOST_ARCHITECTURE.md`.
+- **Banco de pruebas VST3 independiente:** `node JMC_Studio_ATLAS/scripts/vst3-lab.mjs --plugin "<ruta.vst3>" --sr 48000 --block 128 --note 60 --out-wav out.wav`
 - **Validación física en Windows:** Seguir paso a paso [`ATLAS_HARDWARE_VALIDATION.md`](ATLAS_HARDWARE_VALIDATION.md).
 - **Reconstruir nativos C++ localmente:** `node JMC_Studio_ATLAS/scripts/build-native-cpp.mjs`
 - **Ejecutar pruebas completas:** `cd JMC_Studio_ATLAS && npm run test && npm run lint && npm run verify:build`
-- **Rollback instantáneo si se requiriera:** `git checkout backup/pre-atlas-unified-core`
+- **Rollback instantáneo si se requiriera:** `git checkout backup/pre-3543-audio-arch-recovery` (o `backup/pre-atlas-unified-core`)

@@ -66,3 +66,15 @@
   - Evidencia CI `atlas-3.5.4.2-ci-evidence-46786676085` (`13,158,822` bytes) SHA-256: `7e9c500ff2c83a0265729e4f74aeb81f412c69ce2acabce9401a5607804d7e3c`
 - **Validación física comercial (`Superior Drummer 3`, `EZdrummer 3`, `EZbass`, `MANTRA`, `Roland SRX PIANO 1`, `SWAM` + `UMC1820` + `SMK25`):** `BLOCKED` en VM/CI; pendiente en PC físico del propietario con el instalador privado **`3.5.4.2`**.
 
+## 5. Evidencia de Recuperación de Arquitectura de Audio Profesional (`3.5.4.3` · `BUG-018`–`BUG-022`)
+
+- **Compilación C++17 Linux + Cruzada Win64 (MinGW-w64):** `PASS` — `jmc-signal-engine` (`win_audio.cpp` con `kSupportsTimeInfo=1` y `getSamplePosition()` 64-bit, `duplex_dsp.h`, `main.cpp`) y `jmc-vst3-host` (`host_core.h`, `main.cpp`) compilados sin errores.
+- **Suite causal `tests/audio-arch-3543-certification.test.mjs`:** `PASS` (4/4 grupos reales):
+  1. **Grupo A (`BUG-018`):** Aislamiento físico verificado por DFT Goertzel sobre WAVs reales de `jmc-signal-engine duplex` (Ch 0 = 440 Hz, Ch 1 = 880 Hz, Ch 2 = 660 Hz, Ch 3 = impulso): rechazo > 60 dB (fuga = `0.0`) en In 1 mono, In 2 mono, In 1/2 estéreo, silencio `0.0` en canal fuera de rango (`ch 99`), y captura WAV mono de In 1 con `firstSamplePos >= 0`, `lastSamplePos > firstSamplePos`, `receivedFrames === writtenFrames`, `droppedFrames === 0`, `gapCount === 0`.
+  2. **Grupo B (`BUG-019`):** `0xFFFFFFFC` ACK binario verificado (rechazo honesto de estado vacío `accepted=false` + aceptación real de estado binario válido `accepted=true`), eventos multipunto intra-bloque con `sampleOffset` por muestra, y ejecución verde del banco independiente `scripts/vst3-lab.mjs` sobre `JMC_Reference_PolySynth.vst3` y `JMC_Reference_ChannelFX.vst3`.
+  3. **Grupo C (`BUG-021`/`BUG-022`):** Paquetes `JMCK` de 32 bytes con `absSamplePos` de 64 bits y `clockEpoch >= 1` + 2 pistas independientes simultáneas con `ChannelFX.vst3` alimentadas por `set_input_taps` / `JMCI` sin bloqueo mutuo.
+  4. **Grupo D (`BUG-018`/`BUG-020`/`BUG-021`):** Guardias estructurales de fuente única de verdad (`readRoute(t.id)`), reproducción mixta sin `return` prematuro (`signalGraphTrackIds`) y compromiso de grabación no destructivo.
+- **CI Consolidado Windows x64 (`3.5.4.3`):** Pendiente de ejecución tras push consolidado a `refactor/atlas-unified-core`.
+- **Validación física comercial (`UMC1820`, `SMK25`, `Roland SRX PIANO 2`, `EZdrummer 3`, `EZbass`, `Superior Drummer 3`, `MANTRA`, `SWAM`):** `BLOCKED` en VM/CI; ejecutable directamente por el propietario con `JMC_Studio_ATLAS_3.5.4.3_Setup.exe` y `node JMC_Studio_ATLAS/scripts/vst3-lab.mjs`.
+
+
