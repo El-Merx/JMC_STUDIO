@@ -63,7 +63,9 @@ function runIsolatedScanner(bundlePath, { timeoutMs = 10000 } = {}) {
           cid: p.cid,
           subCategories: p.subCategories,
           category: p.category,
+          index: p.classIndex,
           classIndex: p.classIndex,
+          instrument: Boolean(p.isInstrument),
           isInstrument: Boolean(p.isInstrument),
         }));
         if (classes.length > 0) {

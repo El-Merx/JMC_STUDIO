@@ -20,7 +20,55 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#endif
+
 namespace fs = std::filesystem;
+
+static std::string pathToUtf8(const fs::path& p) {
+    auto u8 = p.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
+static fs::path utf8ToPath(const std::string& s) {
+    return fs::u8path(s);
+}
+
+#if defined(_WIN32)
+static std::vector<std::string> getUtf8Args(int /*argc*/, char** /*argv*/) {
+    std::vector<std::string> out;
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv) return out;
+    for (int i = 0; i < wargc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        if (n > 1) {
+            std::string s(static_cast<size_t>(n - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n - 1, nullptr, nullptr);
+            out.push_back(std::move(s));
+        } else {
+            out.emplace_back();
+        }
+    }
+    LocalFree(wargv);
+    return out;
+}
+#else
+static std::vector<std::string> getUtf8Args(int argc, char** argv) {
+    std::vector<std::string> out;
+    for (int i = 0; i < argc; ++i) out.emplace_back(argv[i]);
+    return out;
+}
+#endif
 
 static std::string jsonEscape(const std::string& s) {
     std::string out;
@@ -67,10 +115,11 @@ struct ScanError {
 static void scanSingleBundle(const fs::path& bundlePath,
                              std::vector<ScannedPlugin>& plugins,
                              std::vector<ScanError>& errors) {
+    const std::string utf8Path = pathToUtf8(bundlePath);
     std::string err;
-    auto mod = VST3::Hosting::Module::create(bundlePath.string(), err);
+    auto mod = VST3::Hosting::Module::create(utf8Path, err);
     if (!mod) {
-        errors.push_back({bundlePath.string(), err.empty() ? "No se pudo cargar modulo VST3." : err});
+        errors.push_back({utf8Path, err.empty() ? "No se pudo cargar modulo VST3." : err});
         return;
     }
     auto factory = mod->getFactory();
@@ -79,7 +128,7 @@ static void scanSingleBundle(const fs::path& bundlePath,
     for (const auto& ci : factory.classInfos()) {
         if (ci.category() != kVstAudioEffectClass) continue;
         ScannedPlugin p;
-        p.path = bundlePath.string();
+        p.path = utf8Path;
         p.name = ci.name();
         p.vendor = ci.vendor().empty() ? factoryVendor : ci.vendor();
         p.version = ci.version();
@@ -117,20 +166,28 @@ static void collectBundlesInDir(const fs::path& dir, std::vector<fs::path>& out)
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool comInit = SUCCEEDED(comHr);
+#endif
+    auto args = getUtf8Args(argc, argv);
     std::vector<fs::path> dirs;
     std::vector<fs::path> explicitBundles;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
         if (a == "--version") {
             std::cout << "{\"scanner\":\"jmc-vst3-scanner\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}\n";
+#if defined(_WIN32)
+            if (comInit) CoUninitialize();
+#endif
             return 0;
-        } else if (a == "--dir" && i + 1 < argc) {
-            dirs.emplace_back(argv[++i]);
-        } else if (a == "--bundle" && i + 1 < argc) {
-            explicitBundles.emplace_back(argv[++i]);
+        } else if (a == "--dir" && i + 1 < args.size()) {
+            dirs.push_back(utf8ToPath(args[++i]));
+        } else if (a == "--bundle" && i + 1 < args.size()) {
+            explicitBundles.push_back(utf8ToPath(args[++i]));
         } else if (a.rfind("--", 0) != 0) {
-            fs::path p(a);
+            fs::path p = utf8ToPath(a);
             if (p.extension() == ".vst3") explicitBundles.push_back(p);
             else dirs.push_back(p);
         }
