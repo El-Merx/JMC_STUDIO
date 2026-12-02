@@ -72,7 +72,7 @@ export function AtlasBrowserDock({
 }: AtlasBrowserDockProps) {
   const [category, setCategory] = useState<BrowserCategory>('tracks');
   const [query, setQuery] = useState('');
-  const { plugins: catalogPlugins } = usePluginCatalog();
+  const { plugins: catalogPlugins, scanning, rescan } = usePluginCatalog();
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('jmc.atlas.browser.favorites');
@@ -138,15 +138,27 @@ export function AtlasBrowserDock({
             JMC Browser
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onToggleOpen}
-          title="Plegar JMC Browser"
-          aria-label="Plegar JMC Browser"
-          className="p-1 rounded hover:bg-[#1E232E] text-zinc-400 hover:text-white"
-        >
-          <ChevronLeft className="w-3.5 h-3.5" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="browser-rescan-vst3"
+            disabled={scanning}
+            onClick={() => void rescan(false)}
+            title="Escanear catálogo VST3/VSTi"
+            className="px-1.5 py-0.5 rounded bg-[#1A2030] hover:bg-[#252E42] border border-[#2C354A] text-[10px] font-semibold text-zinc-200 disabled:opacity-50"
+          >
+            {scanning ? '…' : 'Escanear'}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleOpen}
+            title="Plegar JMC Browser"
+            aria-label="Plegar JMC Browser"
+            className="p-1 rounded hover:bg-[#1E232E] text-zinc-400 hover:text-white"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Search */}

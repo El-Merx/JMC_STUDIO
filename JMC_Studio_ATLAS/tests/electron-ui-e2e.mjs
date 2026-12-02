@@ -520,40 +520,46 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-351-edit-midi.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   recordStep('s09_midi_first_class_timeline_and_play', { ...midiPlayCheck, ...midiClipTimeline });
 
-  // Return to Mezcla and explicitly open Plugins drawer (S11: Inspector still closed!)
+  // Return to Mezcla and explicitly open the SINGLE universal JMC Browser (S11: Inspector still closed, zero duplicate PluginBrowserDrawer!)
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-mix"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-console"]'))`, 'Return to Mezcla');
   await cdp.eval(`(() => {
-    const nav = document.querySelector('nav.jmc-fx-nav');
-    const pluginsBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Plugins');
-    pluginsBtn?.click();
+    const dupDrawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
+    if (dupDrawer) throw new Error('Duplicate PluginBrowserDrawer found in Mezcla!');
+    const browserBtn = document.querySelector('[title*="JMC Browser"]')
+      || [...document.querySelectorAll('button')].find(b => b.textContent?.includes('JMC Browser'));
+    if (!browserBtn) throw new Error('Botón JMC Browser no encontrado en Mezcla');
+    if (browserBtn.getAttribute('aria-pressed') !== 'true') browserBtn.click();
     return true;
   })()`);
-  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]'))`, 'PluginBrowserDrawer opened explicitly');
+  await waitUntil(cdp, `Boolean(document.querySelector('aside[aria-label="JMC Browser Universal"]'))`, 'Single JMC Browser Universal opened explicitly');
 
-  // Scan plugins in the single PluginBrowserDrawer
+  // Trigger VST3 scan via real UI button in JMC Browser and switch to FX tab
   await cdp.eval(`(() => {
-    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
-    const scanBtn = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Escanear');
-    scanBtn?.click();
+    const dock = document.querySelector('aside[aria-label="JMC Browser Universal"]');
+    dock.querySelector('[data-testid="browser-rescan-vst3"]')?.click();
+    const fxTab = [...dock.querySelectorAll('button')].find(b => b.textContent?.trim() === 'FX');
+    fxTab?.click();
     return true;
   })()`);
   const scanInfo = await waitUntil(
     cdp,
     `(() => {
-      const txt = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')?.textContent || '';
+      const dock = document.querySelector('aside[aria-label="JMC Browser Universal"]');
+      const txt = dock?.textContent || '';
       if (!txt.includes('ChannelFX')) return null;
-      return { hasChannelFx: txt.includes('ChannelFX'), hasPolySynth: txt.includes('PolySynth'), hasFault: txt.toLowerCase().includes('fault') };
+      return { hasChannelFx: txt.includes('ChannelFX'), hasFault: txt.toLowerCase().includes('fault'), singleBrowser: !document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]') };
     })()`,
-    'PluginBrowserDrawer displays scanned VST3 plugins'
+    'Single JMC Browser displays scanned VST3 FX plugins'
   );
-  if (scanInfo.hasFault) throw new Error('QA Fault plugin leaked into PluginBrowserDrawer!');
+  if (scanInfo.hasFault) throw new Error('QA Fault plugin leaked into JMC Browser!');
 
-  // Insert a VST3 ChannelFX + JMC DSP Parametric EQ into Track 1 from the shared Right Dock browser
+  // Insert a VST3 ChannelFX + JMC DSP Parametric EQ into Track 1 from the single JMC Browser
   await cdp.eval(`(() => {
-    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
-    const plusBtn = drawer.querySelector('button[data-testid*="ChannelFX"]');
-    if (!plusBtn) throw new Error('Botón + de ChannelFX no encontrado en navegador');
+    const dock = document.querySelector('aside[aria-label="JMC Browser Universal"]');
+    const fxRow = [...dock.querySelectorAll('[data-testid]')].find(el => (el.getAttribute('data-testid') || '').includes('ChannelFX'));
+    const plusBtn = fxRow ? [...fxRow.querySelectorAll('button')].find(b => b.textContent?.trim() === '+') : null;
+    if (!plusBtn) throw new Error('Botón + de ChannelFX no encontrado en JMC Browser');
     plusBtn.click();
     return true;
   })()`);
@@ -567,21 +573,11 @@ try {
   if (inspectorAfterVst) throw new Error('S11 violated: Inspector auto-opened after inserting VST3 plugin!');
 
   await cdp.eval(`(() => {
-    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
-    const dspTab = [...drawer.querySelectorAll('button')].find(b => b.textContent?.trim() === 'JMC DSP');
-    dspTab?.click();
-    return true;
-  })()`);
-  await waitUntil(
-    cdp,
-    `document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]')?.textContent?.includes('Parametric')`,
-    'JMC DSP tab in PluginBrowserDrawer'
-  );
-  await cdp.eval(`(() => {
-    const drawer = document.querySelector('aside[aria-label="Navegador de plugins y catálogo VST3"]');
-    const plusBtn = drawer.querySelector('button[data-testid="plugin-insert-dsp-parametric_eq"]')
-      || [...drawer.querySelectorAll('button[data-testid^="plugin-insert-dsp-"]')][0];
-    if (!plusBtn) throw new Error('Botón + de Parametric EQ no encontrado en navegador');
+    const dock = document.querySelector('aside[aria-label="JMC Browser Universal"]');
+    const dspRow = dock.querySelector('[data-testid="browser-dsp-parametric_eq"]')
+      || dock.querySelector('[data-testid^="browser-dsp-"]');
+    const plusBtn = dspRow ? [...dspRow.querySelectorAll('button')].find(b => b.textContent?.trim() === '+') : null;
+    if (!plusBtn) throw new Error('Botón + de Parametric EQ no encontrado en JMC Browser');
     plusBtn.click();
     return true;
   })()`);
