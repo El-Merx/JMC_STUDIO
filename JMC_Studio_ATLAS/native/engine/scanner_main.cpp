@@ -116,8 +116,28 @@ static void scanSingleBundle(const fs::path& bundlePath,
                              std::vector<ScannedPlugin>& plugins,
                              std::vector<ScanError>& errors) {
     const std::string utf8Path = pathToUtf8(bundlePath);
+    std::string loadUtf8 = utf8Path;
+#if defined(_WIN32)
+    {
+        std::error_code ec;
+        if (fs::is_directory(bundlePath, ec)) {
+            fs::path binDir = bundlePath / "Contents" / "x86_64-win";
+            fs::path exact = binDir / bundlePath.filename();
+            if (fs::is_regular_file(exact, ec)) {
+                loadUtf8 = pathToUtf8(exact);
+            } else if (fs::is_directory(binDir, ec)) {
+                for (const auto& entry : fs::directory_iterator(binDir, ec)) {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".vst3") {
+                        loadUtf8 = pathToUtf8(entry.path());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#endif
     std::string err;
-    auto mod = VST3::Hosting::Module::create(utf8Path, err);
+    auto mod = VST3::Hosting::Module::create(loadUtf8, err);
     if (!mod) {
         errors.push_back({utf8Path, err.empty() ? "No se pudo cargar modulo VST3." : err});
         return;

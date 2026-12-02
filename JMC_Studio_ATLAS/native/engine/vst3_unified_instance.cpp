@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 
 #if defined(_WIN32)
@@ -259,8 +260,33 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
     offlineMode_ = offlineMode;
 
     // 1. Load VST3 module via official Steinberg VST3::Hosting::Module
+    // On Win32/MSVC, Steinberg's loadAsPackage uses std::filesystem::path(std::string) (ANSI),
+    // whereas loadAsDll uses StringConvert::convert (UTF-8). Resolve bundle dir -> inner binary via u8path.
+    std::string loadPath = modulePath;
+#if defined(_WIN32)
+    {
+        std::error_code ec;
+        std::filesystem::path bp = std::filesystem::u8path(modulePath);
+        if (std::filesystem::is_directory(bp, ec)) {
+            std::filesystem::path binDir = bp / "Contents" / "x86_64-win";
+            std::filesystem::path exact = binDir / bp.filename();
+            if (std::filesystem::is_regular_file(exact, ec)) {
+                auto u8 = exact.u8string();
+                loadPath.assign(u8.begin(), u8.end());
+            } else if (std::filesystem::is_directory(binDir, ec)) {
+                for (const auto& ent : std::filesystem::directory_iterator(binDir, ec)) {
+                    if (ent.is_regular_file(ec) && ent.path().extension() == ".vst3") {
+                        auto u8 = ent.path().u8string();
+                        loadPath.assign(u8.begin(), u8.end());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+#endif
     std::string modErr;
-    module_ = VST3::Hosting::Module::create(modulePath, modErr);
+    module_ = VST3::Hosting::Module::create(loadPath, modErr);
     if (!module_) {
         errOut = "VST3::Hosting::Module::create fallo: " + modErr;
         return false;
