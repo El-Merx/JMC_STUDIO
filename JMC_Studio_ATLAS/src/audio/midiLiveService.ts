@@ -25,6 +25,7 @@ export interface LiveMidiPortSummary {
 export interface LiveServiceSnapshot {
   wsConnected: boolean;
   audioOutputActive: boolean;
+  nativeDuplexActive: boolean;
   webMidiActive: boolean;
   ports: LiveMidiPortSummary[];
   lastEvent: string;
@@ -66,6 +67,7 @@ class MidiLiveService {
   private state: LiveServiceSnapshot = {
     wsConnected: false,
     audioOutputActive: false,
+    nativeDuplexActive: false,
     webMidiActive: false,
     ports: [],
     lastEvent: '',
@@ -99,8 +101,12 @@ class MidiLiveService {
   }
 
   public setNativeDuplexMuted(muted: boolean) {
-    this.nativeDuplexMuted = Boolean(muted);
+    const next = Boolean(muted);
+    const changed = this.nativeDuplexMuted !== next;
+    this.nativeDuplexMuted = next;
+    this.state.nativeDuplexActive = next;
     this.workletNode?.port.postMessage({ type: 'mute', muted: this.nativeDuplexMuted });
+    if (changed) this.emit();
   }
 
   public async setSelectedTrack(trackId: number | null): Promise<void> {
@@ -470,31 +476,35 @@ class MidiLiveService {
     }
   }
 
-  public async syncTrackToEngine(track: TrackState, isArmed: boolean): Promise<boolean> {
+  public async syncTrackToEngine(track: TrackState, isArmed?: boolean): Promise<boolean> {
     const vsti = track.mix.vstiInstrument ?? track.mix.vstInserts?.find((v) => v.isInstrument && v.enabled && !v.bypassed);
     const classIdx = vsti?.pluginUid?.includes('#') ? Number(vsti.pluginUid.split('#').pop()) || 0 : 0;
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'auto');
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
     const effBlock = this.state.blockSize || 256;
+    const bodyRoute: Record<string, unknown> = {
+      trackId: track.id,
+      deviceId: track.mix.midiInputDeviceId || 'all',
+      channel: Number(track.mix.midiInputChannel ?? 0),
+      outputChannel: Number(track.mix.midiOutputChannel ?? 0),
+      drumMap: track.mix.midiDrumMap || 'none',
+      outputBusMask: Number(track.mix.vstiOutputBusMask ?? 1),
+      busId: track.mix.busId || 'master',
+      vstiInstanceId: vsti?.instanceId || null,
+      vstiPluginPath: vsti?.pluginPath || null,
+      vstiClassIndex: classIdx,
+      params: vsti?.parameters || undefined,
+      sampleRate: effSr,
+      blockSize: effBlock,
+      monitorMode: monMode,
+    };
+    if (typeof isArmed === 'boolean') bodyRoute.armed = isArmed;
+
     try {
       const r1 = await fetch('/api/live/midi/route', {
         method: 'POST',
         headers: { ...H, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          trackId: track.id,
-          deviceId: track.mix.midiInputDeviceId || 'all',
-          channel: Number(track.mix.midiInputChannel ?? 0),
-          outputChannel: Number(track.mix.midiOutputChannel ?? 0),
-          drumMap: track.mix.midiDrumMap || 'none',
-          outputBusMask: Number(track.mix.vstiOutputBusMask ?? 1),
-          busId: track.mix.busId || 'master',
-          vstiPluginPath: vsti?.pluginPath || null,
-          vstiClassIndex: classIdx,
-          sampleRate: effSr,
-          blockSize: effBlock,
-          armed: isArmed,
-          monitorMode: monMode,
-        }),
+        body: JSON.stringify(bodyRoute),
       });
       if (!r1.ok) {
         const d = await r1.json().catch(() => null);
@@ -502,22 +512,23 @@ class MidiLiveService {
         this.emit();
         return false;
       }
+      const bodyMix: Record<string, unknown> = {
+        trackId: track.id,
+        gain: faderToGain(track.mix.volume),
+        pan: Math.max(-1, Math.min(1, Number(track.mix.pan) || 0)),
+        muted: track.mix.muted,
+        solo: track.mix.solo,
+        monitorMode: monMode,
+        busId: track.mix.busId || 'master',
+        outputChannel: Number(track.mix.midiOutputChannel ?? 0),
+        drumMap: track.mix.midiDrumMap || 'none',
+        outputBusMask: Number(track.mix.vstiOutputBusMask ?? 1),
+      };
+      if (typeof isArmed === 'boolean') bodyMix.armed = isArmed;
       const r2 = await fetch('/api/live/mix', {
         method: 'POST',
         headers: { ...H, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          trackId: track.id,
-          gain: faderToGain(track.mix.volume),
-          pan: Math.max(-1, Math.min(1, Number(track.mix.pan) || 0)),
-          muted: track.mix.muted,
-          solo: track.mix.solo,
-          monitorMode: monMode,
-          armed: isArmed,
-          busId: track.mix.busId || 'master',
-          outputChannel: Number(track.mix.midiOutputChannel ?? 0),
-          drumMap: track.mix.midiDrumMap || 'none',
-          outputBusMask: Number(track.mix.vstiOutputBusMask ?? 1),
-        }),
+        body: JSON.stringify(bodyMix),
       });
       if (!r2.ok) {
         const d = await r2.json().catch(() => null);
@@ -586,15 +597,18 @@ class MidiLiveService {
   }
 
   /**
-   * S10/U03: Synchronize an audio/vocal track's persistent VST3 FX monitor session so microphone input
-   * routes through real VST3 inserts -> Master -> headphones (even when transport is stopped!).
+   * S10/U03/BUG-012: Synchronize an audio/vocal track's FULL ordered persistent VST3 FX insert chain
+   * so physical ASIO (JMCI) or WebAudio mic input routes through ALL enabled inserts -> Master -> headphones.
    */
   public async syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
-    const fx = track.mix.vstInserts?.find((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath);
+    const activeInserts = (track.mix.vstInserts ?? []).filter(
+      (v) => !v.isInstrument && v.enabled && v.pluginPath
+    );
+    const hasAudibleFx = activeInserts.some((v) => !v.bypassed);
     const shouldMonitorViaHost =
       !track.isInstrumentTrack &&
-      Boolean(fx) &&
+      hasAudibleFx &&
       (monMode === 'on' || (monMode === 'auto' && isArmed));
 
     const prevSig = this.activeMonitorKeys.get(track.id);
@@ -610,23 +624,35 @@ class MidiLiveService {
       return true;
     }
 
-    const classIdx = fx!.pluginUid?.includes('#') ? Number(fx!.pluginUid.split('#').pop()) || 0 : 0;
     const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
     const effBlock = this.state.blockSize || 256;
     const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
-    const sig = `${fx!.pluginPath}#${classIdx}@${effSr}/${effBlock}`;
+    const insertsPayload = activeInserts.map((fx) => ({
+      instanceId: fx.instanceId || null,
+      pluginPath: fx.pluginPath!,
+      classIndex: fx.pluginUid?.includes('#') ? Number(fx.pluginUid.split('#').pop()) || 0 : 0,
+      params: fx.parameters || {},
+      bypassed: Boolean(fx.bypassed),
+      dryWet: Number.isFinite(Number(fx.dryWet)) ? Number(fx.dryWet) : 100,
+    }));
+    const sig =
+      insertsPayload.map((it) => `${it.instanceId || ''}:${it.pluginPath}#${it.classIndex}`).join('|') +
+      `@${effSr}/${effBlock}`;
     try {
       if (prevSig !== sig) {
+        const first = insertsPayload[0];
         const r = await fetch('/api/live/monitor/start', {
           method: 'POST',
           headers: { ...H, 'Content-Type': 'application/json' },
           body: JSON.stringify({
             trackId: track.id,
-            pluginPath: fx!.pluginPath,
-            classIndex: classIdx,
+            instanceId: first.instanceId,
+            pluginPath: first.pluginPath,
+            classIndex: first.classIndex,
+            inserts: insertsPayload,
             sampleRate: effSr,
             blockSize: effBlock,
-            params: fx!.parameters || {},
+            params: first.params,
             dryRecord: false,
             monitorMode: monMode,
             armed: isArmed,
@@ -644,21 +670,26 @@ class MidiLiveService {
         }
         this.activeMonitorKeys.set(track.id, sig);
       } else {
-        await fetch('/api/live/monitor/params', {
-          method: 'POST',
-          headers: { ...H, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            trackId: track.id,
-            params: fx!.parameters || {},
-            bypassed: Boolean(fx!.bypassed),
-            monitorMode: monMode,
-            armed: isArmed,
-            gain: faderToGain(track.mix.volume),
-            pan: effPan,
-            muted: track.mix.muted,
-            solo: track.mix.solo,
-          }),
-        });
+        // Update mix + per-insert params/bypass/dryWet live without restarting the stream chain
+        for (const it of insertsPayload) {
+          await fetch('/api/live/monitor/params', {
+            method: 'POST',
+            headers: { ...H, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              trackId: track.id,
+              instanceId: it.instanceId,
+              params: it.params,
+              bypassed: it.bypassed,
+              dryWet: it.dryWet,
+              monitorMode: monMode,
+              armed: isArmed,
+              gain: faderToGain(track.mix.volume),
+              pan: effPan,
+              muted: track.mix.muted,
+              solo: track.mix.solo,
+            }),
+          });
+        }
       }
       return true;
     } catch (e) {
@@ -688,10 +719,14 @@ class MidiLiveService {
     }).catch(() => {});
   }
 
-  public async startRealtimeMidiPlayback(tracks: TrackState[], startSec: number): Promise<{ started: number; missingVstiTracks: string[] }> {
+  public async startRealtimeMidiPlayback(
+    tracks: TrackState[],
+    startSec: number
+  ): Promise<{ started: number; missingVstiTracks: string[]; failedTracks: string[] }> {
     await this.ensureAudioOutput();
     const playable: TrackState[] = [];
     const missingVstiTracks: string[] = [];
+    const failedTracks: string[] = [];
     for (const t of tracks) {
       if (!t.midiClip?.notes?.length) continue;
       const hasVsti = Boolean(t.mix.vstiInstrument || t.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed));
@@ -701,18 +736,31 @@ class MidiLiveService {
       }
       playable.push(t);
     }
-    if (playable.length === 0) return { started: 0, missingVstiTracks };
+    if (playable.length === 0) return { started: 0, missingVstiTracks, failedTracks };
 
-    // U01: Sync all multitrack VSTi routes CONCURRENTLY so heavy instruments initialize in parallel
-    await Promise.allSettled(playable.map((t) => this.syncTrackToEngine(t, false)));
+    // U01/BUG-010/011: Sync all multitrack VSTi routes CONCURRENTLY without clobbering armed state,
+    // and explicitly track any route that failed to open/hydrate!
+    const syncResults = await Promise.allSettled(playable.map((t) => this.syncTrackToEngine(t)));
+    const readyTracks: TrackState[] = [];
+    for (let i = 0; i < playable.length; i++) {
+      const r = syncResults[i];
+      if (r.status === 'fulfilled' && r.value) {
+        readyTracks.push(playable[i]);
+      } else {
+        failedTracks.push(playable[i].name);
+      }
+    }
+    if (readyTracks.length === 0) {
+      return { started: 0, missingVstiTracks, failedTracks };
+    }
 
-    // U01: Atomically start all MIDI clips on the exact same sample cursor (zero HTTP stagger)
+    // U01: Atomically start all ready MIDI clips on the exact same sample cursor (zero HTTP stagger)
     try {
       const r = await fetch('/api/live/midi/playback/start-all', {
         method: 'POST',
         headers: { ...H, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          entries: playable.map((t) => ({
+          entries: readyTracks.map((t) => ({
             trackId: t.id,
             clip: t.midiClip,
             startSec: Math.max(0, startSec - (t.startSec ?? 0)),
@@ -720,8 +768,18 @@ class MidiLiveService {
         }),
       });
       if (r.ok) {
-        const d = await r.json().catch(() => ({ started: [] }));
-        return { started: Array.isArray(d.started) ? d.started.length : playable.length, missingVstiTracks };
+        const d = await r.json().catch(() => ({ started: [], skipped: [] }));
+        if (Array.isArray(d.skipped) && d.skipped.length > 0) {
+          for (const sk of d.skipped) {
+            const tr = readyTracks.find((x) => String(x.id) === String(sk.trackId));
+            failedTracks.push(tr ? `${tr.name} (${sk.reason})` : `Pista ${sk.trackId} (${sk.reason})`);
+          }
+        }
+        return {
+          started: Array.isArray(d.started) ? d.started.length : readyTracks.length,
+          missingVstiTracks,
+          failedTracks,
+        };
       }
       const d = await r.json().catch(() => null);
       this.state.lastError = d?.message || 'Error iniciando reproducción MIDI multipista.';
@@ -730,7 +788,7 @@ class MidiLiveService {
       this.state.lastError = e instanceof Error ? e.message : 'Error iniciando reproducción MIDI multipista.';
       this.emit();
     }
-    return { started: 0, missingVstiTracks };
+    return { started: 0, missingVstiTracks, failedTracks };
   }
 
   public stopRealtimeMidiPlayback() {

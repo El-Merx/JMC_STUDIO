@@ -50,11 +50,12 @@ export function startNativeRecording(opts: {
   device?: string;
   arm: number[];
   sampleRate?: number;
+  block?: number;
   format?: 'float32' | 'pcm24';
   durationSec?: number;
   realtime?: boolean;
 }) {
-  return jsonFetch<{ ok: boolean; sessionId: string; state: string; backend: string; sampleRate: number; arm: number[] }>(
+  return jsonFetch<{ ok: boolean; sessionId: string; state: string; backend: string; sampleRate: number; arm: number[]; viaDuplex?: boolean }>(
     '/api/signal/record/start',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts) }
   );

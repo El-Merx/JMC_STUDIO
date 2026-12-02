@@ -165,13 +165,26 @@ export function NativeSignalDevicesPanel({
   }
 
   const stateBadge =
-    devStatus?.state === 'active'
+    devStatus?.state === 'recording'
+      ? { label: 'GRABANDO NATIVO', color: '#f87171', bg: 'rgba(239,68,68,0.22)' }
+      : devStatus?.state === 'active'
       ? { label: 'ACTIVO NATIVO', color: '#34d399', bg: 'rgba(16,185,129,0.16)' }
+      : devStatus?.state === 'resetting'
+      ? { label: 'RECONFIGURANDO', color: '#fbbf24', bg: 'rgba(245,158,11,0.18)' }
       : devStatus?.state === 'webaudio_active'
       ? { label: 'WEBAUDIO', color: '#93c5fd', bg: 'rgba(59,130,246,0.16)' }
-      : devStatus?.state === 'error' || devStatus?.state === 'disconnected'
-      ? { label: devStatus.state === 'disconnected' ? 'DESCONECTADO' : 'ERROR', color: '#f87171', bg: 'rgba(239,68,68,0.18)' }
-      : { label: 'INACTIVO', color: '#fbbf24', bg: 'rgba(245,158,11,0.16)' };
+      : devStatus?.state === 'driver_error' || devStatus?.state === 'storage_error' || devStatus?.state === 'error' || devStatus?.state === 'disconnected'
+      ? {
+          label:
+            devStatus.state === 'disconnected'
+              ? 'DESCONECTADO'
+              : devStatus.state === 'storage_error'
+              ? 'ERROR DISCO'
+              : 'ERROR DRIVER',
+          color: '#f87171',
+          bg: 'rgba(239,68,68,0.18)',
+        }
+      : { label: 'CERRADO / INACTIVO', color: '#fbbf24', bg: 'rgba(245,158,11,0.16)' };
 
   return (
     <div
@@ -338,7 +351,7 @@ export function NativeSignalDevicesPanel({
         )}
       </div>
 
-      {/* Authoritative Requested vs Actually Opened Device Telemetry (BUG-001/002) */}
+      {/* Authoritative Requested vs Actually Opened Device Telemetry (BUG-001/002/013/015) */}
       {devStatus && (
         <div
           data-testid="device-manager-authoritative-telemetry"
@@ -361,8 +374,8 @@ export function NativeSignalDevicesPanel({
             </strong>
           </div>
           <div>
-            <span className="opacity-60">Latencia calculada (2 buf):</span>{' '}
-            <strong>{devStatus.latency.calculatedRoundtripMs} ms</strong>
+            <span className="opacity-60">Bloque / Roundtrip (2 buf):</span>{' '}
+            <strong>{devStatus.latency.blockDurationMs ?? (devStatus.latency.calculatedRoundtripMs / 2).toFixed(2)} ms / {devStatus.latency.calculatedRoundtripMs} ms</strong>
           </div>
           <div>
             <span className="opacity-60">Reportada por driver:</span>{' '}
@@ -385,13 +398,18 @@ export function NativeSignalDevicesPanel({
             <strong>{Number(devStatus.active.dspLoadPct || 0).toFixed(1)}% ({devStatus.active.lastCallbackUs} µs)</strong>
           </div>
           <div>
-            <span className="opacity-60">XRuns / Under / Over:</span>{' '}
-            <strong>{devStatus.active.xruns} / {devStatus.active.underruns} / {devStatus.active.overruns}</strong>
+            <span className="opacity-60">XRuns / Bridge Under / Over:</span>{' '}
+            <strong>
+              {devStatus.active.xruns} / {devStatus.active.extUnderruns ?? devStatus.active.underruns} / {devStatus.active.extOverruns ?? devStatus.active.overruns}
+              {devStatus.latency.extQueueMs != null ? ` (${devStatus.latency.extQueueMs} ms)` : ''}
+            </strong>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
             <span>
               <span className="opacity-60">Puente VSTi→ASIO:</span>{' '}
-              <strong>{devStatus.pcmBridgeConnected ? 'CONECTADO' : 'INACTIVO'}</strong>
+              <strong className={devStatus.pcmBridgeConnected ? 'text-emerald-300' : 'text-amber-300'}>
+                {devStatus.pcmBridgeConnected ? `CONECTADO (${devStatus.clockTicksReceived ?? 0} clk)` : 'INACTIVO'}
+              </strong>
             </span>
             {devStatus.nativeActive && (
               <button
@@ -405,6 +423,11 @@ export function NativeSignalDevicesPanel({
               </button>
             )}
           </div>
+          {(devStatus.active.resetRequested || devStatus.active.bufferSizeChanged) && (
+            <div className="md:col-span-3 text-cyan-300">
+              ℹ️ Evento ASIO del driver: {devStatus.active.resetRequested ? 'kResetRequest ' : ''}{devStatus.active.bufferSizeChanged ? 'kBufferSizeChange' : ''} (selector {devStatus.active.lastAsioSelector})
+            </div>
+          )}
           {devStatus.active.discrepancyReason && (
             <div className="md:col-span-3 text-amber-300">
               ⚠️ Discrepancia de hardware: {devStatus.active.discrepancyReason}

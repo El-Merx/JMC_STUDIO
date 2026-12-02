@@ -5,10 +5,24 @@ const H = { 'x-jmc-studio': '1' };
 
 export interface AtlasAudioDeviceStatus {
   ok: boolean;
-  state: 'idle' | 'opening' | 'active' | 'webaudio_active' | 'error' | 'disconnected';
+  state:
+    | 'closed'
+    | 'idle'
+    | 'opening'
+    | 'active'
+    | 'recording'
+    | 'resetting'
+    | 'webaudio_active'
+    | 'error'
+    | 'driver_error'
+    | 'storage_error'
+    | 'disconnected';
   nativeActive: boolean;
   pcmBridgeConnected: boolean;
   fallbackActive: boolean;
+  recordingActive?: boolean;
+  clockTicksReceived?: number;
+  micTapFramesReceived?: number;
   lastError: string | null;
   requested: {
     backend: string;
@@ -43,12 +57,21 @@ export interface AtlasAudioDeviceStatus {
     outputLatencyFrames: number;
     discrepancyReason: string;
     disconnected: boolean;
+    resetRequested?: boolean;
+    bufferSizeChanged?: boolean;
+    resyncRequested?: boolean;
+    latenciesChanged?: boolean;
+    lastAsioSelector?: number;
     callbackCount: number;
     lastCallbackUs: number;
     dspLoadPct: number;
     xruns: number;
     underruns: number;
     overruns: number;
+    extUnderruns?: number;
+    extOverruns?: number;
+    extReadableFrames?: number;
+    extQueueMs?: number;
     masterPeakL: number;
     masterPeakR: number;
     loopback?: {
@@ -60,11 +83,33 @@ export interface AtlasAudioDeviceStatus {
     };
   };
   latency: {
+    blockDurationMs?: number;
     calculatedRoundtripMs: number;
     driverReportedRoundtripMs: number | null;
     loopbackMeasuredSamples: number | null;
     loopbackMeasuredMs: number | null;
+    extQueueMs?: number;
   };
+}
+
+export interface NativeMonitorSlotConfig {
+  slot: number;
+  enabled: boolean;
+  stereo: boolean;
+  monoSum?: boolean;
+  extFxBypass?: boolean;
+  inputChL: number;
+  inputChR: number;
+  gain: number;
+  inputTrim?: number;
+  pan: number;
+  muted: boolean;
+  solo: boolean;
+  eqLow?: number;
+  eqMid?: number;
+  eqHigh?: number;
+  comp?: boolean;
+  reverb?: number;
 }
 
 export function normalizeBackendForServer(backend?: string): string {
@@ -105,26 +150,36 @@ export async function configureAudioDevice(payload: {
   return (await r.json()) as { ok: boolean; error?: string; status?: AtlasAudioDeviceStatus };
 }
 
-export async function syncNativeMonitorSlot(payload: {
-  slot: number;
-  enabled: boolean;
-  stereo: boolean;
-  monoSum?: boolean;
-  inputChL: number;
-  inputChR: number;
-  gain: number;
-  inputTrim?: number;
-  pan: number;
-  muted: boolean;
-  solo: boolean;
-  eqLow?: number;
-  eqMid?: number;
-  eqHigh?: number;
-  comp?: boolean;
-  reverb?: number;
-}): Promise<void> {
+export async function syncNativeMonitorSlot(payload: NativeMonitorSlotConfig): Promise<void> {
   try {
     await fetch('/api/audio/device/monitor', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch { /* non-fatal */ }
+}
+
+export async function syncNativeMonitorChannels(channels: NativeMonitorSlotConfig[]): Promise<void> {
+  try {
+    await fetch('/api/audio/device/monitors', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channels }),
+    });
+  } catch { /* non-fatal */ }
+}
+
+export async function syncNativeInputTap(payload: {
+  enabled: boolean;
+  trackId?: number;
+  inputChL?: number;
+  inputChR?: number;
+  stereo?: boolean;
+  monoSum?: boolean;
+}): Promise<void> {
+  try {
+    await fetch('/api/audio/device/input-tap', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

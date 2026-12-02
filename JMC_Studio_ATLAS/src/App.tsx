@@ -43,7 +43,13 @@ import {
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
-import { getAudioDeviceStatus, syncNativeMaster, syncNativeMonitorSlot } from './utils/audioDeviceClient';
+import {
+  getAudioDeviceStatus,
+  syncNativeInputTap,
+  syncNativeMaster,
+  syncNativeMonitorChannels,
+  type NativeMonitorSlotConfig,
+} from './utils/audioDeviceClient';
 import { outputAspect } from './utils/exportComposition';
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import {
@@ -636,8 +642,14 @@ export default function App() {
    * `anchorAudioTime` (shared with the Web Audio metronome for 0.000ms drift!).
    */
   // Persistent global SIGNAL LIVE realtime audio & physical MIDI service (REV-01)
+  const [nativeDuplexActive, setNativeDuplexActive] = useState<boolean>(() => midiLiveService.getSnapshot().nativeDuplexActive);
+
   useEffect(() => {
     midiLiveService.start();
+    const unsub = midiLiveService.subscribe((snap) => {
+      setNativeDuplexActive(Boolean(snap.nativeDuplexActive));
+    });
+    return unsub;
   }, []);
 
   useEffect(() => {
@@ -648,81 +660,139 @@ export default function App() {
         void midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId);
       }
     }
-    // S10/BUG-002/003/004: Configure live vocal/audio input monitor (strict Mute silences monitoring; syncs to C++17 native duplex when active)
-    const monitoredAudioTrack =
-      activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && (t.mix.monitorMode === 'on' || (!t.mix.monitorMode && t.mix.inputMonitorEnabled))) ??
-      activeTracks.find((t) => !t.isInstrumentTrack && !t.audioOnly && t.id === armedTrackId && t.mix.monitorMode === 'auto');
 
-    void midiLiveService.setSelectedTrack(armedTrackId);
+    // BUG-010/011: Decouple live MIDI target track from camera armedTrackId so selecting a camera never breaks MIDI playing
+    const isMidiOrVsti = (t: TrackState) =>
+      Boolean(t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument);
+    const selectedMidiTrack =
+      activeTracks.find((t) => t.id === armedTrackId && isMidiOrVsti(t)) ??
+      activeTracks.find((t) => isMidiOrVsti(t) && (t.mix.monitorMode === 'on' || t.mix.inputMonitorEnabled)) ??
+      activeTracks.find((t) => isMidiOrVsti(t));
+    void midiLiveService.setSelectedTrack(selectedMidiTrack?.id ?? null);
 
-    // Sync slot 0 of native full-duplex C++17 monitor mixer (no-op if WebAudio-only)
-    if (monitoredAudioTrack) {
-      const chMode = hardware.settings.channelMode;
-      const stereo = Boolean(monitoredAudioTrack.mix.stereoInput) || chMode === 'stereo';
-      const monoSum = chMode === 'mono_sum';
-      const inL = chMode === 'mono_right' ? 1 : 0;
-      const inR = stereo || monoSum ? 1 : inL;
-      void syncNativeMonitorSlot({
-        slot: 0,
-        enabled: !monitoredAudioTrack.mix.muted,
+    // BUG-017 + BUG-012: Sync ALL monitored audio/vocal tracks across native C++17 duplex slots 0..15
+    const chMode = hardware.settings.channelMode;
+    const isAudioMonitored = (t: TrackState) => {
+      if (t.isInstrumentTrack) return false;
+      const monMode = t.mix.monitorMode ?? (t.mix.inputMonitorEnabled ? 'on' : 'off');
+      return monMode === 'on' || (monMode === 'auto' && t.id === armedTrackId);
+    };
+    const monitoredAudioTracks = activeTracks.filter(isAudioMonitored);
+
+    const resolveTrackInputChannels = (t: TrackState) => {
+      const stereo = Boolean(t.mix.stereoInput) || (!t.inputRoute?.mono && chMode === 'stereo');
+      const monoSum = !t.inputRoute && chMode === 'mono_sum';
+      const inL =
+        t.inputRoute?.leftChannel != null
+          ? Math.max(0, t.inputRoute.leftChannel - 1)
+          : chMode === 'mono_right'
+          ? 1
+          : 0;
+      const inR =
+        t.inputRoute?.rightChannel != null
+          ? Math.max(0, t.inputRoute.rightChannel - 1)
+          : stereo || monoSum
+          ? inL + 1
+          : inL;
+      return { stereo, monoSum, inL, inR };
+    };
+
+    const nativeSlots: NativeMonitorSlotConfig[] = [];
+    let activeFxTapTrack: {
+      track: TrackState;
+      inL: number;
+      inR: number;
+      stereo: boolean;
+      monoSum: boolean;
+    } | null = null;
+
+    monitoredAudioTracks.slice(0, 16).forEach((t, idx) => {
+      const { stereo, monoSum, inL, inR } = resolveTrackInputChannels(t);
+      const hasVstFx = Boolean(
+        t.mix.vstInserts?.some((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath)
+      );
+      if (hasVstFx && !t.mix.muted && !activeFxTapTrack) {
+        activeFxTapTrack = { track: t, inL, inR, stereo, monoSum };
+      }
+      nativeSlots.push({
+        slot: idx,
+        enabled: !t.mix.muted,
         stereo,
         monoSum,
+        extFxBypass: hasVstFx, // BUG-012: Suppress dry C++ sum when wet VST3 FX chain (e.g. MANTRA) returns via extPcmRing
         inputChL: inL,
         inputChR: inR,
-        gain: faderToGain(monitoredAudioTrack.mix.volume),
-        pan: monitoredAudioTrack.mix.pan,
-        muted: Boolean(monitoredAudioTrack.mix.muted),
-        solo: Boolean(monitoredAudioTrack.mix.solo),
-        eqLow: monitoredAudioTrack.mix.eqLow ?? 0,
-        eqMid: monitoredAudioTrack.mix.eqMid ?? 0,
-        eqHigh: monitoredAudioTrack.mix.eqHigh ?? 0,
-        comp: Boolean(monitoredAudioTrack.mix.compEnabled),
-        reverb: Math.max(0, Math.min(1, (monitoredAudioTrack.mix.reverbSend ?? 0) / 100)),
+        gain: faderToGain(t.mix.volume),
+        pan: t.mix.pan,
+        muted: Boolean(t.mix.muted),
+        solo: Boolean(t.mix.solo),
+        eqLow: t.mix.eqLow ?? 0,
+        eqMid: t.mix.eqMid ?? 0,
+        eqHigh: t.mix.eqHigh ?? 0,
+        comp: Boolean(t.mix.compEnabled),
+        reverb: Math.max(0, Math.min(1, (t.mix.reverbSend ?? 0) / 100)),
       });
-    } else {
-      void syncNativeMonitorSlot({
-        slot: 0,
-        enabled: false,
-        stereo: false,
-        inputChL: 0,
-        inputChR: 1,
-        gain: 0,
-        pan: 0,
-        muted: true,
-        solo: false,
-      });
-    }
+    });
 
-    if (!monitoredAudioTrack) {
+    void syncNativeMonitorChannels(nativeSlots);
+
+    if (nativeDuplexActive) {
+      // BUG-012: Native ASIO/WASAPI full-duplex owns monitoring; NEVER engage WebAudio ScriptProcessorNode
       studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
-    } else {
-      const hasVstFx = Boolean(
-        monitoredAudioTrack.mix.vstInserts?.some((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath)
-      );
-      if (hasVstFx) {
-        void midiLiveService.ensureAudioOutput();
-        studioAudioEngine.configureLiveInputMonitor({
-          mode: 'vst3',
-          gain: 0, // Zero dry pass-through in WebAudio when VST3 host returns wet signal
-          trackId: monitoredAudioTrack.id,
-          onBlock: (tid, l, r) => {
-            midiLiveService.sendMonitorAudioBlock(tid, l, r);
-          },
+      if (activeFxTapTrack) {
+        const tap = activeFxTapTrack as {
+          track: TrackState;
+          inL: number;
+          inR: number;
+          stereo: boolean;
+          monoSum: boolean;
+        };
+        void syncNativeInputTap({
+          enabled: true,
+          trackId: tap.track.id,
+          inputChL: tap.inL,
+          inputChR: tap.inR,
+          stereo: tap.stereo,
+          monoSum: tap.monoSum,
         });
       } else {
-        // Section 12 / BUG-004 strict contract: Mute ALWAYS silences monitoring too
-        const effGain = monitoredAudioTrack.mix.muted
-          ? 0
-          : faderToGain(monitoredAudioTrack.mix.volume);
-        studioAudioEngine.configureLiveInputMonitor({
-          mode: 'direct',
-          gain: effGain,
-          pan: monitoredAudioTrack.mix.pan,
-          trackId: monitoredAudioTrack.id,
-        });
+        void syncNativeInputTap({ enabled: false });
+      }
+    } else {
+      // WebAudio compatibility mode when no native ASIO/WASAPI duplex engine is open
+      void syncNativeInputTap({ enabled: false });
+      const monitoredAudioTrack = monitoredAudioTracks[0] ?? null;
+      if (!monitoredAudioTrack) {
+        studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
+      } else {
+        const hasVstFx = Boolean(
+          monitoredAudioTrack.mix.vstInserts?.some((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath)
+        );
+        if (hasVstFx) {
+          void midiLiveService.ensureAudioOutput();
+          studioAudioEngine.configureLiveInputMonitor({
+            mode: 'vst3',
+            gain: 0, // Zero dry pass-through in WebAudio when VST3 host returns wet signal
+            trackId: monitoredAudioTrack.id,
+            onBlock: (tid, l, r) => {
+              midiLiveService.sendMonitorAudioBlock(tid, l, r);
+            },
+          });
+        } else {
+          // Section 12 / BUG-004 strict contract: Mute ALWAYS silences monitoring too
+          const effGain = monitoredAudioTrack.mix.muted
+            ? 0
+            : faderToGain(monitoredAudioTrack.mix.volume);
+          studioAudioEngine.configureLiveInputMonitor({
+            mode: 'direct',
+            gain: effGain,
+            pan: monitoredAudioTrack.mix.pan,
+            trackId: monitoredAudioTrack.id,
+          });
+        }
       }
     }
-  }, [activeTracks, armedTrackId, hardware.settings.channelMode]);
+  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive]);
 
   useEffect(() => {
     void getAudioDeviceStatus().then((st) => {
@@ -1052,7 +1122,11 @@ export default function App() {
       // Fire realtime blockwise VSTi MIDI clip playback immediately (zero offline prerender wait!)
       void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec).then((res) => {
         const hasOtherAudio = candidates.some((t) => Boolean(t.audioBuffer || t.videoUrl));
-        if (res.missingVstiTracks.length > 0 && res.started === 0 && !hasOtherAudio) {
+        if (res.failedTracks.length > 0) {
+          const preview = res.failedTracks.slice(0, 3).join(', ');
+          const extra = res.failedTracks.length > 3 ? ` (+${res.failedTracks.length - 3})` : '';
+          setBannerNotice(`Atención VSTi: no se pudo iniciar reproducción en ${preview}${extra}. Revisa SIGNAL TRACE.`);
+        } else if (res.missingVstiTracks.length > 0 && res.started === 0 && !hasOtherAudio) {
           const preview = res.missingVstiTracks.slice(0, 3).join(', ');
           const extra = res.missingVstiTracks.length > 3 ? ` (+${res.missingVstiTracks.length - 3})` : '';
           setBannerNotice(`Transporte MIDI activo · Asigna un instrumento VSTi en Mezcla para escuchar: ${preview}${extra}.`);
@@ -1457,10 +1531,10 @@ export default function App() {
           const wavBlobObj = new Blob([wavAb], { type: 'audio/wav' });
           const audioBuffer = await studioAudioEngine.decodeAudioBlob(wavBlobObj);
           if (!audioBuffer) {
-            throw new Error(`No se pudo decodificar el canal nativo ${ch.channel}.`);
+            throw new Error(`No se pudo decodificar el canal nativo In ${ch.channel + 1}.`);
           }
           decodedEntries.push({
-            channel: ch.channel,
+            channel: ch.channel + 1, // BUG-008: C++ returns 0-based hardware index; UI & inputRoute are 1-based (In 1 = ch 0)
             blob: wavBlobObj,
             audioBuffer,
             durationSec: audioBuffer.duration,
@@ -1882,11 +1956,13 @@ export default function App() {
                     | 'wasapi-exclusive'
                     | 'asio'
                     | 'synthetic';
+                  const hwArmZeroBased = armedChannels.map((ch) => Math.max(0, Math.round(ch) - 1));
                   const res = await startNativeRecording({
                     backend: apiBackend,
                     device: hardware.settings.nativeAudioDeviceId || undefined,
-                    arm: armedChannels,
+                    arm: hwArmZeroBased,
                     sampleRate,
+                    block: bufferFrames,
                     format,
                     realtime: true,
                   });

@@ -7,14 +7,22 @@ import { midiLiveService, type LiveServiceSnapshot } from '../audio/midiLiveServ
 
 interface TraceRoute {
   trackId: number | string;
+  vstiInstanceId?: string | null;
+  stateHydrated?: boolean;
   deviceId: string;
   channel: number;
+  outputChannel?: number;
   monitorMode: string;
   armed: boolean;
+  playbackPlaying?: boolean;
+  clipNoteCount?: number;
   hasVstiStream: boolean;
   vstiPluginName: string | null;
   activeNoteCount: number;
   eventsDelivered: number;
+  eventsSentToVsti?: number;
+  preFaderPeak?: number;
+  postFaderPeak?: number;
   lastPeak: number;
   lastRms: number;
   muted: boolean;
@@ -23,8 +31,27 @@ interface TraceRoute {
   diagnosis: string;
 }
 
+interface TraceAudioMonitorRoute {
+  trackId: number | string;
+  pluginName: string | null;
+  insertCount?: number;
+  monitorMode: string;
+  armed: boolean;
+  muted?: boolean;
+  bypassed: boolean;
+  faulted: boolean;
+  faultReason: string | null;
+  inputPeak: number;
+  outputPeak: number;
+  blocksProcessed: number;
+}
+
 interface SignalTraceData {
   engineRunning: boolean;
+  nativeOutputActive?: boolean;
+  clockSource?: 'hrtime' | 'native-hardware';
+  hardwareClockTicks?: number;
+  lateRouteBlocks?: number;
   outputSinksConnected: number;
   sampleRate: number;
   blockSize: number;
@@ -41,8 +68,17 @@ interface SignalTraceData {
   testToneActive: boolean;
   diagnosticSynthEnabled: boolean;
   lastEngineError: string;
-  metrics: { p50Ms: number; p95Ms: number; p99Ms: number; xruns: number; droppedBlocks: number };
+  metrics: {
+    p50Ms: number;
+    p95Ms: number;
+    p99Ms: number;
+    xruns: number;
+    droppedBlocks: number;
+    clockSource?: string;
+    lateRouteBlocks?: number;
+  };
   routes: TraceRoute[];
+  audioMonitorRoutes?: TraceAudioMonitorRoute[];
 }
 
 const H = { 'x-jmc-studio': '1' };
@@ -113,8 +149,9 @@ export function SignalTracePanel() {
   function exportAnonymizedReport() {
     const report = {
       exportedAt: new Date().toISOString(),
-      product: 'JMC Studio ATLAS · PROJECT REVOLUTION',
+      product: 'JMC Studio ATLAS · UNIFIED CORE',
       realtimeBridge: {
+        nativeDuplexActive: liveSnap.nativeDuplexActive,
         wsConnected: liveSnap.wsConnected,
         audioOutputActive: liveSnap.audioOutputActive,
         webMidiActive: liveSnap.webMidiActive,
@@ -135,12 +172,37 @@ export function SignalTracePanel() {
     setNotice('Reporte de diagnóstico anonimizado exportado.');
   }
 
+  const nativeOut = Boolean(trace?.nativeOutputActive);
   const stages = [
-    { label: '1. MIDI Entrada', ok: liveSnap.webMidiActive || (trace?.midiEventsReceived ?? 0) > 0, detail: `${trace?.midiPortsConnected ?? 0} puertos · ${trace?.midiEventsReceived ?? 0} ev` },
-    { label: '2. Router MIDI', ok: (trace?.routes.length ?? 0) > 0, detail: `${trace?.midiEventsDelivered ?? 0} entregados / ${trace?.midiEventsFiltered ?? 0} filt.` },
-    { label: '3. Motor Realtime', ok: Boolean(trace?.engineRunning), detail: `${trace?.sampleRate ?? 48000} Hz / ${trace?.blockSize ?? 256} fr · p95 ${trace?.metrics?.p95Ms ?? 0} ms` },
-    { label: '4. Master Bus', ok: (trace?.masterPeak ?? 0) > 0.0005, detail: `${dbLabel(trace?.masterPeak ?? 0)} · ${trace?.blocksRendered ?? 0} bloques` },
-    { label: '5. Salida Audio', ok: liveSnap.wsConnected && liveSnap.audioOutputActive, detail: liveSnap.audioOutputActive ? `AudioWorklet activo · ${liveSnap.pcmBlocksReceived} blq` : 'Haz clic en la ventana para activar salida' },
+    {
+      label: '1. MIDI Entrada',
+      ok: liveSnap.webMidiActive || (trace?.midiEventsReceived ?? 0) > 0,
+      detail: `${trace?.midiPortsConnected ?? 0} puertos · ${trace?.midiEventsReceived ?? 0} ev`,
+    },
+    {
+      label: '2. Router MIDI',
+      ok: (trace?.routes.length ?? 0) > 0,
+      detail: `${trace?.midiEventsDelivered ?? 0} entregados / ${trace?.midiEventsFiltered ?? 0} filt.`,
+    },
+    {
+      label: '3. Motor & Reloj',
+      ok: Boolean(trace?.engineRunning),
+      detail: `${trace?.clockSource === 'native-hardware' ? 'ASIO HW CLK' : 'HRTIME'} · ${trace?.sampleRate ?? 48000} Hz/${trace?.blockSize ?? 256} · p95 ${trace?.metrics?.p95Ms ?? 0} ms`,
+    },
+    {
+      label: '4. Master Bus',
+      ok: (trace?.masterPeak ?? 0) > 0.0005,
+      detail: `${dbLabel(trace?.masterPeak ?? 0)} · ${trace?.blocksRendered ?? 0} blq · late:${trace?.lateRouteBlocks ?? 0}`,
+    },
+    {
+      label: '5. Salida Audio',
+      ok: nativeOut || (liveSnap.wsConnected && liveSnap.audioOutputActive),
+      detail: nativeOut
+        ? `ASIO/WASAPI Nativo (Master único · WebAudio muteado)`
+        : liveSnap.audioOutputActive
+        ? `WebAudio compatibilidad · ${liveSnap.pcmBlocksReceived} blq`
+        : 'Haz clic en la ventana para activar salida',
+    },
   ];
 
   return (
@@ -211,7 +273,7 @@ export function SignalTracePanel() {
         ))}
       </div>
 
-      {/* Per-Track Route Diagnostics */}
+      {/* Per-Track MIDI/VSTi Route Diagnostics */}
       <div className="space-y-1">
         <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wide">
           Rutas MIDI / VSTi Activas ({trace?.routes.length ?? 0})
@@ -225,10 +287,14 @@ export function SignalTracePanel() {
             {trace.routes.map((r) => (
               <div key={String(r.trackId)} className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[11px] flex-wrap">
                 <span>
-                  Pista #{r.trackId} · {r.vstiPluginName || 'Sin VSTi'} · Mon:{r.monitorMode.toUpperCase()}
+                  Pista #{r.trackId} · {r.vstiPluginName || 'Sin VSTi'}
+                  {r.vstiInstanceId ? ` [${r.vstiInstanceId.slice(0, 10)}]` : ''}
+                  {r.stateHydrated ? ' · State✓' : ''}
+                  {' · '}Mon:{r.monitorMode.toUpperCase()}
+                  {r.playbackPlaying ? ` · PLAY(${r.clipNoteCount ?? 0}n)` : ''}
                 </span>
                 <span className="text-zinc-400">
-                  MIDI:{r.eventsDelivered} · Pico:{dbLabel(r.lastPeak)}
+                  MIDI:{r.eventsDelivered}→VSTi:{r.eventsSentToVsti ?? 0} · Pre:{dbLabel(r.preFaderPeak ?? r.lastPeak)} / Post:{dbLabel(r.postFaderPeak ?? r.lastPeak)}
                 </span>
                 <span className={r.lastPeak > 0.0005 ? 'text-emerald-400' : 'text-amber-300'}>
                   {r.diagnosis}
@@ -238,6 +304,30 @@ export function SignalTracePanel() {
           </div>
         )}
       </div>
+
+      {/* Active Audio/Vocal VST3 FX Monitor Chains (BUG-012) */}
+      {trace?.audioMonitorRoutes && trace.audioMonitorRoutes.length > 0 && (
+        <div className="space-y-1">
+          <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wide">
+            Monitoreo Vocal / Audio con Cadena VST3 FX ({trace.audioMonitorRoutes.length})
+          </div>
+          <div className="space-y-1 max-h-28 overflow-y-auto">
+            {trace.audioMonitorRoutes.map((s) => (
+              <div key={String(s.trackId)} className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-zinc-900 border border-zinc-800 font-mono text-[11px] flex-wrap">
+                <span>
+                  Pista #{s.trackId} · {s.pluginName || 'Sin FX'} ({s.insertCount ?? 1} insertos) · Mon:{s.monitorMode.toUpperCase()}
+                </span>
+                <span className="text-zinc-400">
+                  In:{dbLabel(s.inputPeak)} → Out:{dbLabel(s.outputPeak)} · Blq:{s.blocksProcessed}
+                </span>
+                <span className={s.faulted ? 'text-red-400' : s.outputPeak > 0.0005 ? 'text-emerald-400' : 'text-amber-300'}>
+                  {s.faulted ? `Fallo aislado: ${s.faultReason}` : s.muted ? 'Muteado' : s.outputPeak > 0.0005 ? 'OK · FX en tiempo real' : 'Esperando señal de micrófono'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {trace?.diagnosticSynthEnabled && (
         <p className="text-[11px] text-amber-300 bg-amber-950/30 border border-amber-500/30 rounded px-2 py-1">
