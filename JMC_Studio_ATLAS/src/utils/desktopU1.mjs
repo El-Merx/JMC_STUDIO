@@ -12,7 +12,7 @@ const requestedDevices=new WeakMap();
 export function rememberStreamDevice(stream,id){if(stream)requestedDevices.set(stream,id||'');return stream}
 export function streamMatches(stream,id){const track=stream?.getAudioTracks?.()[0];if(!track||track.readyState==='ended')return false;const wanted=id||'';const actual=track.getSettings?.().deviceId||'';return requestedDevices.get(stream)===wanted||(!!wanted&&actual===wanted)}
 export function readRoute(id){const r=readPref('slot-'+id,null);return r&&typeof r.device==='string'&&((Number.isInteger(r.left)&&Number.isInteger(r.right))||(r.left===null&&r.right===null))?r:null}
-export function saveRoute(id,route){return writePref('slot-'+id,route)}
+export function saveRoute(id,route){const ok=writePref('slot-'+id,route);if(ok&&typeof window!=='undefined'){try{window.dispatchEvent(new CustomEvent('jmc:input-route-changed',{detail:{id,route}}))}catch{}}return ok}
 export function captureRoute(id,stream,device){const route=readRoute(id);if(!route)return null;if(!streamMatches(stream,route.device))throw Error('La entrada guardada de esta cámara corresponde a otro dispositivo. Actívala nuevamente en el inspector.');if(route.left===null&&route.right===null)return null;const count=actualChannels(stream);if(!count||route.left<0||route.right<0||route.left>=count||route.right>=count)throw Error('La interfaz no expone los canales guardados de esta cámara. Revisa la entrada antes de grabar.');return route}
 // Strict SMF reader: view only, no changes to the original MIDI or rendered audio.
 function decodeName(bytes){try{return new TextDecoder('utf-8',{fatal:true}).decode(bytes)}catch{return new TextDecoder('windows-1252').decode(bytes)}}

@@ -182,7 +182,7 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstIn
 
       if (p === '/api/live/vsti/state' && req.method === 'POST') {
         const body = await readJson(req, 16 * 1024 * 1024);
-        return sendJson(res, 200, engine.updateVstiRouteState(body.trackId, body.stateBase64));
+        return sendJson(res, 200, await engine.updateVstiRouteState(body.trackId, body.stateBase64));
       }
 
       if (p === '/api/live/master' && req.method === 'POST') {

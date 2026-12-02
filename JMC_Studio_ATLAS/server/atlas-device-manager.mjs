@@ -235,19 +235,29 @@ export function createAtlasDeviceManager(opts = {}) {
     }
   }
 
+  const micTapInFlightTracks = new Set();
+
   function handleIncomingTcpBinary(rxState, chunk) {
     rxState.buf = rxState.buf.length > 0 ? Buffer.concat([rxState.buf, chunk]) : chunk;
     while (rxState.buf.length >= 4) {
       const magic = rxState.buf.readUInt32LE(0);
       if (magic === MAGIC_JMCK) {
-        if (rxState.buf.length < 16) return;
+        if (rxState.buf.length < 32) return;
         const frames = rxState.buf.readUInt32LE(4);
         const extReadable = rxState.buf.readUInt32LE(8);
         const seq = rxState.buf.readUInt32LE(12);
-        rxState.buf = rxState.buf.subarray(16);
+        const sessionId = rxState.buf.readUInt32LE(16);
+        const clockEpoch = rxState.buf.readUInt32LE(20);
+        const absLo = rxState.buf.readUInt32LE(24);
+        const absHi = rxState.buf.readUInt32LE(28);
+        const absSamplePos = absHi * 4294967296 + absLo;
+        rxState.buf = rxState.buf.subarray(32);
         clockTicksReceived++;
+        activeInfo.sessionId = sessionId;
+        activeInfo.clockEpoch = clockEpoch;
+        activeInfo.absSamplePos = absSamplePos;
         if (liveEngineRef?.onHardwareClockTick && activeInfo.running && pcmBridgeConnected) {
-          liveEngineRef.onHardwareClockTick(frames, extReadable, seq);
+          liveEngineRef.onHardwareClockTick({ frames, extReadable, seq, sessionId, clockEpoch, absSamplePos });
         }
         continue;
       }
@@ -269,13 +279,14 @@ export function createAtlasDeviceManager(opts = {}) {
         }
         rxState.buf = rxState.buf.subarray(need);
         micTapFramesReceived += frames;
-        // BUG-012: Feed physical ASIO microphone block directly into VST3 FX insert chain (e.g. MANTRA)
-        if (liveEngineRef?.processMonitorBlock && !micTapInFlight) {
-          micTapInFlight = true;
+        // Multi-track per-track FX tap dispatch (independent tracks NEVER block each other)
+        const tKey = String(trackId);
+        if (liveEngineRef?.processMonitorBlock && !micTapInFlightTracks.has(tKey)) {
+          micTapInFlightTracks.add(tKey);
           void liveEngineRef
             .processMonitorBlock(trackId, L, R, { enqueueToMaster: true })
             .catch(() => {})
-            .finally(() => { micTapInFlight = false; });
+            .finally(() => { micTapInFlightTracks.delete(tKey); });
         }
         continue;
       }
@@ -374,11 +385,13 @@ export function createAtlasDeviceManager(opts = {}) {
       'mainOutputPairLeft', 'mainOutputPairRight', 'inputLatencyFrames', 'outputLatencyFrames',
       'discrepancyReason', 'disconnected', 'resetRequested', 'bufferSizeChanged',
       'resyncRequested', 'latenciesChanged', 'lastAsioSelector',
+      'sessionId', 'clockEpoch', 'absSamplePos', 'clockDiscontinuities', 'supportsHardwareTimeInfo',
       'callbackCount', 'lastCallbackUs', 'dspLoadPct',
       'xruns', 'underruns', 'overruns', 'extUnderruns', 'extOverruns',
       'extRingFrames', 'extRingCapacity', 'extFramesPushed',
-      'masterPeakL', 'masterPeakR', 'recording', 'capturedFrames', 'recordOverrunFrames',
-      'tapEnabled', 'tapTrackId', 'inputPeaks', 'loopback',
+      'masterPeakL', 'masterPeakR', 'recording', 'firstSamplePos', 'receivedFrames',
+      'capturedFrames', 'recordOverrunFrames', 'recordGapCount',
+      'tapEnabled', 'tapTrackId', 'activeTaps', 'inputPeaks', 'loopback',
     ];
     for (const k of keys) {
       if (ev[k] !== undefined) activeInfo[k] = ev[k];
@@ -471,6 +484,9 @@ export function createAtlasDeviceManager(opts = {}) {
       fallbackActive: state === 'webaudio_active',
       clockTicksReceived,
       micTapFramesReceived,
+      sessionId: activeInfo.sessionId ?? 0,
+      clockEpoch: activeInfo.clockEpoch ?? 1,
+      absSamplePos: activeInfo.absSamplePos ?? 0,
       lastError,
       requested: { ...persistedConfig },
       active: {
@@ -481,6 +497,7 @@ export function createAtlasDeviceManager(opts = {}) {
       latency,
       monitorSlots: [...monitorSlots.entries()].map(([slot, cfg]) => ({ slot, ...cfg })),
       inputTap: { ...inputTapConfig },
+      inputTaps: [...inputTapsList],
       master: { ...masterConfig },
       configFile,
     };
@@ -715,6 +732,9 @@ export function createAtlasDeviceManager(opts = {}) {
         effectiveBuffer: activeInfo.effectiveBuffer,
         arm: cleanArm,
         format: format === 'pcm24' ? 'pcm24' : 'float32',
+        sessionId: ev.sessionId ?? activeInfo.sessionId ?? 0,
+        clockEpoch: ev.clockEpoch ?? activeInfo.clockEpoch ?? 1,
+        armSamplePos: ev.armSamplePos ?? activeInfo.absSamplePos ?? 0,
       };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -813,6 +833,8 @@ export function createAtlasDeviceManager(opts = {}) {
     return { ok: true, count: activeSlots.size, results };
   }
 
+  let inputTapsList = [];
+
   function setInputTap(cfg = {}) {
     inputTapConfig = {
       enabled: Boolean(cfg.enabled),
@@ -822,8 +844,30 @@ export function createAtlasDeviceManager(opts = {}) {
       stereo: Boolean(cfg.stereo),
       monoSum: Boolean(cfg.monoSum),
     };
+    inputTapsList = inputTapConfig.enabled ? [{ ...inputTapConfig }] : [];
     const sent = sendCommand({ cmd: 'set_input_tap', ...inputTapConfig });
     return { ok: true, appliedToNative: sent, inputTap: { ...inputTapConfig } };
+  }
+
+  function setInputTaps(taps = []) {
+    const normalized = (Array.isArray(taps) ? taps : [])
+      .slice(0, 8)
+      .map((cfg) => ({
+        enabled: cfg.enabled !== false,
+        trackId: Math.max(0, Math.round(Number(cfg.trackId) || 0)),
+        inputChL: Math.max(0, Math.round(Number(cfg.inputChL) || 0)),
+        inputChR: Math.max(0, Math.round(Number(cfg.inputChR ?? cfg.inputChL) || 0)),
+        stereo: Boolean(cfg.stereo),
+        monoSum: Boolean(cfg.monoSum),
+      }));
+    inputTapsList = normalized;
+    if (normalized.length > 0) {
+      inputTapConfig = { ...normalized[0] };
+    } else {
+      inputTapConfig = { ...inputTapConfig, enabled: false };
+    }
+    const sent = sendCommand({ cmd: 'set_input_taps', taps: normalized });
+    return { ok: true, appliedToNative: sent, count: normalized.length, taps: normalized };
   }
 
   function setMaster(cfg = {}) {
@@ -926,6 +970,10 @@ export function createAtlasDeviceManager(opts = {}) {
         const body = await readJson(req);
         return sendJson(res, 200, setInputTap(body));
       }
+      if (p === '/api/audio/device/input-taps' && req.method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, setInputTaps(body.taps || []));
+      }
       if (p === '/api/audio/device/master' && req.method === 'POST') {
         const body = await readJson(req);
         return sendJson(res, 200, setMaster(body));
@@ -976,6 +1024,7 @@ export function createAtlasDeviceManager(opts = {}) {
     setMonitorChannel,
     setMonitorChannels,
     setInputTap,
+    setInputTaps,
     setMaster,
     pushMasterPcm,
     runLoopbackCalibration,

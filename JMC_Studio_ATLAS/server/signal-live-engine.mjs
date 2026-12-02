@@ -750,7 +750,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
       try { await stream.close(); } catch { /* ignore */ }
       stream = null;
     } else if (stream && !stream.faulted && effStateBase64 && effStateBase64 !== prev?.stateBase64) {
-      stream.setStateBase64?.(effStateBase64);
+      await stream.setStateBase64?.(effStateBase64);
     }
 
     const effOutputBusMask =
@@ -819,11 +819,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
       playbackActivePitches: prev?.playbackActivePitches ?? new Map(), // `${ch}:${pitch}` -> { pitch, channel, endSec }
     };
     midiRoutes.set(key, route);
+    const realStateAccepted = Boolean(route.stream?.stateAccepted);
     return {
       ok: true,
       trackId,
       vstiInstanceId: route.vstiInstanceId,
-      stateHydrated: Boolean(route.stateBase64),
+      stateHydrated: realStateAccepted,
+      stateAccepted: realStateAccepted,
+      stateError: route.stream?.stateError ?? null,
       deviceId: route.deviceId,
       channel: route.channel,
       outputChannel: route.outputChannel,
@@ -1917,23 +1920,33 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
     return { ok: true, trackId, pendingCount: Object.keys(route.pendingParams).length };
   }
 
-  function updateVstiRouteState(trackId, stateBase64) {
+  async function updateVstiRouteState(trackId, stateBase64) {
     const route = midiRoutes.get(String(trackId));
     if (!route?.stream || route.stream.faulted) {
-      return { ok: false, message: `No hay VSTi stream activo en pista ${trackId}.` };
+      return { ok: false, accepted: false, message: `No hay VSTi stream activo en pista ${trackId}.` };
     }
     route.stateBase64 = stateBase64;
-    const ok = typeof route.stream.setStateBase64 === 'function' ? route.stream.setStateBase64(stateBase64) : false;
-    return { ok, trackId };
+    const res = typeof route.stream.setStateBase64 === 'function'
+      ? await route.stream.setStateBase64(stateBase64)
+      : { ok: false, accepted: false, error: 'setState_not_supported' };
+    return {
+      ok: Boolean(res?.ok),
+      accepted: Boolean(res?.accepted),
+      error: res?.error || null,
+      trackId,
+    };
   }
 
   function getSignalTrace() {
     const routes = [...midiRoutes.values()].map((r) => {
       const prePk = Number((r.preFaderPeak || 0).toFixed(4));
       const postPk = Number(r.lastPeak.toFixed(4));
+      const realStateAccepted = Boolean(r.stream?.stateAccepted);
+      const realStateError = r.stream?.stateError ?? null;
       let diagnosis = 'Esperando notas MIDI';
       if (!r.stream && !diagnosticSynthEnabled) diagnosis = 'Sin instrumento VSTi cargado';
       else if (r.stream?.faulted) diagnosis = `Plugin aislado por fallo: ${r.stream.faulted.error || 'fault'}`;
+      else if (realStateError) diagnosis = `Estado/preset rechazado por el plugin: ${realStateError}`;
       else if (r.muted) diagnosis = 'Pista silenciada (Mute)';
       else if (postPk > 0.0005) diagnosis = 'OK · Generando audio';
       else if (prePk > 0.0005 && postPk <= 0.0005) diagnosis = 'VSTi genera audio pero la ganancia/solo silencia la pista';
@@ -1943,7 +1956,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
       return {
         trackId: r.trackId,
         vstiInstanceId: r.vstiInstanceId ?? null,
-        stateHydrated: Boolean(r.stateBase64),
+        stateHydrated: realStateAccepted,
+        stateAccepted: realStateAccepted,
+        stateError: realStateError,
         deviceId: r.deviceId,
         channel: r.channel,
         monitorMode: r.monitorMode,
@@ -2161,7 +2176,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null } = {}) {
         midiRoutes: [...midiRoutes.values()].map((r) => ({
           trackId: r.trackId,
           vstiInstanceId: r.vstiInstanceId ?? null,
-          stateHydrated: Boolean(r.stateBase64),
+          stateHydrated: Boolean(r.stream?.stateAccepted),
+          stateAccepted: Boolean(r.stream?.stateAccepted),
+          stateError: r.stream?.stateError ?? null,
           deviceId: r.deviceId,
           channel: r.channel,
           outputChannel: r.outputChannel ?? 0,

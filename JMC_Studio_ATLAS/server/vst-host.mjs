@@ -189,9 +189,18 @@ export function openPluginStream({
       else reject(errOrApi);
     };
 
+    const stateAckQueue = [];
+    let stateAccepted = false;
+    let stateError = null;
+
     const fault = (info) => {
       const enriched = { ...info, stderrTail: stderrTail.trim() || undefined };
       if (!faulted) faulted = enriched;
+      while (stateAckQueue.length > 0) {
+        const s = stateAckQueue.shift();
+        clearTimeout(s.timer);
+        s.resolve({ ok: false, accepted: false, error: enriched.error || 'plugin_fault' });
+      }
       if (pending) {
         const p = pending;
         pending = null;
@@ -211,15 +220,43 @@ export function openPluginStream({
           try { child.kill(); } catch { /* ignore */ }
           return;
         }
-        // BUG-010/011/012: Immediately hydrate plugin stream with canonical GUI/project preset state before block 0
         if (typeof stateBase64 === 'string' && stateBase64.trim()) {
-          api.setStateBase64(stateBase64);
+          void api.setStateBase64(stateBase64).then((res) => {
+            if (!res.ok) {
+              stateAccepted = false;
+              stateError = res.error || 'setState_rejected';
+            }
+            finishReady(true, api);
+          });
+          return;
         }
         finishReady(true, api);
       }
-      while (pending) {
-        if (buf.length < 8) return;
+      while (buf.length >= 8) {
         const frames = buf.readUInt32LE(0);
+        // Binary state ACK sentinel (0xFFFFFFFC | u32 ok(0/1) | u32 errLen | utf8 err)
+        if (frames === 0xfffffffc) {
+          if (buf.length < 12) return;
+          const okFlag = buf.readUInt32LE(4) === 1;
+          const errLen = buf.readUInt32LE(8);
+          if (errLen > 65536) {
+            buf = Buffer.alloc(0);
+            fault({ error: 'corrupt_state_ack', isolated: true });
+            return;
+          }
+          if (buf.length < 12 + errLen) return;
+          const errMsg = errLen > 0 ? buf.subarray(12, 12 + errLen).toString('utf8') : null;
+          buf = buf.subarray(12 + errLen);
+          stateAccepted = okFlag;
+          stateError = okFlag ? null : (errMsg || 'setState_failed');
+          const waiter = stateAckQueue.shift();
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            waiter.resolve({ ok: okFlag, accepted: okFlag, error: stateError });
+          }
+          continue;
+        }
+        if (!pending) return;
         // S07: Clean binary error sentinel (0xFFFFFFFF | u32 errByteLen | utf8 JSON error)
         if (frames === 0xffffffff) {
           const errLen = buf.readUInt32LE(4);
@@ -282,6 +319,8 @@ export function openPluginStream({
       get outputBusCount() { return Number(ready?.outputBusCount ?? 1); },
       get faulted() { return faulted; },
       get stderrTail() { return stderrTail.trim(); },
+      get stateAccepted() { return stateAccepted; },
+      get stateError() { return stateError; },
       setOutputBusMask(mask = 1) {
         if (faulted || closed) return false;
         const ctrlBuf = Buffer.allocUnsafe(12);
@@ -295,20 +334,46 @@ export function openPluginStream({
           return false;
         }
       },
-      setStateBase64(stateB64) {
-        if (faulted || closed || typeof stateB64 !== 'string' || !stateB64.trim()) return false;
+      setStateBase64(stateB64, ackTimeoutMs = 15000) {
+        if (faulted || closed || typeof stateB64 !== 'string' || !stateB64.trim()) {
+          stateAccepted = false;
+          stateError = 'invalid_or_closed_stream';
+          return Promise.resolve({ ok: false, accepted: false, error: stateError });
+        }
         const raw = Buffer.from(stateB64, 'base64');
-        if (raw.length === 0 || raw.length > 64 * 1024 * 1024) return false;
+        if (raw.length === 0 || raw.length > 64 * 1024 * 1024) {
+          stateAccepted = false;
+          stateError = 'invalid_state_length';
+          return Promise.resolve({ ok: false, accepted: false, error: stateError });
+        }
         const hdr = Buffer.allocUnsafe(12);
         hdr.writeUInt32LE(0xfffffffc, 0);
         hdr.writeUInt32LE(raw.length >>> 0, 4);
         hdr.writeUInt32LE(0, 8);
-        try {
-          child.stdin.write(Buffer.concat([hdr, raw]));
-          return true;
-        } catch {
-          return false;
-        }
+        return new Promise((resolveAck) => {
+          const entry = {
+            resolve: resolveAck,
+            timer: setTimeout(() => {
+              const idx = stateAckQueue.indexOf(entry);
+              if (idx >= 0) stateAckQueue.splice(idx, 1);
+              stateAccepted = false;
+              stateError = 'state_ack_timeout';
+              resolveAck({ ok: false, accepted: false, error: 'state_ack_timeout' });
+            }, ackTimeoutMs),
+          };
+          entry.timer.unref?.();
+          stateAckQueue.push(entry);
+          try {
+            child.stdin.write(Buffer.concat([hdr, raw]));
+          } catch (e) {
+            const idx = stateAckQueue.indexOf(entry);
+            if (idx >= 0) stateAckQueue.splice(idx, 1);
+            clearTimeout(entry.timer);
+            stateAccepted = false;
+            stateError = e?.message || 'stdin_write_failed';
+            resolveAck({ ok: false, accepted: false, error: stateError });
+          }
+        });
       },
       setTransport({ playing: isPlaying = true, tempo: bpm = 120, sigNum: num = 4, sigDen: den = 4 } = {}) {
         if (faulted || closed) return false;

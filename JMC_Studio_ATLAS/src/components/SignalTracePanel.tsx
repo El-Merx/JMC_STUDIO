@@ -9,6 +9,8 @@ interface TraceRoute {
   trackId: number | string;
   vstiInstanceId?: string | null;
   stateHydrated?: boolean;
+  stateAccepted?: boolean;
+  stateError?: string | null;
   deviceId: string;
   channel: number;
   outputChannel?: number;
@@ -289,7 +291,7 @@ export function SignalTracePanel() {
                 <span>
                   Pista #{r.trackId} · {r.vstiPluginName || 'Sin VSTi'}
                   {r.vstiInstanceId ? ` [${r.vstiInstanceId.slice(0, 10)}]` : ''}
-                  {r.stateHydrated ? ' · State✓' : ''}
+                  {r.stateAccepted || r.stateHydrated ? ' · State✓' : r.stateError ? ` · State✗(${r.stateError})` : ''}
                   {' · '}Mon:{r.monitorMode.toUpperCase()}
                   {r.playbackPlaying ? ` · PLAY(${r.clipNoteCount ?? 0}n)` : ''}
                 </span>

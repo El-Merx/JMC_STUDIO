@@ -45,7 +45,7 @@ import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
 import {
   getAudioDeviceStatus,
-  syncNativeInputTap,
+  syncNativeInputTaps,
   syncNativeMaster,
   syncNativeMonitorChannels,
   type NativeMonitorSlotConfig,
@@ -643,6 +643,12 @@ export default function App() {
    */
   // Persistent global SIGNAL LIVE realtime audio & physical MIDI service (REV-01)
   const [nativeDuplexActive, setNativeDuplexActive] = useState<boolean>(() => midiLiveService.getSnapshot().nativeDuplexActive);
+  const [inputRouteVersion, setInputRouteVersion] = useState(0);
+  useEffect(() => {
+    const onRouteChanged = () => setInputRouteVersion((v) => v + 1);
+    window.addEventListener('jmc:input-route-changed', onRouteChanged);
+    return () => window.removeEventListener('jmc:input-route-changed', onRouteChanged);
+  }, []);
 
   useEffect(() => {
     midiLiveService.start();
@@ -670,7 +676,8 @@ export default function App() {
       activeTracks.find((t) => isMidiOrVsti(t));
     void midiLiveService.setSelectedTrack(selectedMidiTrack?.id ?? null);
 
-    // BUG-017 + BUG-012: Sync ALL monitored audio/vocal tracks across native C++17 duplex slots 0..15
+    // BUG-018: Single source of truth for physical input routing (readRoute -> track.inputRoute -> hardware.settings.channelMode)
+    // Strict mono channel isolation by default: selecting Input 1 mono NEVER reads or sums Input 2.
     const chMode = hardware.settings.channelMode;
     const isAudioMonitored = (t: TrackState) => {
       if (t.isInstrumentTrack) return false;
@@ -680,46 +687,66 @@ export default function App() {
     const monitoredAudioTracks = activeTracks.filter(isAudioMonitored);
 
     const resolveTrackInputChannels = (t: TrackState) => {
-      const stereo = Boolean(t.mix.stereoInput) || (!t.inputRoute?.mono && chMode === 'stereo');
-      const monoSum = !t.inputRoute && chMode === 'mono_sum';
-      const inL =
-        t.inputRoute?.leftChannel != null
-          ? Math.max(0, t.inputRoute.leftChannel - 1)
-          : chMode === 'mono_right'
-          ? 1
-          : 0;
-      const inR =
-        t.inputRoute?.rightChannel != null
-          ? Math.max(0, t.inputRoute.rightChannel - 1)
-          : stereo || monoSum
-          ? inL + 1
-          : inL;
-      return { stereo, monoSum, inL, inR };
+      // Priority 1: Per-camera/per-track saved physical route in desktopU1 (0-based left/right)
+      const savedSlotRoute = readRoute(t.id);
+      if (savedSlotRoute && Number.isInteger(savedSlotRoute.left) && Number.isInteger(savedSlotRoute.right)) {
+        const inL = Math.max(0, savedSlotRoute.left as number);
+        const inR = Math.max(0, savedSlotRoute.right as number);
+        const stereo = inL !== inR;
+        return { stereo, monoSum: false, inL, inR };
+      }
+      // Priority 2: Explicit track.inputRoute (1-based leftChannel/rightChannel)
+      if (t.inputRoute?.leftChannel != null) {
+        const inL = Math.max(0, t.inputRoute.leftChannel - 1);
+        const rawR = t.inputRoute.rightChannel != null ? Math.max(0, t.inputRoute.rightChannel - 1) : inL;
+        const stereo = !t.inputRoute.mono && rawR !== inL;
+        return { stereo, monoSum: false, inL, inR: stereo ? rawR : inL };
+      }
+      // Priority 3: Global hardware channelMode (never silently force mono_sum unless explicitly selected)
+      if (Boolean(t.mix.stereoInput) || chMode === 'stereo') {
+        return { stereo: true, monoSum: false, inL: 0, inR: 1 };
+      }
+      if (chMode === 'mono_right') {
+        return { stereo: false, monoSum: false, inL: 1, inR: 1 };
+      }
+      if (chMode === 'mono_sum') {
+        return { stereo: false, monoSum: true, inL: 0, inR: 1 };
+      }
+      return { stereo: false, monoSum: false, inL: 0, inR: 0 };
     };
 
     const nativeSlots: NativeMonitorSlotConfig[] = [];
-    let activeFxTapTrack: {
-      track: TrackState;
-      inL: number;
-      inR: number;
+    const activeFxTaps: Array<{
+      enabled: boolean;
+      trackId: number;
+      inputChL: number;
+      inputChR: number;
       stereo: boolean;
       monoSum: boolean;
-    } | null = null;
+    }> = [];
 
     monitoredAudioTracks.slice(0, 16).forEach((t, idx) => {
       const { stereo, monoSum, inL, inR } = resolveTrackInputChannels(t);
       const hasVstFx = Boolean(
         t.mix.vstInserts?.some((v) => !v.isInstrument && v.enabled && !v.bypassed && v.pluginPath)
       );
-      if (hasVstFx && !t.mix.muted && !activeFxTapTrack) {
-        activeFxTapTrack = { track: t, inL, inR, stereo, monoSum };
+      const canTapFx = hasVstFx && !t.mix.muted && activeFxTaps.length < 8;
+      if (canTapFx) {
+        activeFxTaps.push({
+          enabled: true,
+          trackId: t.id,
+          inputChL: inL,
+          inputChR: inR,
+          stereo,
+          monoSum,
+        });
       }
       nativeSlots.push({
         slot: idx,
         enabled: !t.mix.muted,
         stereo,
         monoSum,
-        extFxBypass: hasVstFx, // BUG-012: Suppress dry C++ sum when wet VST3 FX chain (e.g. MANTRA) returns via extPcmRing
+        extFxBypass: canTapFx, // Only bypass dry C++ sum on tracks actively tapped into Node VST3 FX chain
         inputChL: inL,
         inputChR: inR,
         gain: faderToGain(t.mix.volume),
@@ -739,28 +766,10 @@ export default function App() {
     if (nativeDuplexActive) {
       // BUG-012: Native ASIO/WASAPI full-duplex owns monitoring; NEVER engage WebAudio ScriptProcessorNode
       studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
-      if (activeFxTapTrack) {
-        const tap = activeFxTapTrack as {
-          track: TrackState;
-          inL: number;
-          inR: number;
-          stereo: boolean;
-          monoSum: boolean;
-        };
-        void syncNativeInputTap({
-          enabled: true,
-          trackId: tap.track.id,
-          inputChL: tap.inL,
-          inputChR: tap.inR,
-          stereo: tap.stereo,
-          monoSum: tap.monoSum,
-        });
-      } else {
-        void syncNativeInputTap({ enabled: false });
-      }
+      void syncNativeInputTaps(activeFxTaps);
     } else {
       // WebAudio compatibility mode when no native ASIO/WASAPI duplex engine is open
-      void syncNativeInputTap({ enabled: false });
+      void syncNativeInputTaps([]);
       const monitoredAudioTrack = monitoredAudioTracks[0] ?? null;
       if (!monitoredAudioTrack) {
         studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
@@ -792,7 +801,7 @@ export default function App() {
         }
       }
     }
-  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive]);
+  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive, inputRouteVersion]);
 
   useEffect(() => {
     void getAudioDeviceStatus().then((st) => {
@@ -1134,9 +1143,11 @@ export default function App() {
       });
 
       const audioOnlySignalTracks = candidates.filter((t) => Boolean(t.audioBuffer) && (t.mix.vstInserts?.length || t.mix.dspChain?.length));
+      const signalGraphTrackIds = new Set<number>();
       if (audioOnlySignalTracks.length > 0 && studioAudioEngine.usesSignalGraph(audioOnlySignalTracks)) {
         let maxEndSec = fromTimeSec + 1;
         for (const t of audioOnlySignalTracks) {
+          signalGraphTrackIds.add(t.id);
           const baseEnd = (t.startSec ?? 0) + (t.audioBuffer?.duration ?? t.durationSec ?? 0);
           if (baseEnd > maxEndSec) maxEndSec = baseEnd;
           for (const reg of t.clipRegions ?? []) {
@@ -1151,10 +1162,9 @@ export default function App() {
             console.error('SIGNAL Graph playback error:', e);
             setBannerNotice(e instanceof Error ? e.message : 'Error reproduciendo grafo SIGNAL/VST3.');
           });
-        return;
       }
       for(const {track,audible,buffer,plan} of sessionPlaybackPlan(activeTracksRef.current,fromTimeSec,excludeTrackId)){
-        if(track.id===excludeTrackId)continue;
+        if(track.id===excludeTrackId || signalGraphTrackIds.has(track.id))continue;
         studioAudioEngine.updateTrackMix(track.id,track.mix,audible);
         if(buffer&&plan?.shouldPlay)studioAudioEngine.startTrackBuffer(track.id,buffer,anchorAudioTime+plan.delayBeforePlaySec,plan.mediaTimeSec);
       }
@@ -1541,34 +1551,52 @@ export default function App() {
           });
         }
 
+        const latencyCompSec = Math.max(0, (hardware.settings.recordingLatencyCompMs ?? 0) / 1000);
+        const targetTrackId = recordingTrackIdRef.current;
+
         if (decodedEntries.length > 0) {
           setTracks((prev) => {
             const next = [...prev];
             let maxId = next.reduce((m, t) => Math.max(m, t.id), 7);
             const palette = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#f97316', '#22d3ee', '#c084fc'];
+            let assignedToTarget = false;
+
             for (const entry of decodedEntries) {
-              const existingIdx = next.findIndex(
-                (t) => t.audioOnly && t.inputRoute?.leftChannel === entry.channel
-              );
               const url = URL.createObjectURL(entry.blob);
-              if (existingIdx >= 0) {
-                const prevTrack = next[existingIdx];
-                if (prevTrack.videoUrl) try { URL.revokeObjectURL(prevTrack.videoUrl); } catch {}
-                next[existingIdx] = {
+              const trimOffset = Math.min(latencyCompSec, Math.max(0, entry.durationSec - 0.05));
+              // Non-destructive rule: if a single armed target track is empty, populate it;
+              // NEVER destructively overwrite an unrelated track just because it shares leftChannel!
+              const targetIdx =
+                !assignedToTarget && targetTrackId != null
+                  ? next.findIndex((t) => t.id === targetTrackId && !t.blob && !t.audioBuffer)
+                  : -1;
+
+              if (targetIdx >= 0) {
+                assignedToTarget = true;
+                const prevTrack = next[targetIdx];
+                next[targetIdx] = {
                   ...prevTrack,
                   blob: entry.blob,
-                  videoUrl: url,
+                  videoUrl: prevTrack.videoUrl || url,
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
+                  trimStartSec: trimOffset,
                   startSec: startOffsetSec,
                   recordedAtMs: recordedAt,
                   source: 'recorded',
+                  inputRoute: prevTrack.inputRoute ?? {
+                    deviceId: hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native',
+                    leftChannel: entry.channel,
+                    rightChannel: entry.channel,
+                    mono: true,
+                  },
                 };
               } else {
                 maxId += 1;
+                const takeNum = next.filter((t) => t.source === 'recorded').length + 1;
                 next.push({
                   id: maxId,
-                  name: `In ${entry.channel} (${hardware.settings.audioDriverBackend?.toUpperCase() || 'SIGNAL'})`,
+                  name: `Toma ${takeNum} · In ${entry.channel} (${hardware.settings.audioDriverBackend?.toUpperCase() || 'SIGNAL'})`,
                   accentColor: palette[(entry.channel - 1) % palette.length],
                   mirrored: false,
                   fitMode: 'cover',
@@ -1577,7 +1605,7 @@ export default function App() {
                   videoUrl: url,
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
-                  trimStartSec: 0,
+                  trimStartSec: trimOffset,
                   startSec: startOffsetSec,
                   recordedAtMs: recordedAt,
                   source: 'recorded',
@@ -1595,7 +1623,7 @@ export default function App() {
             return next;
           });
           setBannerNotice(
-            `Captura nativa finalizada (${decodedEntries.length} canales · ${decodedEntries[0].durationSec.toFixed(2)} s).`
+            `Captura nativa finalizada (${decodedEntries.length} canal(es) · ${decodedEntries[0].durationSec.toFixed(2)} s · comp ${(latencyCompSec * 1000).toFixed(1)} ms).`
           );
         } else {
           setBannerNotice('Captura nativa detenida sin muestras grabadas.');
@@ -1919,10 +1947,24 @@ export default function App() {
       // Native SIGNAL CORE (ASIO / WASAPI Shared / WASAPI Exclusive / QA Synthetic) multichannel capture path
       const nativeBackend = hardware.settings.audioDriverBackend;
       if (nativeBackend && nativeBackend !== 'webaudio') {
-        const armedChannels =
-          hardware.settings.nativeArmedChannels?.length
-            ? hardware.settings.nativeArmedChannels
-            : [1, 2];
+        recordingTrackIdRef.current = targetId;
+        const targetTrackObj = activeTracksRef.current.find((t) => t.id === targetId);
+        const savedSlotRoute = readRoute(targetId);
+        let armedChannels: number[];
+        if (savedSlotRoute && Number.isInteger(savedSlotRoute.left) && Number.isInteger(savedSlotRoute.right)) {
+          const l1 = Math.max(1, (savedSlotRoute.left as number) + 1);
+          const r1 = Math.max(1, (savedSlotRoute.right as number) + 1);
+          armedChannels = l1 === r1 ? [l1] : [l1, r1];
+        } else if (targetTrackObj?.inputRoute?.leftChannel != null) {
+          const l1 = Math.max(1, targetTrackObj.inputRoute.leftChannel);
+          const r1 = targetTrackObj.inputRoute.rightChannel != null ? Math.max(1, targetTrackObj.inputRoute.rightChannel) : l1;
+          armedChannels = (targetTrackObj.inputRoute.mono || l1 === r1) ? [l1] : [l1, r1];
+        } else if (hardware.settings.nativeArmedChannels?.length) {
+          armedChannels = hardware.settings.nativeArmedChannels;
+        } else {
+          // Strict mono default (Input 1 only — NEVER silently arm Input 2!)
+          armedChannels = [1];
+        }
         const sampleRate = hardware.settings.sampleRatePreferred ?? 48000;
         const bufferFrames = hardware.settings.bufferSizeSamples ?? 128;
         const format = hardware.settings.nativeFormat ?? 'float32';

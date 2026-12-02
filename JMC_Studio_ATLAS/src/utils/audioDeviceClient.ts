@@ -187,6 +187,25 @@ export async function syncNativeInputTap(payload: {
   } catch { /* non-fatal */ }
 }
 
+export async function syncNativeInputTaps(
+  taps: Array<{
+    enabled?: boolean;
+    trackId: number;
+    inputChL: number;
+    inputChR: number;
+    stereo: boolean;
+    monoSum: boolean;
+  }>
+): Promise<void> {
+  try {
+    await fetch('/api/audio/device/input-taps', {
+      method: 'POST',
+      headers: { ...H, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taps }),
+    });
+  } catch { /* non-fatal */ }
+}
+
 export async function syncNativeMaster(payload: {
   gain?: number;
   muted?: boolean;

@@ -47,7 +47,7 @@ const vstApi=vstHostApi({
     if (m) {
       const tid = Number(m[1]);
       try { liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, stateBase64 }); } catch { /* not active */ }
-      try { liveApi.engine.updateVstiRouteState(tid, stateBase64); } catch { /* not active */ }
+      try { void Promise.resolve(liveApi.engine.updateVstiRouteState(tid, stateBase64)).catch(() => {}); } catch { /* not active */ }
     }
   },
 });
