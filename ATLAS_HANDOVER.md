@@ -13,7 +13,11 @@
   - `ed87754` — Checkpoint 2: Motor nativo C++17 full-duplex ASIO/WASAPI (`duplex_dsp.h`, `capture.h`, `win_audio.cpp`, `main.cpp`) + hardening Host VST3 comercial (`IPlugInterfaceSupport`, `ProcessContext`, multi-out aux, `0xFFFFFFFC` live state reload).
   - `d5df592` — Checkpoint 3: `server/atlas-device-manager.mjs`, puente TCP `JMCP` VSTi→ASIO, contrato estricto Mute-silencia-monitoreo, soporte `64 smp`, propagación viva GUI→stream para FX y VSTi.
   - `0376b7c` — Checkpoint 4: Electron `--autoplay-policy=no-user-gesture-required`, persistencia total en `desktopU1.mjs`, corrección mono-estéreo en `StudioAudioEngine.ts`, eliminación de cola 3x/512 en `midiLiveService.ts`, UI autoritativa en `NativeSignalDevicesPanel.tsx` / `SystemWorkspace.tsx`, monitoreo inmediato de VSTi en `App.tsx` / `SignalHostPanel.tsx` y menú flotante React Portal en `MixerPanel.tsx`.
-  - Checkpoints 5–6: Suite de regresión `tests/unified-core-reconstruction.test.mjs`, documentación completa y ejecución CI Windows x64.
+  - `c8470ea` — Checkpoint 5–6: Suite de regresión integral (`tests/unified-core-reconstruction.test.mjs`), documentación (`ATLAS_REGRESSION_MATRIX.md`, `ATLAS_QA_REPORT.md`, `ATLAS_HARDWARE_VALIDATION.md`, `ATLAS_HANDOVER.md`, `CHANGELOG.md`) y habilitación de `refactor/**` en CI.
+  - `031af7c` — Fix de estabilidad PowerShell 5.1 en `Instalar_ATLAS.ps1` (`Run-Logged` con `ProcessStartInfo` evitando `ExitCode = $null`).
+- **CI Windows x64 Verificado (privado de ingeniería, NO producción):** Run [`46774978999`](https://github.com/El-Merx/JMC_STUDIO/actions/runs/46774978999) (`PASS`, 27/27 pasos, 10m 34s) sobre `031af7c`:
+  - Artefacto candidato: `atlas-3.5.4.1-candidate-setup-46774978999` (684,198,073 bytes, ZIP SHA-256 `ea7fa701a2fea21df89220406c9c3de118b163b14f775ff4cda811d0e837b86f`, Payload SHA-256 `5f53eece71d79619f8bb2a9d02c99aa623fdb9e535fd5cfc67b93977297787f2`).
+  - Artefacto evidencia: `atlas-3.5.4.1-ci-evidence-46774978999` (13,160,275 bytes, ZIP SHA-256 `022fdb844e6a715ce411b12061a87d03b0821cf456e179123690edf177f95182`).
 
 ## 2. Arquitectura Unificada Resultante
 

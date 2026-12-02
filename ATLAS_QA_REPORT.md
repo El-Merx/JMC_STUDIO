@@ -13,7 +13,7 @@
 | TypeScript (`tsc --noEmit`) + Bundle Vite producción | Linux x64 Node 22 | `PASS` | 0 errores TS, bundle limpio |
 | Suite de regresión integral (`npm run test` + `unified-core-reconstruction.test.mjs` + `unified-workflow-354.test.mjs`) | Linux x64 Node 22 | `PASS` | 100 % verde, 0 fallos, 0 omitidas + build determinístico bit-a-bit (`verify:build`) |
 | Go core + Instalador `constructor_setup` (`go test -tags test`) | Linux x64 Go 1.23 | `PASS` | `ok jmc/constructorsetup`, `ok jmc/nativecore` |
-| CI Consolidado Windows x64 (`windows-build.yml`) | GitHub Actions `windows-latest` | `IN_PROGRESS` (ejecutándose tras push) | Compilación MSVC/C++/Go/Electron E2E/Instalador interactivo 3.5.4.1 |
+| CI Consolidado Windows x64 (`windows-build.yml`, Run `46774978999` @ `031af7c`) | GitHub Actions `windows-latest` | `PASS` (27/27 pasos) | MSVC C++17 (`win_audio.cpp` ASIO/WASAPI + `host_core.h`), Go core, Node/TS/Vite, Python MIDI, Electron E2E (`2.667 ms`, 0 drops), Setup interactivo GUI sin `--silent`. Payload SHA-256: `5f53eece71d79619f8bb2a9d02c99aa623fdb9e535fd5cfc67b93977297787f2` · Candidato ZIP SHA-256: `ea7fa701a2fea21df89220406c9c3de118b163b14f775ff4cda811d0e837b86f` |
 | Hardware físico Windows (UMC1820 ASIO/WASAPI + SMK25 + EZdrummer + EZbass + Loopback) | PC físico del propietario | `BLOCKED` | No existe hardware físico ni licencias Toontrack en VM/CI; protocolo en `ATLAS_HARDWARE_VALIDATION.md` |
 
 ## 2. Evidencia de Pruebas Automatizadas Reales (`tests/unified-core-reconstruction.test.mjs`)
