@@ -9,7 +9,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
-import { PluginBrowserDrawer } from './PluginBrowserDrawer';
 import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
 import {
   createVst3Instance,
@@ -1065,7 +1064,9 @@ export function MixerPanel(props: MixerPanelProps) {
   function handleFocusBrowser(scopeKey: string, slotLabel?: string) {
     setTargetScope(scopeKey);
     setTargetSlotLabel(slotLabel || 'Inserto');
-    setRightDock('browser');
+    if (!props.browserOpen && typeof props.onToggleBrowser === 'function') {
+      props.onToggleBrowser();
+    }
   }
 
   function updateDspParam(slotId: string, paramKey: string, val: number) {
@@ -1298,13 +1299,6 @@ export function MixerPanel(props: MixerPanelProps) {
 
         <button
           type="button"
-          aria-pressed={rightDock === 'browser'}
-          onClick={() => setRightDock((m) => (m === 'browser' ? 'closed' : 'browser'))}
-        >
-          {rightDock === 'browser' ? 'Ocultar Plugins' : 'Plugins'}
-        </button>
-        <button
-          type="button"
           aria-pressed={rightDock === 'inspector'}
           onClick={() => setRightDock((m) => (m === 'inspector' ? 'closed' : 'inspector'))}
         >
@@ -1438,18 +1432,10 @@ export function MixerPanel(props: MixerPanelProps) {
           />
         </div>
 
-        {/* Shared Contextual Right Dock (Plugins | Inspector) — Section 3 & 4 */}
+        {/* Shared Contextual Right Dock (Inspector) — Single JMC Browser lives in AtlasBrowserDock */}
         {rightDock !== 'closed' && (
           <div className="atlas-console-rightdock" data-testid="console-right-dock">
             <div className="atlas-rightdock-tabs" role="tablist" aria-label="Panel contextual derecho">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightDock === 'browser'}
-                onClick={() => setRightDock('browser')}
-              >
-                Plugins
-              </button>
               <button
                 type="button"
                 role="tab"
@@ -1467,20 +1453,6 @@ export function MixerPanel(props: MixerPanelProps) {
                 ×
               </button>
             </div>
-
-            {rightDock === 'browser' && (
-              <PluginBrowserDrawer
-                open={true}
-                catalog={catalog}
-                targetLabel={targetLabel}
-                targetSlotLabel={targetSlotLabel}
-                locked={props.locked}
-                onCatalogUpdated={setCatalog}
-                onInsertDsp={handleBrowserInsertDsp}
-                onInsertVst={(p, idx) => void handleBrowserInsertVst(p, idx)}
-                onClose={() => setRightDock('closed')}
-              />
-            )}
 
             {rightDock === 'inspector' && (
               <aside className="atlas-mix-inspector" aria-label="Inspector contextual de canal e insertos">

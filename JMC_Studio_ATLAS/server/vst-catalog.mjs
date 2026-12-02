@@ -162,18 +162,29 @@ function findVst3BinaryInside(vst3Path) {
 
 /**
  * Phase 1: Recursively inventory candidate plugin files/bundles under authorized roots.
+ * ATLAS 4.1 Phase 4: Safe symlink/junction traversal with canonical loop guard, maxDepth=32,
+ * explicit CLAP & VST2/DLL classification, and non-silent directory error reporting.
  */
-export function inventoryCandidates(roots, { includeDllDiagnostic = true, maxDepth = 6 } = {}) {
+export function inventoryCandidates(roots, { includeDllDiagnostic = true, maxDepth = 32, errorsOut = null } = {}) {
   const seen = new Set();
+  const visitedDirs = new Set();
   const candidates = [];
   const allowFault = process.env.JMC_ALLOW_FAULT_PLUGIN === '1';
 
   function walk(dir, depth) {
     if (depth > maxDepth || !fs.existsSync(dir)) return;
+    const canonDir = realPathSafe(dir);
+    const dirKey = process.platform === 'win32' ? canonDir.toLowerCase() : canonDir;
+    if (visitedDirs.has(dirKey)) return;
+    visitedDirs.add(dirKey);
+
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (e) {
+      if (Array.isArray(errorsOut)) {
+        errorsOut.push({ dir, error: e instanceof Error ? e.message : String(e) });
+      }
       return;
     }
     for (const ent of entries) {
@@ -181,13 +192,23 @@ export function inventoryCandidates(roots, { includeDllDiagnostic = true, maxDep
       const low = ent.name.toLowerCase();
       if (low.endsWith('.vst3')) {
         const canon = realPathSafe(full);
-        if (seen.has(canon)) continue;
+        const key = process.platform === 'win32' ? canon.toLowerCase() : canon;
+        if (seen.has(key)) continue;
         if (!allowFault && isQaFaultPath(canon)) continue;
-        seen.add(canon);
+        seen.add(key);
         const bin = findVst3BinaryInside(canon);
-        const st = bin ? fs.statSync(bin) : fs.statSync(canon);
+        let st;
+        try {
+          st = bin ? fs.statSync(bin) : fs.statSync(canon);
+        } catch (e) {
+          if (Array.isArray(errorsOut)) {
+            errorsOut.push({ dir: full, error: e instanceof Error ? e.message : String(e) });
+          }
+          continue;
+        }
         candidates.push({
           path: canon,
+          discoveredPath: path.resolve(full),
           binaryPath: bin,
           format: 'VST3',
           arch: bin ? inspectBinaryArch(bin) : 'unknown',
@@ -196,23 +217,54 @@ export function inventoryCandidates(roots, { includeDllDiagnostic = true, maxDep
         });
         continue;
       }
-      if (includeDllDiagnostic && ent.isFile() && low.endsWith('.dll')) {
-        const canon = realPathSafe(full);
-        if (seen.has(canon)) continue;
-        seen.add(canon);
-        const st = fs.statSync(canon);
-        candidates.push({
-          path: canon,
-          binaryPath: canon,
-          format: 'VST2_OR_DLL',
-          arch: inspectBinaryArch(canon),
-          size: st.size,
-          mtimeMs: Math.round(st.mtimeMs),
-        });
+      if (includeDllDiagnostic && low.endsWith('.clap')) {
+        let st;
+        try { st = fs.statSync(full); } catch { continue; }
+        if (st.isFile() || st.isDirectory()) {
+          const canon = realPathSafe(full);
+          const key = process.platform === 'win32' ? canon.toLowerCase() : canon;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          candidates.push({
+            path: canon,
+            discoveredPath: path.resolve(full),
+            binaryPath: canon,
+            format: 'CLAP',
+            arch: st.isFile() ? inspectBinaryArch(canon) : 'unknown',
+            size: st.size,
+            mtimeMs: Math.round(st.mtimeMs),
+          });
+        }
         continue;
       }
-      if (ent.isDirectory() && !ent.isSymbolicLink() && !low.startsWith('.')) {
-        walk(full, depth + 1);
+      if (includeDllDiagnostic && low.endsWith('.dll')) {
+        let st;
+        try { st = fs.statSync(full); } catch { continue; }
+        if (st.isFile()) {
+          const canon = realPathSafe(full);
+          const key = process.platform === 'win32' ? canon.toLowerCase() : canon;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          candidates.push({
+            path: canon,
+            discoveredPath: path.resolve(full),
+            binaryPath: canon,
+            format: 'VST2_OR_DLL',
+            arch: inspectBinaryArch(canon),
+            size: st.size,
+            mtimeMs: Math.round(st.mtimeMs),
+          });
+        }
+        continue;
+      }
+      if (!low.startsWith('.')) {
+        let isDir = ent.isDirectory();
+        if (!isDir && ent.isSymbolicLink()) {
+          try { isDir = fs.statSync(full).isDirectory(); } catch { isDir = false; }
+        }
+        if (isDir) {
+          walk(full, depth + 1);
+        }
       }
     }
   }
@@ -308,8 +360,19 @@ export function createVstCatalogManager(storageDir) {
     return state.favorites;
   }
 
-  async function probeSingleModule(cand, { timeoutMs = 10000 } = {}) {
+  let lastScanErrors = [];
+
+  async function probeSingleModule(cand, { timeoutMs = 25000 } = {}) {
     const now = Date.now();
+    if (cand.format === 'CLAP') {
+      return {
+        ...cand,
+        status: 'unsupported_format',
+        reason: `Archivo .clap (${cand.arch}) — formato CLAP no soportado en esta versión (solo VST3 x64).`,
+        scannedAt: now,
+        classes: [],
+      };
+    }
     if (cand.format === 'VST2_OR_DLL') {
       return {
         ...cand,
@@ -338,7 +401,13 @@ export function createVstCatalogManager(storageDir) {
       };
     }
 
-    const r = (await runIsolatedScanner(cand.path, { timeoutMs })) || (await runHost(['scan', cand.path], { timeoutMs }));
+    // ATLAS 4.1 Phase 4: Use ONLY isolated jmc-vst3-scanner (Steinberg SDK 3.8.1 MIT).
+    // Do NOT silently fall back to legacy jmc-vst3-host when jmc-vst3-scanner is present.
+    const r = (await runIsolatedScanner(cand.path, { timeoutMs })) || {
+      ok: false,
+      error: 'scanner_unavailable',
+      message: 'jmc-vst3-scanner no está disponible en native/bin.',
+    };
     if (!r.ok) {
       const status =
         r.error === 'plugin_timeout'
@@ -390,10 +459,11 @@ export function createVstCatalogManager(storageDir) {
   async function scanAll({
     roots = allRoots(),
     forceFull = false,
-    timeoutMs = 10000,
+    timeoutMs = 25000,
     concurrency = Math.max(1, Math.min(4, os.cpus().length >> 1 || 2)),
   } = {}) {
-    const candidates = inventoryCandidates(roots, { includeDllDiagnostic: true });
+    lastScanErrors = [];
+    const candidates = inventoryCandidates(roots, { includeDllDiagnostic: true, errorsOut: lastScanErrors });
     scanJob = {
       running: true,
       cancelled: false,
@@ -474,11 +544,17 @@ export function createVstCatalogManager(storageDir) {
 
   function buildCatalogView(roots = allRoots()) {
     const allowFault = process.env.JMC_ALLOW_FAULT_PLUGIN === '1';
-    const realRoots = roots.map(realPathSafe);
+    const norm = (s) => (process.platform === 'win32' ? String(s).toLowerCase() : String(s));
+    const realRoots = roots.map((r) => norm(realPathSafe(r)));
+    const resolvedRoots = roots.map((r) => norm(path.resolve(r)));
     const entries = Object.values(state.modules).filter((m) => {
       if (!allowFault && isQaFaultPath(m.path)) return false;
-      const rm = realPathSafe(m.path);
-      return realRoots.some((rr) => rm === rr || rm.startsWith(rr + path.sep));
+      const rm = norm(realPathSafe(m.path));
+      const dm = norm(path.resolve(m.discoveredPath || m.path));
+      return (
+        realRoots.some((rr) => rm === rr || rm.startsWith(rr + path.sep)) ||
+        resolvedRoots.some((rr) => dm === rr || dm.startsWith(rr + path.sep))
+      );
     });
     const usable = entries.filter((e) => e.status === 'usable');
     const rejected = entries.filter((e) => e.status !== 'usable' && e.status !== 'unsupported_format');
@@ -532,12 +608,21 @@ export function createVstCatalogManager(storageDir) {
         }
         return out.replace(/[A-Za-z]:\\[^\s'":]+/g, '<path>').replace(/\/(?:tmp|home|Users|var)\/[^\s'":]+/g, '<path>');
       };
+      const formatBreakdown = { VST3: 0, VST2_OR_DLL: 0, CLAP: 0 };
+      for (const m of view.catalog) {
+        if (m.format === 'VST3') formatBreakdown.VST3++;
+        else if (m.format === 'CLAP') formatBreakdown.CLAP++;
+        else formatBreakdown.VST2_OR_DLL++;
+      }
       return {
         generatedAt: new Date().toISOString(),
         platform: process.platform,
         arch: process.arch,
+        scanner: 'jmc-vst3-scanner',
         summary: view.summary,
+        formatBreakdown,
         rootsCount: view.roots.length,
+        scanErrors: lastScanErrors,
         modules: view.catalog.map((m) => ({
           name: path.basename(m.path),
           format: m.format,
@@ -553,6 +638,25 @@ export function createVstCatalogManager(storageDir) {
           })),
         })),
       };
+    },
+    getReportCsv() {
+      const rep = this.getReport();
+      const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const header = ['name', 'format', 'arch', 'status', 'classCount', 'classes', 'reason'].join(',');
+      const lines = [header];
+      for (const m of rep.modules) {
+        const clsNames = (m.classes || []).map((c) => `${c.name}${c.instrument ? ' [VSTi]' : ' [FX]'}`).join('; ');
+        lines.push([
+          esc(m.name),
+          esc(m.format),
+          esc(m.arch),
+          esc(m.status),
+          m.classCount,
+          esc(clsNames),
+          esc(m.reason),
+        ].join(','));
+      }
+      return lines.join('\n') + '\n';
     },
   };
 }

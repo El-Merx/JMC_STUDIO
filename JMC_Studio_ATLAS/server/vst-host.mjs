@@ -26,10 +26,24 @@ export function defaultScanRoots() {
     roots.push('C:\\Program Files\\Common Files\\VST3');
     if (process.env.LOCALAPPDATA) roots.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'Common', 'VST3'));
     if (process.env.LOCALAPPDATA) roots.push(path.join(process.env.LOCALAPPDATA, 'JMCStudioAtlas', 'VST3'));
+    roots.push('C:\\Program Files\\VSTPlugins');
+    roots.push('C:\\Program Files\\Steinberg\\VSTPlugins');
+    roots.push('C:\\Program Files\\Common Files\\CLAP');
   } else {
     roots.push('/usr/lib/vst3', path.join(os.homedir(), '.vst3'));
   }
-  return roots.filter((r) => fs.existsSync(r));
+  const seen = new Set();
+  const out = [];
+  for (const r of roots) {
+    if (!fs.existsSync(r)) continue;
+    let canon = path.resolve(r);
+    try { canon = fs.realpathSync(canon); } catch { /* ignore */ }
+    const key = process.platform === 'win32' ? canon.toLowerCase() : canon;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out;
 }
 
 function parseLastJson(text) {

@@ -510,6 +510,16 @@ export function vstHostApi(opts = {}) {
       }
 
       if (p === '/api/vst3/catalog/report' && req.method === 'GET') {
+        if (url.searchParams.get('format') === 'csv' && typeof catalog.getReportCsv === 'function') {
+          const csv = catalog.getReportCsv();
+          res.writeHead(200, {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="atlas-vst3-inventory.csv"',
+            'Cache-Control': 'no-store',
+          });
+          res.end(csv);
+          return;
+        }
         return sendJson(res, 200, catalog.getReport());
       }
 
