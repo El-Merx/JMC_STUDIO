@@ -349,7 +349,7 @@ test('S09: First-class multi-track MIDI session (0 WAVs, 0 camera takes) compute
       armed: true,
       monitorMode: 'on',
     });
-    engine.setMidiClipPlayback(10, { clip: tracks[0].midiClip, startSec: 0, playing: true });
+    await engine.setMidiClipPlayback(10, { clip: tracks[0].midiClip, startSec: 0, playing: true });
     let peak = 0;
     for (let i = 0; i < 8; i++) {
       const blk = await engine.advanceMidiPlaybackBlock(10, 256);

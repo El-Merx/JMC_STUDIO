@@ -228,6 +228,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN, ext
     setLoop: (enabled, startSample, endSample) => sendCommand({ cmd: 'set_loop', enabled, startSample, endSample }),
     setTempo: (tempo, sigNum = 4, sigDen = 4) => sendCommand({ cmd: 'set_tempo', tempo, sigNum, sigDen }),
     setMetronome: (enabled, gain = 0.35) => sendCommand({ cmd: 'set_metronome', enabled, gain }),
+    setDiagnosticTestTone: (enabled) => sendCommand({ cmd: 'set_diagnostic_test_tone', enabled }),
     setMaster: (gain, muted = false) => sendCommand({ cmd: 'set_master', gain, muted }),
     setLatencyComp: (samples) => sendCommand({ cmd: 'set_latency_comp', samples }),
     startRecordingAt: (targetSamplePos, outDir, opts = {}) =>

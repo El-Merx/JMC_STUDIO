@@ -509,6 +509,7 @@ class MidiLiveService {
       vstiPluginPath: vsti?.pluginPath || null,
       vstiClassIndex: classIdx,
       params: vsti?.parameters || undefined,
+      stateBase64: vsti?.stateChunkBase64 || undefined,
       sampleRate: effSr,
       blockSize: effBlock,
       monitorMode: monMode,

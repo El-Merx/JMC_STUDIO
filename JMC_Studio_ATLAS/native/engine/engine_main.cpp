@@ -761,6 +761,9 @@ int main(int argc, char** argv) {
             }
             graph.setMetronomeGrid(std::move(beats));
             ack(true);
+        } else if (cmd == "set_diagnostic_test_tone") {
+            graph.setDiagnosticTestTone(jBool(msg, "enabled", false));
+            ack(true);
         } else if (cmd == "set_master") {
             graph.setMaster(static_cast<float>(jNum(msg, "gain", 1.0)), jBool(msg, "muted", false));
             ack(true);

@@ -110,8 +110,7 @@ export function useMediaHardware() {
       const cfg = overrideSettings ?? settingsRef.current;
       const nativeOwnsAudio =
         Boolean(options?.videoOnly) ||
-        studioAudioEngine.isNativeUnifiedEngineActive() ||
-        Boolean(cfg.audioDriverBackend && cfg.audioDriverBackend !== 'webaudio');
+        studioAudioEngine.isNativeUnifiedEngineActive();
 
       setIsRequesting(true);
       setPermissionError(null);

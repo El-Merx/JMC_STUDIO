@@ -192,7 +192,7 @@ test('ATLAS 4.1.1: Track 0 (Vocal/MANTRA path) FX insert + bypass + PreFX/PostFX
       armed: false,
     });
 
-    const midiStartRes = liveEngine.startAllMidiClipPlayback([
+    const midiStartRes = await liveEngine.startAllMidiClipPlayback([
       {
         trackId: 2,
         startSec: 0,

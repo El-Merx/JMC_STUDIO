@@ -150,7 +150,7 @@ function Verify-Scripts {
  Write-SetupLog 'Integridad scripts raiz OK.'
 }
 function Assert-Closed([string]$folder){
- $names=@('electron.exe','node.exe','jmc-native-core.exe','jmc-signal-engine.exe','jmc-vst3-host.exe','ffmpeg.exe','ffprobe.exe','python.exe','fluidsynth.exe')
+ $names=@('electron.exe','node.exe','jmc-native-core.exe','jmc-signal-engine.exe','jmc-audio-engine.exe','jmc-vst3-host.exe','ffmpeg.exe','ffprobe.exe','python.exe','fluidsynth.exe')
  $running=@(Get-CimInstance Win32_Process -ErrorAction Stop|Where-Object {
   $_.ProcessId -ne $PID -and $_.Name -in $names -and (
    ($_.ExecutablePath -and ($_.ExecutablePath.StartsWith($folder+'\',[StringComparison]::OrdinalIgnoreCase) -or $_.ExecutablePath.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase))) -or
@@ -277,9 +277,10 @@ function Execute-InstallPipeline([string]$rawPath,[bool]$makeDesk,[bool]$makeMen
   }
 
   $script:phase='validate_engines'
-  $requiredCore=@('dist\index.html','runtime\electron\electron.exe','runtime\ffmpeg-8.1.2\bin\ffmpeg.exe','runtime\ffmpeg-8.1.2\bin\ffprobe.exe','native\bin\jmc-native-core.exe')
+  $requiredCore=@('dist\index.html','runtime\electron\electron.exe','runtime\ffmpeg-8.1.2\bin\ffmpeg.exe','runtime\ffmpeg-8.1.2\bin\ffprobe.exe','native\bin\jmc-native-core.exe','native\bin\jmc-audio-engine.exe')
   foreach($rel in $requiredCore){if(!(Test-Path -LiteralPath (Join-Path $script:stage $rel) -PathType Leaf)){throw ('Falta componente esencial: '+$rel)}}
   Run-Logged (Join-Path $script:stage 'native\bin\jmc-native-core.exe') @('diagnose') 'Validando motor nativo Go (jmc-native-core)...'
+  Run-Logged (Join-Path $script:stage 'native\bin\jmc-audio-engine.exe') @('--version') 'Validando motor unificado de audio (jmc-audio-engine)...'
   if(Test-Path -LiteralPath (Join-Path $script:stage 'native\bin\jmc-signal-engine.exe')){
    Run-Logged (Join-Path $script:stage 'native\bin\jmc-signal-engine.exe') @('enumerate') 'Validando motor de audio SIGNAL Core...'
   }

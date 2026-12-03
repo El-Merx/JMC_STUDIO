@@ -100,7 +100,12 @@ async function postJson<T>(url: string, body: Record<string, unknown>): Promise<
     headers: { ...H, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  return (await res.json()) as T;
+  const payload = await res.json().catch(() => null) as (T & { ok?: boolean; error?: string; message?: string }) | null;
+  if (!res.ok || payload?.ok === false) {
+    throw new Error(payload?.error || payload?.message || `Comando del motor rechazado (${res.status}).`);
+  }
+  if (payload == null) throw new Error(`Respuesta vacia del motor (${res.status}).`);
+  return payload;
 }
 
 /**

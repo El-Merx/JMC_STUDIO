@@ -1383,7 +1383,7 @@ export default function App() {
       const candidates = activeTracksRef.current.filter((t) => t.id !== excludeTrackId);
       // Fire realtime blockwise VSTi MIDI clip playback immediately (zero offline prerender wait!)
       // In ATLAS 4.1.1 unified mode, server/signal-live-engine pushes notes & controls directly to C++ set_clip_midi.
-      void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec).then((res) => {
+      const midiReady = midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec).then((res) => {
         const hasOtherAudio = candidates.some((t) => Boolean(t.audioBuffer || t.videoUrl));
         if (res.failedTracks.length > 0) {
           const preview = res.failedTracks.slice(0, 3).join(', ');
@@ -1394,11 +1394,12 @@ export default function App() {
           const extra = res.missingVstiTracks.length > 3 ? ` (+${res.missingVstiTracks.length - 3})` : '';
           setBannerNotice(`Transporte MIDI activo · Asigna un instrumento VSTi en Mezcla para escuchar: ${preview}${extra}.`);
         }
+        return res;
       });
 
-      // When native C++ unified engine owns the audio device, NEVER run parallel WebAudio track buffers!
+      // The native transport needs the clip acknowledgement before its first callback.
       if (studioAudioEngine.isNativeUnifiedEngineActive()) {
-        return;
+        return midiReady;
       }
 
       const audioOnlySignalTracks = candidates.filter((t) => Boolean(t.audioBuffer) && (t.mix.vstInserts?.length || t.mix.dspChain?.length));
@@ -1775,7 +1776,8 @@ export default function App() {
         await syncSessionToUnifiedEngine(activeTracksRef.current, null);
         const sr = getUnifiedSampleRate();
         // Push MIDI clips to C++ engine via signal-live-engine (no_vsti_stream fixed!)
-        scheduleAllTrackAudio(startFrom, 0, null);
+        const staged = await scheduleAllTrackAudio(startFrom, 0, null);
+        if (staged?.failedTracks.length) throw new Error(`Falló la carga MIDI: ${staged.failedTracks.join(', ')}`);
         await unifiedEngineClient.transportSeek(Math.round(startFrom * sr));
         await unifiedEngineClient.transportPlay();
         nativeMasterClock.primeOnPlay(startFrom, sr);
@@ -3074,7 +3076,18 @@ export default function App() {
               trimStartSec: st.trimStartSec ?? 0,
               source: st.source,
               recordedAtMs:st.recordedAtMs,
-              clipRegions:audioBuffer&&Array.isArray(st.clipRegions)?clipRegions(audioBuffer.duration,st.clipRegions):undefined, referenceInfo:st.referenceInfo, audioOnly:st.audioOnly, startSec:st.startSec??0,
+              clipRegions:audioBuffer&&Array.isArray(st.clipRegions)?clipRegions(audioBuffer.duration,st.clipRegions):undefined,
+              referenceInfo:st.referenceInfo,
+              automationLanes:st.automationLanes,
+              midiClip:st.midiClip,
+              pagedPcmSessionId:st.pagedPcmSessionId ?? null,
+              proxyVideoUrl:st.proxyVideoUrl ?? null,
+              isFrozen:st.isFrozen,
+              linkedCameraSlot:st.linkedCameraSlot ?? null,
+              inputRoute:st.inputRoute ?? null,
+              audioOnly:st.audioOnly,
+              isInstrumentTrack:st.isInstrumentTrack,
+              startSec:st.startSec??0,
               mix: {
                 ...createDefaultMixSettings(),
                 ...st.mix,

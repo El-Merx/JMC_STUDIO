@@ -88,7 +88,7 @@ test('U01, U04, U05, U08: 4-track MIDI+VSTi atomic playback, non-destructive dru
       notes: [{ id: 'd1', pitch: 35, startSec: 0, durationSec: 0.15, velocity: 115, channel: 9 }],
       controls: [],
     };
-    const startRes = engine.startAllMidiClipPlayback([
+    const startRes = await engine.startAllMidiClipPlayback([
       {
         trackId: 201,
         startSec: 0,

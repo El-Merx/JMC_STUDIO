@@ -400,7 +400,7 @@ test('BUG-010, BUG-011, BUG-014: VSTi instanceId/stateBase64 hydration, coherent
     assert.equal(cfg.hasVstiStream, true);
 
     // 2. Start playback on track 21 (valid) AND track 99 (missing route) -> must report track 99 in skipped!
-    const startAll = live.startAllMidiClipPlayback([
+    const startAll = await live.startAllMidiClipPlayback([
       {
         trackId: 21,
         startSec: 0,

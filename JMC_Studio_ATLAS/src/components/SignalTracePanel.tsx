@@ -127,11 +127,13 @@ export function SignalTracePanel() {
   async function toggleTestTone() {
     await midiLiveService.ensureAudioOutput();
     const next = !trace?.testToneActive;
-    await fetch('/api/live/diagnostic', {
+    const res = await fetch('/api/live/diagnostic', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify({ testTone: next }),
     });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || data?.ok === false) throw new Error(data?.error || data?.message || 'No se pudo cambiar el tono de prueba.');
     setNotice(next ? 'Tono de referencia seguro (-18 dBFS · 440 Hz) activo.' : 'Tono de referencia detenido.');
   }
 

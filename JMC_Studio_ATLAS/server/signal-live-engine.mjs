@@ -1090,6 +1090,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       midiInCount: prev?.midiInCount ?? 0,
       eventsDelivered: prev?.eventsDelivered ?? 0,
       eventsSentToVsti: prev?.eventsSentToVsti ?? 0,
+      eventsFailedToVsti: prev?.eventsFailedToVsti ?? 0,
+      lastMidiDeliveryError: prev?.lastMidiDeliveryError ?? null,
       preFaderPeak: prev?.preFaderPeak ?? 0,
       lastPeak: prev?.lastPeak ?? 0,
       lastRms: prev?.lastRms ?? 0,
@@ -1286,7 +1288,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     for (const ev of latestPb.values()) queueControlToRoute(route, ev, 0);
   }
 
-  function pushClipToUnifiedEngine(route) {
+  async function pushClipToUnifiedEngine(route) {
     const unifiedBridge = getUnifiedBridge();
     const numericTid = parseNumTrackId(route.trackId);
     if (!route.unifiedEngine || !unifiedBridge || numericTid < 0) return false;
@@ -1323,11 +1325,12 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       const vNorm = raw > 1 ? Math.max(0, Math.min(1, raw / 127)) : Math.max(0, Math.min(1, raw));
       return { samplePos: Math.round(timeSec * sr), kind: 'cc', channel: ch, data1: ctrl, value: vNorm };
     });
-    void unifiedBridge.setClipMidi({ trackId: numericTid, notes, controls }).catch(() => {});
+    const result = await unifiedBridge.setClipMidi({ trackId: numericTid, notes, controls });
+    if (!result?.ok) throw new Error(result?.error || `El motor unificado rechazo el clip MIDI de la pista ${route.trackId}.`);
     return true;
   }
 
-  function setMidiClipPlayback(trackId, { clip, startSec = 0, playing = true, loopStartSec = null, loopEndSec = null } = {}) {
+  async function setMidiClipPlayback(trackId, { clip, startSec = 0, playing = true, loopStartSec = null, loopEndSec = null } = {}) {
     const key = String(trackId);
     const route = midiRoutes.get(key);
     if (!route) throw new Error(`No existe ruta MIDI configurada para pista ${trackId}.`);
@@ -1343,7 +1346,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     route.loopStartSec = loopStartSec != null ? Math.max(0, Number(loopStartSec)) : null;
     route.loopEndSec = loopEndSec != null ? Math.max(0, Number(loopEndSec)) : null;
     if (route.unifiedEngine) {
-      pushClipToUnifiedEngine(route);
+      await pushClipToUnifiedEngine(route);
     } else if (route.playbackPlaying) {
       chaseControlsAt(route, route.playbackCursorSec);
     }
@@ -1362,7 +1365,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
    * U01 + ATLAS 4.1.1: Atomically arm and start multiple MIDI tracks on the exact same sample cursor.
    * Supports BOTH unified C++ VSTi instances (no route.stream needed!) and legacy streams.
    */
-  function startAllMidiClipPlayback(entries = []) {
+  async function startAllMidiClipPlayback(entries = []) {
     const started = [];
     const skipped = [];
     const unifiedBridge = getUnifiedBridge();
@@ -1380,7 +1383,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         skipped.push({ trackId: entry.trackId, reason: 'no_vsti_stream' });
         continue;
       }
-      setMidiClipPlayback(entry.trackId, {
+      await setMidiClipPlayback(entry.trackId, {
         clip: entry.clip,
         startSec: entry.startSec ?? 0,
         playing: true,
@@ -1417,6 +1420,26 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       }
     }
     return { ok: true, releasedNotes: released };
+  }
+
+  function dispatchMidiToUnified(route, unifiedBridge, payload) {
+    route.eventsDispatchAttempted = (route.eventsDispatchAttempted ?? 0) + 1;
+    void unifiedBridge.sendMidi(payload).then((result) => {
+      if (result?.ok) {
+        route.eventsSentToVsti++;
+        route.lastMidiDeliveryError = null;
+        return;
+      }
+      const message = result?.error || 'El motor rechazo el evento MIDI.';
+      route.eventsFailedToVsti++;
+      route.lastMidiDeliveryError = message;
+      lastEngineError = message;
+    }).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      route.eventsFailedToVsti++;
+      route.lastMidiDeliveryError = message;
+      lastEngineError = message;
+    });
   }
 
   function ingestMidiEvent(ev) {
@@ -1479,15 +1502,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         route.activeNotes.set(noteKey, { pitch, startSec: timeSec, velocity: vel127, channel: ch, deviceId });
         if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           const outPitch = mapOutboundPitch(route, pitch);
-          route.eventsSentToVsti++;
-          void unifiedBridge.sendMidi({
+          dispatchMidiToUnified(route, unifiedBridge, {
             trackId: numericTid,
             kind: 'noteOn',
             channel: outCh,
             data1: outPitch,
             value: velNorm,
             sampleOffset,
-          }).catch(() => {});
+          });
         } else {
           route.pendingEvents.push({ type: 'noteOn', channel: ch, pitch, velocity: velNorm, sampleOffset });
         }
@@ -1503,15 +1525,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         }
         if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           const outPitch = mapOutboundPitch(route, pitch);
-          route.eventsSentToVsti++;
-          void unifiedBridge.sendMidi({
+          dispatchMidiToUnified(route, unifiedBridge, {
             trackId: numericTid,
             kind: 'noteOff',
             channel: outCh,
             data1: outPitch,
             value: 0,
             sampleOffset,
-          }).catch(() => {});
+          });
         } else {
           route.pendingEvents.push({ type: 'noteOff', channel: ch, pitch, velocity: 0, sampleOffset });
         }
@@ -1524,13 +1545,11 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
             const ctrl = Math.max(0, Math.min(127, Math.round(Number(ev.controller) || 0)));
             const valNorm = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value) || 0));
             if (ctrl === 64) route.sustainDown = valNorm >= 0.5;
-            route.eventsSentToVsti++;
-            void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'cc', channel: outCh, data1: ctrl, value: valNorm, sampleOffset }).catch(() => {});
+            dispatchMidiToUnified(route, unifiedBridge, { trackId: numericTid, kind: 'cc', channel: outCh, data1: ctrl, value: valNorm, sampleOffset });
           } else if (ev.type === 'pitch_bend') {
             const pbRaw = Number(ev.value) || 0;
             const pbNorm = Math.abs(pbRaw) > 1.5 ? Math.max(-1, Math.min(1, pbRaw / 8192)) : Math.max(-1, Math.min(1, pbRaw));
-            route.eventsSentToVsti++;
-            void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'pitchBend', channel: outCh, data1: 0, value: pbNorm, sampleOffset }).catch(() => {});
+            dispatchMidiToUnified(route, unifiedBridge, { trackId: numericTid, kind: 'pitchBend', channel: outCh, data1: 0, value: pbNorm, sampleOffset });
           }
         } else {
           queueControlToRoute(route, ev, sampleOffset);
@@ -1803,13 +1822,20 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     return { ok: true, masterGain: masterGainLinear, masterMuted };
   }
 
-  function setDiagnosticControls({ testTone, diagnosticSynth } = {}) {
-    if (typeof testTone === 'boolean') testToneActive = testTone;
+  async function setDiagnosticControls({ testTone, diagnosticSynth } = {}) {
+    const unifiedBridge = getUnifiedBridge();
+    if (typeof testTone === 'boolean') {
+      if (unifiedEngineActive && unifiedBridge) {
+        const result = await unifiedBridge.setDiagnosticTestTone(testTone);
+        if (!result?.ok) throw new Error(result?.error || 'El motor unificado rechazo el tono de prueba.');
+      }
+      testToneActive = testTone;
+    }
     if (typeof diagnosticSynth === 'boolean') {
       diagnosticSynthEnabled = diagnosticSynth;
       if (!diagnosticSynthEnabled) diagVoices.clear();
     }
-    return { ok: true, testToneActive, diagnosticSynthEnabled };
+    return { ok: true, testToneActive, diagnosticSynthEnabled, renderedBy: unifiedEngineActive ? 'unified-engine' : 'signal-live-engine' };
   }
 
   function setTransportContext({ playing, tempo, sigNum, sigDen } = {}) {
@@ -2464,7 +2490,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       else if (postPk > 0.0005) diagnosis = r.unifiedEngine ? 'OK · Motor Unificado C++ generando audio' : 'OK · Generando audio';
       else if (prePk > 0.0005 && postPk <= 0.0005) diagnosis = 'VSTi genera audio pero la ganancia/solo silencia la pista';
       else if (r.monitorMode === 'off' && !r.playbackPlaying) diagnosis = 'Monitoreo OFF (activa IN/AUTO o reproduce clip)';
-      else if (r.eventsSentToVsti > 0) diagnosis = 'MIDI enviado al VSTi sin audio de salida (verificar kit/preset, canal MIDI, rango de notas o CC11)';
+      else if (r.lastMidiDeliveryError) diagnosis = `MIDI no confirmado por motor: ${r.lastMidiDeliveryError}`;
+      else if (r.eventsSentToVsti > 0) diagnosis = 'Motor aceptó MIDI sin señal de salida (verificar instrumento y monitorización)';
       else if (r.eventsDelivered > 0) diagnosis = 'MIDI recibido en ruta (esperando bloque de render)';
       return {
         trackId: r.trackId,
@@ -2494,6 +2521,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         midiInCount: r.midiInCount ?? 0,
         eventsDelivered: r.eventsDelivered,
         eventsSentToVsti: r.eventsSentToVsti ?? 0,
+        eventsFailedToVsti: r.eventsFailedToVsti ?? 0,
+        lastMidiDeliveryError: r.lastMidiDeliveryError ?? null,
         preFaderPeak: prePk,
         postFaderPeak: postPk,
         lastPeak: postPk,

@@ -148,17 +148,17 @@ test('F03 & F05: 3 simultaneous MIDI+VSTi tracks (Ch 1 Piano, Ch 2 Bass, Ch 10 D
     }
 
     // Load 3 simultaneous clips with distinct MIDI channels (0, 1, 9 = GM Drum Ch 10)
-    engine.setMidiClipPlayback(101, {
+    await engine.setMidiClipPlayback(101, {
       clip: { notes: [{ id: 'p1', pitch: 60, startSec: 0, durationSec: 0.12, velocity: 110, channel: 0 }], controls: [] },
       startSec: 0,
       playing: true,
     });
-    engine.setMidiClipPlayback(102, {
+    await engine.setMidiClipPlayback(102, {
       clip: { notes: [{ id: 'b1', pitch: 40, startSec: 0, durationSec: 0.12, velocity: 110, channel: 1 }], controls: [] },
       startSec: 0,
       playing: true,
     });
-    engine.setMidiClipPlayback(103, {
+    await engine.setMidiClipPlayback(103, {
       clip: { notes: [{ id: 'd1', pitch: 36, startSec: 0, durationSec: 0.12, velocity: 120, channel: 9 }], controls: [] },
       startSec: 0,
       playing: true,

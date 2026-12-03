@@ -334,6 +334,8 @@ public:
     };
     void setMetronome(bool enabled, float gain = 0.35f);
     void setMetronomeGrid(std::vector<MetroBeatEvent> beats);
+    // Diagnostic signal is rendered by this graph so it always follows the active physical output.
+    void setDiagnosticTestTone(bool enabled);
     void setMaster(float gain, bool muted);
     void setCompensatedLatencySamples(int32_t samples);
 
@@ -419,6 +421,11 @@ private:
     std::atomic<bool> metroEnabled_{false};
     std::atomic<float> metroGain_{0.35f};
     std::vector<MetroBeatEvent> metroGrid_;
+
+    // Oscillator phase/envelope are callback-owned; only the enable gate is cross-thread.
+    std::atomic<bool> diagnosticTestToneEnabled_{false};
+    double diagnosticTestTonePhase_ = 0.0;
+    float diagnosticTestToneEnv_ = 0.0f;
 
     // Recording & latency compensation
     std::atomic<bool> recording_{false};

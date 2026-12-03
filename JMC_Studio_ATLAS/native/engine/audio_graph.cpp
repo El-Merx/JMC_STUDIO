@@ -867,6 +867,10 @@ void AudioGraphEngine::setMetronomeGrid(std::vector<MetroBeatEvent> beats) {
     structuralEditInProgress_.store(false, std::memory_order_release);
 }
 
+void AudioGraphEngine::setDiagnosticTestTone(bool enabled) {
+    diagnosticTestToneEnabled_.store(enabled, std::memory_order_release);
+}
+
 void AudioGraphEngine::setMaster(float gain, bool muted) {
     masterGain_.store(std::max(0.0f, std::min(4.0f, gain)), std::memory_order_release);
     masterMuted_.store(muted, std::memory_order_release);
@@ -1376,6 +1380,22 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     outMasterR[i] += click;
                 }
             }
+        }
+    }
+
+    // The diagnostic tone must pass through this graph and physical driver, not a legacy Node mix.
+    if (!isOffline && (diagnosticTestToneEnabled_.load(std::memory_order_relaxed) || diagnosticTestToneEnv_ > 0.0001f)) {
+        const double inc = (2.0 * kPi * 440.0) / std::max(8000.0, sr);
+        for (int32_t i = 0; i < numFrames; ++i) {
+            const bool enabled = diagnosticTestToneEnabled_.load(std::memory_order_relaxed);
+            diagnosticTestToneEnv_ += enabled
+                ? (1.0f - diagnosticTestToneEnv_) * 0.015f
+                : -diagnosticTestToneEnv_ * 0.02f;
+            const float s = static_cast<float>(std::sin(diagnosticTestTonePhase_) * 0.125 * diagnosticTestToneEnv_);
+            outMasterL[i] += s;
+            outMasterR[i] += s;
+            diagnosticTestTonePhase_ += inc;
+            if (diagnosticTestTonePhase_ > 2.0 * kPi) diagnosticTestTonePhase_ -= 2.0 * kPi;
         }
     }
 

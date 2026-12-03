@@ -140,7 +140,7 @@ test('MIDI-05/MIDI-06/MIDI-08: Signal Live MIDI clip sequencer handles CC chase 
       ],
     };
 
-    const setRes = engine.setMidiClipPlayback(101, {
+    const setRes = await engine.setMidiClipPlayback(101, {
       clip,
       startSec: 0,
       playing: true,
