@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -318,13 +319,9 @@ static int cmdRecord() {
     if (arm.empty()) for (uint32_t c = 0; c < cap->channels(); ++c) arm.push_back(c);
     for (uint32_t c : arm) if (c >= cap->channels()) return fail("canal armado fuera de rango: " + std::to_string(c));
 
-    std::string mk;
-#if defined(_WIN32)
-    mk = "mkdir \"" + outDir + "\" 2>nul";
-#else
-    mk = "mkdir -p '" + outDir + "'";
-#endif
-    if (std::system(mk.c_str()) != 0) {}
+    std::error_code dirError;
+    std::filesystem::create_directories(outDir, dirError);
+    if (dirError) return fail("no se pudo crear el directorio: " + dirError.message());
 
     const size_t A = arm.size();
     std::vector<WavStreamWriter> writers(A);
@@ -373,10 +370,16 @@ static int cmdRecord() {
         }
     });
 
+    const bool offlineCapture = backend == "synthetic" && arg("realtime") != "1";
     auto cb = [&](const float* in, size_t frames, size_t channels) {
         size_t done = 0;
         while (done < frames) {
             size_t take = std::min<size_t>(frames - done, 65536);
+            if (offlineCapture) {
+                take = std::min(take, ring.capacityFrames());
+                while (ring.writableFrames() < take)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             for (size_t i = 0; i < take; ++i)
                 for (size_t c = 0; c < A; ++c) scratch[i * A + c] = in[(done + i) * channels + arm[c]];
             size_t w = ring.write(scratch.data(), take);
