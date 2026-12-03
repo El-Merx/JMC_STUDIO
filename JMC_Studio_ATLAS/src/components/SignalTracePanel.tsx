@@ -235,7 +235,7 @@ export function SignalTracePanel() {
           <button
             type="button"
             data-testid="signal-trace-test-tone"
-            onClick={() => void toggleTestTone()}
+            onClick={() => void toggleTestTone().catch(error => setNotice(String(error)))}
             className={`px-2.5 py-1 rounded border text-xs font-semibold flex items-center gap-1 ${
               trace?.testToneActive
                 ? 'bg-amber-500 text-zinc-950 border-amber-400'

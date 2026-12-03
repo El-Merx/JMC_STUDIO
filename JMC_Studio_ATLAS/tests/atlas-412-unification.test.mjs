@@ -274,5 +274,16 @@ test('CORE LOCK: overlapping engine startup shares one PID and desktop mode does
     assert.equal(cfg.ok, true);
     const st = await b.getStatus();
     assert.equal(st.midiPortsOpen, 0);
+    // Exercise the stopped native graph, including its master mute, without any tracks.
+    for (const [tone, mute, audible] of [[true, false, true], [true, true, false], [false, false, false]]) {
+      assert.equal((await b.setMaster(1, mute)).ok, true);
+      assert.equal((await b.setDiagnosticTestTone(tone)).ok, true);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      const snap = await b.getStatus();
+      assert.ok(snap.callbacksProcessed > st.callbacksProcessed);
+      for (const peak of [snap.masterPeakL, snap.masterPeakR]) {
+        assert.ok(audible ? peak > 0.10 && peak <= 0.126 : peak < 0.0001, String(peak));
+      }
+    }
   } finally { await b.stop(); }
 });

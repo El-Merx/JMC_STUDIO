@@ -21,6 +21,11 @@ function InstallSmoke([string]$mode='complete',[string]$customTarget='',[string]
 }
 function StartSmoke([string]$target){
  $exe=Join-Path $target 'runtime\electron\electron.exe';$desktop=Join-Path $target 'desktop';$proc=Start-Process -FilePath $exe -ArgumentList @('--disable-gpu',('"'+$desktop+'"')) -WorkingDirectory $target -PassThru
+ foreach($native in Get-ChildItem -LiteralPath (Join-Path $root 'JMC_Studio_ATLAS\native\bin') -Filter '*.exe' -File){
+  $installed=Join-Path $target ('native\bin\'+$native.Name)
+  if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $native.FullName).Hash){throw ('Installed binary differs from CI build: '+$native.Name)}
+  Write-Host ('Installed SHA256 '+$native.Name+' '+(Get-FileHash -LiteralPath $installed).Hash)
+ }
  if(!(Test-Path (Join-Path $target 'native\bin\jmc-audio-engine.exe'))){throw 'jmc-audio-engine.exe missing in installed target'}
  if(!(Test-Path (Join-Path $target 'Diagnostico_ATLAS.cmd'))){throw 'Diagnostico_ATLAS.cmd missing in installed target'}
  try{
