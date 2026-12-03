@@ -93,7 +93,7 @@ function VideoTileInner({
     setDraftName(track.name);
   }, [track.name]);
 
-  const hasTake = Boolean(track.videoUrl);
+  const hasTake = Boolean(track.videoUrl || track.blob);
   const audioShape=useMemo(()=>track.audioOnly&&track.audioBuffer?Array.from(computeWaveformPeaks(track.audioBuffer.getChannelData(0),110),(v,i)=>`M${i} ${20-v*18}v${Math.max(.6,v*36)}`).join(" "):"",[track.audioOnly,track.audioBuffer]);
 
   // Clear inline overlays if take is removed or recording begins
@@ -192,7 +192,7 @@ function VideoTileInner({
 
       {/* Recorded Video Layer (muted whenever AudioBuffer provides sample-locked audio) */}
       {track.audioOnly && !showLivePreview && <div className="jmc-audio-tile"><svg viewBox="0 0 110 40" preserveAspectRatio="none" aria-hidden="true"><path d={audioShape} fill="none" stroke={track.accentColor}/></svg><small>{track.referenceInfo?"Referencia":"Stem"} · {track.name}</small></div>}
-      {hasTake && !track.audioOnly && (
+      {track.videoUrl && !track.audioOnly && (
         <video
           ref={recordedVideoRef}
           src={track.videoUrl ?? undefined}
@@ -430,7 +430,7 @@ function VideoTileInner({
             ¿Eliminar esta toma?
           </p>
           <p className="text-[11px] text-[#A1A1AA] mb-3 max-w-[200px]">
-            Se borrará solo el cuadro {index + 1} ({track.name}) y se limpiará su canal.
+            Se borrará la toma de {track.name}. Se conservarán los ajustes y efectos del canal.
           </p>
           <div className="flex items-center gap-2">
             <button

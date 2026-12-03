@@ -961,7 +961,7 @@ export function createAtlasDeviceManager(opts = {}) {
    * ATLAS 4.1 P0 / BUG-008: Single-owner recording inside the ALREADY OPEN session (unified OR legacy)!
    * Never spawns a second process, never reopens ASIO, never changes PID/epoch, never drops live monitoring.
    */
-  async function startDuplexRecording({ arm = [0], outDir, prefix = 'take', format = 'float32', vstiTrackId } = {}) {
+  async function startDuplexRecording({ arm = [0], outDir, prefix = 'take', format = 'float32', vstiTrackId, projectStartSec } = {}) {
     const captureVsti = vstiTrackId !== undefined;
     if (captureVsti && deviceSession.owner !== 'unified') {
       return { ok: false, error: 'La captura digital VSTi requiere una sesión activa del motor unificado.' };
@@ -1014,7 +1014,9 @@ export function createAtlasDeviceManager(opts = {}) {
           });
         }
         const tele = unifiedBridge.getLatestTelemetry();
-        const targetSamplePos = Number(tele?.absSamplePos || 0);
+        const targetSamplePos = projectStartSec === undefined
+          ? Number(tele?.absSamplePos || 0)
+          : Math.round(projectStartSec * activeInfo.effectiveSampleRate);
         const recAck = await unifiedBridge.startRecordingAt(targetSamplePos, String(outDir), {
           preserveRaw: true,
           vstiTrackId,
@@ -1180,7 +1182,8 @@ export function createAtlasDeviceManager(opts = {}) {
           capturedFrames: writtenFrames,
           writtenFrames,
           overrunFrames,
-          storageError: false,
+          storageError: stopAck?.ok === false,
+          error: stopAck?.error,
           files,
           midiEvents: stopAck?.midiEvents || [],
         };

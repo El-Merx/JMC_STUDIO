@@ -7,15 +7,17 @@ import type {TrackState,ChannelMixSettings,LoopRange} from '../types/studio';
 import {formatTimecode,computeEffectiveAudible,computeMidiClipDurationSec} from '../utils/audioMath';
 import {normalizeLoopRange} from '../utils/waveformMath';
 import {viewWindow,timeAtPosition,dragOffset,snapTime,visiblePeaks,zoomAt,type EditorMarker} from '../utils/editorMath';
-import { getVst3Catalog, openVst3NativeGui, type VstCatalogResponse } from '../utils/vstHostClient';
+import { openVst3NativeGui } from '../utils/vstHostClient';
+import { refreshSharedPluginCatalog, usePluginCatalog } from '../hooks/usePluginCatalog';
 import { JMC_PLUGIN_DRAG_MIME, type DragPluginPayload } from './AtlasBrowserDock';
 interface Props {syncMode?:boolean;onInspect?:(id:number)=>void;onOpenPianoRoll?:(id:number)=>void;onBounceMidiToWav?:(id:number)=>void;onRemoveTrack?:(id:number)=>void;onAlign?:(id:number)=>void;clipLocked?:boolean;onClips?:(id:number,regions:ClipRegion[]|undefined)=>boolean;tracks:TrackState[];duration:number;time:number;armed:number;disabled:boolean;onSeek:(sec:number)=>void;onSelect:(id:number)=>void;onOffset:(id:number,ms:number)=>void;onUpdateMix:(id:number,patch:Partial<ChannelMixSettings>)=>void;mixDisabled?:boolean;markers:EditorMarker[];onMarkers:(markers:EditorMarker[])=>void;loopRange:LoopRange;onLoop:(range:LoopRange)=>void;onAssignVstToTrack?:(trackId:number,pluginPath:string,classIndex:number,name:string,isInstrument:boolean)=>void;onDropPluginOnTrack?:(trackId:number,payload:DragPluginPayload)=>void;onToggleBrowser?:()=>void;browserOpen?:boolean;}
 interface Change {id:number;before:number;after:number;}
 export function TrackTimeline({syncMode=false,tracks,duration,time,armed,disabled,onSeek,onSelect,onOffset,onUpdateMix,onInspect,onOpenPianoRoll,onBounceMidiToWav,mixDisabled=false,markers=[],onMarkers,loopRange,onLoop,clipLocked=false,onClips,onAlign,onRemoveTrack,onAssignVstToTrack,onDropPluginOnTrack,onToggleBrowser,browserOpen=false}:Props){
  const [tools,setTools]=useState("clips"),[zoom,setZoom]=useState(1),[left,setLeft]=useState(0),[height,setHeight]=useState(1),[amplitude,setAmplitude]=useState(1),[snap,setSnap]=useState(false),[follow,setFollow]=useState(true),[selected,setSelected]=useState<number|null>(null),[name,setName]=useState(''),[markerId,setMarkerId]=useState(''),[markerSeconds,setMarkerSeconds]=useState(''),[undo,setUndo]=useState<Change[]>([]),[redo,setRedo]=useState<Change[]>([]);
  const [scissors,setScissors]=useState(false),[clipNotice,setClipNotice]=useState(''),[clipSelection,setClipSelection]=useState<{id:number;index:number}|null>(null),[clipUndo,setClipUndo]=useState<{id:number;before:ClipRegion[]|undefined;after:ClipRegion[]|undefined}[]>([]),[clipRedo,setClipRedo]=useState<{id:number;before:ClipRegion[]|undefined;after:ClipRegion[]|undefined}[]>([]);
- const [inspectorOpen,setInspectorOpen]=useState(false),[vstCatalog,setVstCatalog]=useState<VstCatalogResponse|null>(null),[dragOverRowId,setDragOverRowId]=useState<number|null>(null);
- useEffect(()=>{if(!inspectorOpen||vstCatalog)return;void getVst3Catalog().then(setVstCatalog).catch(()=>{});},[inspectorOpen,vstCatalog]);
+ const [inspectorOpen,setInspectorOpen]=useState(false),[dragOverRowId,setDragOverRowId]=useState<number|null>(null);
+ const {catalog:vstCatalog}=usePluginCatalog();
+ useEffect(()=>{if(inspectorOpen)void refreshSharedPluginCatalog();},[inspectorOpen]);
  const flatVst=useMemo(()=>{const out:{path:string;index:number;name:string;instrument:boolean}[]=[];for(const m of vstCatalog?.plugins??[]){for(const c of m.classes??[]){out.push({path:m.path,index:c.index??0,name:c.name||m.path,instrument:Boolean(c.instrument)});}}return out;},[vstCatalog]);
  const previousMode=useRef(false),audioTool=useRef("clips"),audioScissors=useRef(false);
  useEffect(()=>{if(previousMode.current===syncMode)return;previousMode.current=syncMode;if(syncMode){audioTool.current=tools;audioScissors.current=scissors;setTools("sync");setScissors(false);}else{setTools(audioTool.current);setScissors(audioScissors.current);}},[syncMode,tools,scissors]);
@@ -23,7 +25,7 @@ export function TrackTimeline({syncMode=false,tracks,duration,time,armed,disable
  const viewport=useRef<HTMLDivElement>(null);
  const drag=useRef<{id:number;x:number;width:number;offset:number;pointer:number;moved:boolean;span:number}|null>(null);const [draft,setDraft]=useState<{id:number;ms:number}|null>(null);
  const clipDrag=useRef<{id:number;index:number;pointer:number;x:number;origin:number;width:number;span:number;moved:boolean}|null>(null);const [clipDraft,setClipDraft]=useState<{id:number;index:number;at:number;valid:boolean}|null>(null);const suppressClick=useRef(false);
- const mediaSignature=useMemo(()=>tracks.map(t=>`${t.id}:${t.videoUrl??''}:${t.midiClip?.notes.length??0}`).join('|'),[tracks]);
+ const mediaSignature=useMemo(()=>tracks.map(t=>`${t.id}:${t.videoUrl??''}:${t.recordedAtMs??''}`).join('|'),[tracks]);
  useEffect(()=>{setUndo([]);setRedo([]);setClipUndo([]);setClipRedo([]);setClipSelection(null);setSelected(null);setDraft(null);drag.current=null;clipDrag.current=null;setClipDraft(null);setLeft(0);},[mediaSignature]);
  useEffect(()=>{if(follow&&!drag.current&&zoom>1&&(time<start||time>end))setLeft(viewWindow(duration,zoom,time-span*.15).start);},[time,start,end,follow,zoom,duration,span]);
  const changeZoom=(z:number)=>{const center=time>=start&&time<=end?time:start+span/2;setZoom(z);setLeft(viewWindow(duration,z,center-duration/z*.5).start);};

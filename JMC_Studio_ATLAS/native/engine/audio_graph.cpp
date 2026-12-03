@@ -991,10 +991,8 @@ std::vector<FinishedRecordingInfo> AudioGraphEngine::stopRecording(std::vector<R
             outMidiEvents->push_back(ev);
         }
     }
-    if (recordingVstiTrackId_.load(std::memory_order_acquire) >= -1) {
-        // Let the current producer finish before the writer drains its last block.
-        while (rtCallbackActive_.load(std::memory_order_acquire)) std::this_thread::yield();
-    }
+    // Let the current producer finish before the writer drains its last block.
+    while (rtCallbackActive_.load(std::memory_order_acquire)) std::this_thread::yield();
     auto files = diskWriter_.stopAndFinalize();
     const int64_t firstDev = recFirstDeviceSamplePos_.load(std::memory_order_acquire);
     const int64_t lastDev = recLastDeviceSamplePos_.load(std::memory_order_acquire);
@@ -1616,7 +1614,7 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             errOut = "No se pudo abrir archivo WAV de salida: " + outWavPath;
         } else {
             WavHeaderSpec spec{static_cast<uint32_t>(sr), 2, !pcm24};
-            writeWavHeader(f, 0, spec);
+            ok = static_cast<uint64_t>(totalFrames) <= maxWavFrames(spec) && writeWavHeader(f, 0, spec);
 
             for (auto& t : tracks_) t->pdcDelay.reset();
             loopEnabled_.store(false, std::memory_order_release);
@@ -1628,7 +1626,7 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             std::vector<uint8_t> pcm24Buf(static_cast<size_t>(bs) * 6, 0);
 
             int64_t remaining = totalFrames;
-            while (remaining > 0) {
+            while (ok && remaining > 0) {
                 const int32_t chunk = static_cast<int32_t>(std::min<int64_t>(bs, remaining));
                 processBlockInternal(nullptr, 0, outL.data(), outR.data(), chunk, true);
                 if (!pcm24) {
@@ -1636,7 +1634,7 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
                         inter[static_cast<size_t>(i) * 2] = outL[static_cast<size_t>(i)];
                         inter[static_cast<size_t>(i) * 2 + 1] = outR[static_cast<size_t>(i)];
                     }
-                    std::fwrite(inter.data(), sizeof(float) * 2, static_cast<size_t>(chunk), f);
+                    ok = std::fwrite(inter.data(), sizeof(float) * 2, static_cast<size_t>(chunk), f) == static_cast<size_t>(chunk);
                 } else {
                     for (int32_t i = 0; i < chunk; ++i) {
                         auto write24 = [](uint8_t* dst, float s) {
@@ -1649,14 +1647,14 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
                         write24(&pcm24Buf[static_cast<size_t>(i) * 6], outL[static_cast<size_t>(i)]);
                         write24(&pcm24Buf[static_cast<size_t>(i) * 6 + 3], outR[static_cast<size_t>(i)]);
                     }
-                    std::fwrite(pcm24Buf.data(), 6, static_cast<size_t>(chunk), f);
+                    ok = std::fwrite(pcm24Buf.data(), 6, static_cast<size_t>(chunk), f) == static_cast<size_t>(chunk);
                 }
                 remaining -= chunk;
             }
 
-            writeWavHeader(f, static_cast<uint64_t>(totalFrames), spec);
-            std::fclose(f);
-            ok = true;
+            if (ok) ok = writeWavHeader(f, static_cast<uint64_t>(totalFrames), spec);
+            if (std::fclose(f) != 0) ok = false;
+            if (!ok) errOut = "Error escribiendo WAV o se excedió el límite RIFF.";
         }
 
         projectSamplePos_.store(savedPos, std::memory_order_release);

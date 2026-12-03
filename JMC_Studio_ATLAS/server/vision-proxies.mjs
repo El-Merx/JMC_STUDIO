@@ -1,6 +1,6 @@
 // JMC VISION NATIVE: FFmpeg proxy generation (fast scrubbing/editing) + thumbnail extraction.
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
@@ -58,7 +58,7 @@ export async function generateVideoProxy(inputPath, { cacheDir = defaultProxyCac
     return { path: outPath, cached: true, maxHeight: height, fps };
   }
   const ff = await resolveFfmpeg();
-  const tmpOut = `${outPath}.${process.pid}.tmp.mp4`;
+  const tmpOut = `${outPath}.${randomUUID()}.tmp.mp4`;
   try {
     await runFf(ff, [
       '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
@@ -94,15 +94,21 @@ export async function generateThumbnail(inputPath, { cacheDir = defaultProxyCach
     return { path: outPath, cached: true, width: w };
   }
   const ff = await resolveFfmpeg();
-  await runFf(ff, [
-    '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
-    '-ss', sec.toFixed(3),
-    '-protocol_whitelist', 'file,pipe',
-    '-i', inputPath,
-    '-frames:v', '1',
-    '-vf', `scale=${w}:-2:flags=bicubic`,
-    '-q:v', '4',
-    outPath,
-  ], 30000);
-  return { path: outPath, cached: false, width: w, bytes: (await stat(outPath)).size };
+  const tmpOut = `${outPath}.${randomUUID()}.tmp.jpg`;
+  try {
+    await runFf(ff, [
+      '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+      '-ss', sec.toFixed(3),
+      '-protocol_whitelist', 'file,pipe',
+      '-i', inputPath,
+      '-frames:v', '1',
+      '-vf', `scale=${w}:-2:flags=bicubic`,
+      '-q:v', '4',
+      tmpOut,
+    ], 30000);
+    fs.renameSync(tmpOut, outPath);
+    return { path: outPath, cached: false, width: w, bytes: (await stat(outPath)).size };
+  } finally {
+    await rm(tmpOut, { force: true }).catch(() => {});
+  }
 }

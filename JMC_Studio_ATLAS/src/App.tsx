@@ -1,3 +1,5 @@
+import { planRehearsalCountIn } from './utils/rehearsalCountIn';
+import { clearTakeMedia } from './utils/takeMedia';
 import {warmRecorder} from './utils/recorderPreflight';
 import versionInfo from '../version.json';
 import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
@@ -92,6 +94,7 @@ import {
   createDefaultMixSettings,
   createInitialTracks,
   type AspectRatio,
+  type CountInMode,
   type ChannelMixSettings,
   type CountInState,
   type DurationMode,
@@ -192,6 +195,9 @@ export default function App() {
   const [loopEnabled, setLoopEnabled] = useState<boolean>(true);
   const [status, setStatus] = useState<TransportStatus>('stopped');
   const [currentTimeSec, setCurrentTimeSec] = useState<number>(0);
+  const [rehearsalMode, setRehearsalMode] = useState<CountInMode>('off');
+  const [rehearsalBeat, setRehearsalBeat] = useState<number | null>(null);
+  const rehearsalAbortRef = useRef<AbortController | null>(null);
   const [countInState, setCountInState] = useState<CountInState>(EMPTY_COUNT_IN);
   const [metroBeat, setMetroBeat] = useState<number>(0);
 
@@ -370,6 +376,9 @@ export default function App() {
   const recordCancelledRef = useRef<boolean>(false);
   const recordMaxTimerRef = useRef<number | null>(null);
   const stopRecordingInFlightRef = useRef<boolean>(false);
+  const deletingTakeRef = useRef(false);
+  const playPreparingRef = useRef(false);
+  const playGenerationRef = useRef(0);
   const recordingTrackIdRef = useRef<number | null>(null);
   const preparingRecordingRef=useRef(false);
   const lastDriftFixMsRef = useRef<Map<number, number>>(new Map());
@@ -1064,7 +1073,23 @@ export default function App() {
     setBannerNotice(`Pista "${copyName}" duplicada.`);
   }, [tracks]);
 
-  const handleDeleteTrackUnified = useCallback((trackId: number) => {
+  const deleteTakeMedia = useCallback(async (track: TrackState) => {
+    if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+      await unifiedEngineClient.clearAudioClips(track.id);
+    }
+    studioAudioEngine.stopTrackBuffer(track.id);
+    const element = videoElementsRef.current.get(track.id);
+    element?.pause();
+    if (track.videoUrl) URL.revokeObjectURL(track.videoUrl);
+    if (track.proxyVideoUrl?.startsWith('blob:') && track.proxyVideoUrl !== track.videoUrl) {
+      URL.revokeObjectURL(track.proxyVideoUrl);
+    }
+    setTracks(prev => prev.map(candidate => candidate.id === track.id && candidate.blob === track.blob ? clearTakeMedia(candidate) : candidate));
+    referenceBeatGridRef.current = null;
+  }, []);
+
+  const handleDeleteTrackUnified = useCallback(async (trackId: number) => {
+    if (deletingTakeRef.current || playPreparingRef.current || preparingRecordingRef.current) return;
     if (!['stopped', 'paused'].includes(statusRef.current)) {
       setBannerNotice('Detén la reproducción o grabación antes de eliminar una pista.');
       return;
@@ -1078,37 +1103,37 @@ export default function App() {
         : `¿Eliminar "${t.name}" de la sesión?\nLos archivos fuente en disco se conservarán intactos.`;
       if (!window.confirm(msg)) return;
     }
-    if (t.audioOnly || t.isInstrumentTrack) {
-      void midiLiveService.deleteTrackRoute(trackId);
-      studioAudioEngine.releaseTrackGraph(trackId);
-      if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
-      setTracks((prev) => prev.filter((x) => x.id !== trackId));
-      if (recordAudioSource === `vsti:${trackId}`) {
-        setRecordAudioSource('physical');
-        setBannerNotice(`La pista fuente "${t.name}" fue eliminada. Selecciona otra fuente de audio antes de grabar.`);
+    deletingTakeRef.current = true;
+    try {
+      if (trackId >= 8 || t.isInstrumentTrack) {
+        if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+          await unifiedEngineClient.sendCommand('remove_track', { trackId });
+        }
+        await midiLiveService.deleteTrackRoute(trackId);
+        studioAudioEngine.releaseTrackGraph(trackId);
+        if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
+        setTracks((prev) => prev.filter((x) => x.id !== trackId));
+        if (recordAudioSource === `vsti:${trackId}`) {
+          setRecordAudioSource('physical');
+          setBannerNotice(`La pista fuente "${t.name}" fue eliminada. Selecciona otra fuente de audio antes de grabar.`);
+        } else {
+          setBannerNotice(`Pista "${t.name}" eliminada de la sesión (archivos en disco conservados).`);
+        }
+        if (selectedTrackId === trackId) {
+          const fallback = tracks.find((x) => x.id !== trackId);
+          if (fallback) setSelectedTrackId(fallback.id);
+        }
+        referenceBeatGridRef.current = null;
       } else {
-        setBannerNotice(`Pista "${t.name}" eliminada de la sesión (archivos en disco conservados).`);
+        await deleteTakeMedia(t);
+        setBannerNotice(`Toma de cámara "${t.name}" limpiada.`);
       }
-      if (selectedTrackId === trackId) {
-        const fallback = tracks.find((x) => x.id !== trackId);
-        if (fallback) setSelectedTrackId(fallback.id);
-      }
-      referenceBeatGridRef.current = null;
-    } else {
-      // Camera slot: clear its take cleanly without removing the camera slot itself
-      void midiLiveService.deleteTrackRoute(trackId);
-      studioAudioEngine.releaseTrackGraph(trackId);
-      if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
-      setTracks((prev) =>
-        prev.map((x) =>
-          x.id === trackId
-            ? { ...x, blob: null, videoUrl: null, audioBuffer: null, durationSec: 0, trimStartSec: 0, clipRegions: undefined }
-            : x
-        )
-      );
-      setBannerNotice(`Toma de cámara "${t.name}" limpiada.`);
+    } catch (error) {
+      setBannerNotice(`No se pudo eliminar la toma: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      deletingTakeRef.current = false;
     }
-  }, [tracks, selectedTrackId, recordAudioSource]);
+  }, [tracks, selectedTrackId, recordAudioSource, deleteTakeMedia]);
 
   // U06/U07: Single authoritative VSTi/VST3/DSP assignment shared across Browser, Estudio & Mezcla
   const handleAssignVstToTrack = useCallback(
@@ -1301,6 +1326,9 @@ export default function App() {
       const sr = getUnifiedSampleRate();
       const candidates = tracksToSync.filter((t) => t.id !== excludeTrackId);
 
+      // Clear the previous take before overdub while leaving the input, inserts and monitor live.
+      if (excludeTrackId !== null) await unifiedEngineClient.clearAudioClips(excludeTrackId);
+
       // Sync tempo, metronome (including variable MIDI meter map), and loop range to native C++ master clock
       syncMetronomeToGuide(excludeTrackId, playbackBaseOffsetRef.current);
       syncNativeMetronome(metronomeRef.current);
@@ -1330,43 +1358,20 @@ export default function App() {
             .catch(() => {});
 
           if (!isInst && t.audioBuffer) {
+            // activeTracks already contains timeline PCM, including region moves, gaps and fades.
             const clipKey = `t${t.id}-${t.recordedAtMs ?? 0}-${t.audioBuffer.length}-${Math.round(t.audioBuffer.sampleRate)}`;
             const wavPath = await unifiedEngineClient.ensureAudioBufferStaged(clipKey, t.audioBuffer);
             const baseStartSec = (t.startSec ?? 0) + (t.mix.syncOffsetMs || 0) / 1000;
-            const regions = t.clipRegions && t.clipRegions.length > 0 ? t.clipRegions : null;
-            if (regions) {
-              for (let ri = 0; ri < regions.length; ri++) {
-                const reg = regions[ri];
-                const regStart = Math.max(0, baseStartSec + regionStart(reg));
-                const trimSec = Math.max(0, (t.trimStartSec ?? 0) + reg.start);
-                const lenSec = Math.max(0.01, reg.end - reg.start);
-                await unifiedEngineClient.loadAudioClip({
-                  trackId: t.id,
-                  clipId: `${clipKey}-r${ri}`,
-                  wavPath,
-                  startSample: Math.round(regStart * sr),
-                  trimStartSample: Math.round(trimSec * sr),
-                  lengthSamples: Math.round(lenSec * sr),
-                  gain: 1.0,
-                  clearExisting: ri === 0,
-                });
-              }
-            } else {
-              const startSec = Math.max(0, baseStartSec);
-              const trimSec = Math.max(0, (t.trimStartSec ?? 0) + (baseStartSec < 0 ? -baseStartSec : 0));
-              await unifiedEngineClient.loadAudioClip({
-                trackId: t.id,
-                clipId: clipKey,
-                wavPath,
-                startSample: Math.round(startSec * sr),
-                trimStartSample: Math.round(trimSec * sr),
-                lengthSamples: 0,
-                gain: 1.0,
-                clearExisting: true,
-              });
-            }
+            await unifiedEngineClient.loadAudioClip({
+              trackId: t.id,
+              clipId: clipKey,
+              wavPath,
+              startSample: Math.round(Math.max(0, baseStartSec) * sr),
+              trimStartSample: Math.round(Math.max(0, -baseStartSec) * sr),
+              clearExisting: true,
+            });
           } else if (!isInst) {
-            await unifiedEngineClient.clearAudioClips(t.id).catch(() => {});
+            await unifiedEngineClient.clearAudioClips(t.id);
           }
         })
       );
@@ -1423,7 +1428,7 @@ export default function App() {
             setBannerNotice(e instanceof Error ? e.message : 'Error reproduciendo grafo SIGNAL/VST3.');
           });
       }
-      for(const {track,audible,buffer,plan} of sessionPlaybackPlan(activeTracksRef.current,fromTimeSec,excludeTrackId)){
+      for(const {track,audible,buffer,plan} of sessionPlaybackPlan(candidates, fromTimeSec)){
         if(track.id===excludeTrackId || signalGraphTrackIds.has(track.id))continue;
         studioAudioEngine.updateTrackMix(track.id,track.mix,audible);
         if(buffer&&plan?.shouldPlay)studioAudioEngine.startTrackBuffer(track.id,buffer,anchorAudioTime+plan.delayBeforePlaySec,plan.mediaTimeSec);
@@ -1488,6 +1493,9 @@ export default function App() {
   const movedRegionRef=useRef(new WeakMap<HTMLVideoElement,number>());
   const syncMovedVideo=useCallback((track:TrackState,time:number)=>{if(!hasMovedClips(track)||!track.videoUrl||track.audioOnly)return;const el=videoElementsRef.current.get(track.id);if(!el||el.seeking||el.readyState<2)return;const local=clipSourceTime(track,time),p=visualPlan(time,track),at=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);try{if(local===null||p.delayBeforePlaySec>.01){if(!el.paused)el.pause();movedRegionRef.current.delete(el);if(p.shouldPlay&&Math.abs(el.currentTime-at)>.04)el.currentTime=at;return;}const projectLocal=time-(track.startSec??0)-track.mix.syncOffsetMs/1000,region=track.clipRegions?.findIndex(r=>projectLocal>=regionStart(r)&&projectLocal<regionStart(r)+r.end-r.start)??-1,changed=movedRegionRef.current.get(el)!==region,drift=at-el.currentTime; movedRegionRef.current.set(el,region);if((changed&&Math.abs(drift)>.025)||Math.abs(drift)>.12){el.playbackRate=1;el.currentTime=at;}else{const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}if(el.paused&&!el.seeking)void el.play().catch(()=>{});}catch{}},[]);
   const stopAll = useCallback(() => {
+    playGenerationRef.current++;
+    rehearsalAbortRef.current?.abort();
+    setRehearsalBeat(null);
     clearScheduledTimers();
     studioAudioEngine.stopMetronome();
     studioAudioEngine.stopAllTrackBuffers();
@@ -1735,7 +1743,7 @@ export default function App() {
   }, []);
 
   const handlePlayPause = useCallback(async () => {
-    if (!hasAnyTakes || status === 'exporting' || status === 'recording' || status === 'counting_in') {
+    if (playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current || !hasAnyTakes || status === 'exporting' || status === 'recording' || status === 'counting_in') {
       return;
     }
 
@@ -1766,55 +1774,89 @@ export default function App() {
       startFrom = loopRange.startSec;
     }
 
-    // ATLAS 4.1.2: Native Unified C++ Engine playback path (SINGLE audio engine, ZERO WebAudio output!)
-    if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+    const generation = ++playGenerationRef.current;
+    playPreparingRef.current = true;
+    let rehearsal: AbortController | undefined;
+    const countIn = async () => {
+      if (rehearsalMode === 'off') return;
+      if (generation !== playGenerationRef.current) return;
+      syncMetronomeToGuide(null, startFrom);
+      rehearsal = new AbortController();
+      rehearsalAbortRef.current = rehearsal;
+      const settings = metronomeRef.current;
+      const ticks = planRehearsalCountIn(
+        rehearsalMode, startFrom, settings.bpm, settings.timeSignature, referenceBeatGridRef.current,
+      );
+      await studioAudioEngine.playRehearsalCountIn(ticks, rehearsal.signal, tick => setRehearsalBeat(tick.beat));
+      setRehearsalBeat(null);
+    };
+    try {
+      // ATLAS 4.1.2: Native Unified C++ Engine playback path (SINGLE audio engine, ZERO WebAudio output!)
+      if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+        clearScheduledTimers();
+        studioAudioEngine.stopAllTrackBuffers();
+        studioAudioEngine.stopMetronome();
+        cueVideosForPlayback(startFrom, null);
+        try {
+          await syncSessionToUnifiedEngine(activeTracksRef.current, null);
+          if (generation !== playGenerationRef.current) return;
+          const sr = getUnifiedSampleRate();
+          // Push MIDI clips to C++ engine via signal-live-engine (no_vsti_stream fixed!)
+          const staged = await scheduleAllTrackAudio(startFrom, 0, null);
+          if (staged?.failedTracks.length) throw new Error(`Falló la carga MIDI: ${staged.failedTracks.join(', ')}`);
+          await unifiedEngineClient.transportSeek(Math.round(startFrom * sr));
+          await countIn();
+          if (generation !== playGenerationRef.current) return;
+          await unifiedEngineClient.transportPlay();
+          if (generation !== playGenerationRef.current) {
+            await unifiedEngineClient.transportStop();
+            return;
+          }
+          nativeMasterClock.primeOnPlay(startFrom, sr);
+          statusRef.current = 'playing';
+          setStatus('playing');
+          launchTrackVisuals(startFrom, studioAudioEngine.getAudioCurrentTime(), null);
+          startPlaybackLoop(startFrom, studioAudioEngine.getAudioCurrentTime());
+        } catch (err) {
+          if (!rehearsal?.signal.aborted) setBannerNotice(`Error iniciando reproducción nativa: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return;
+      }
+
+      await studioAudioEngine.ensureContextAsync();
+      if(hardware.settings.audioOutputDeviceId&&!(await studioAudioEngine.setAudioOutputDevice(hardware.settings.audioOutputDeviceId)))setBannerNotice("Salida guardada no disponible; revisa Dispositivos.");
+      if (generation !== playGenerationRef.current) return;
+      syncMetronomeToGuide(null, startFrom);
       clearScheduledTimers();
       studioAudioEngine.stopAllTrackBuffers();
-      studioAudioEngine.stopMetronome();
       cueVideosForPlayback(startFrom, null);
-      try {
-        await syncSessionToUnifiedEngine(activeTracksRef.current, null);
-        const sr = getUnifiedSampleRate();
-        // Push MIDI clips to C++ engine via signal-live-engine (no_vsti_stream fixed!)
-        const staged = await scheduleAllTrackAudio(startFrom, 0, null);
-        if (staged?.failedTracks.length) throw new Error(`Falló la carga MIDI: ${staged.failedTracks.join(', ')}`);
-        await unifiedEngineClient.transportSeek(Math.round(startFrom * sr));
-        await unifiedEngineClient.transportPlay();
-        nativeMasterClock.primeOnPlay(startFrom, sr);
-        statusRef.current = 'playing';
-        setStatus('playing');
-        launchTrackVisuals(startFrom, studioAudioEngine.getAudioCurrentTime(), null);
-        startPlaybackLoop(startFrom, studioAudioEngine.getAudioCurrentTime());
-      } catch (err) {
-        setBannerNotice(`Error iniciando reproducción nativa: ${err instanceof Error ? err.message : String(err)}`);
+
+      await countIn();
+      if (generation !== playGenerationRef.current) return;
+      // Share the playback anchor between audio, visuals and the ongoing click.
+      const anchorAudioTime = studioAudioEngine.getAudioCurrentTime() + 0.05;
+
+      statusRef.current = 'playing';
+      setStatus('playing');
+      scheduleAllTrackAudio(startFrom, anchorAudioTime, null);
+      launchTrackVisuals(startFrom, anchorAudioTime, null);
+      if (metronomeRef.current.enabled) {
+        studioAudioEngine.startMetronome(
+          (beat) => setMetroBeat(beat),
+          0.05,
+          anchorAudioTime,
+          startFrom,
+          referenceBeatGridRef.current
+        );
       }
-      return;
+      startPlaybackLoop(startFrom, anchorAudioTime);
+    } catch (error) {
+      if (!rehearsal?.signal.aborted) setBannerNotice(error instanceof Error ? error.message : String(error));
+    } finally {
+      rehearsalAbortRef.current = null;
+      setRehearsalBeat(null);
+      playPreparingRef.current = false;
     }
-
-    await studioAudioEngine.ensureContextAsync();
-    if(hardware.settings.audioOutputDeviceId&&!(await studioAudioEngine.setAudioOutputDevice(hardware.settings.audioOutputDeviceId)))setBannerNotice("Salida guardada no disponible; revisa Dispositivos.");
-    syncMetronomeToGuide(null);
-    clearScheduledTimers();
-    studioAudioEngine.stopAllTrackBuffers();
-    cueVideosForPlayback(startFrom, null);
-
-    // Single shared AudioContext anchor for BOTH AudioBuffers AND Metronome = 0.000ms drift!
-    const anchorAudioTime = studioAudioEngine.getAudioCurrentTime() + 0.05;
-
-    statusRef.current = 'playing';
-    setStatus('playing');
-    scheduleAllTrackAudio(startFrom, anchorAudioTime, null);
-    launchTrackVisuals(startFrom, anchorAudioTime, null);
-    if (metronomeRef.current.enabled) {
-      studioAudioEngine.startMetronome(
-        (beat) => setMetroBeat(beat),
-        0.05,
-        anchorAudioTime,
-        startFrom,
-        referenceBeatGridRef.current
-      );
-    }
-    startPlaybackLoop(startFrom, anchorAudioTime);
   }, [
     clearScheduledTimers,
     cueVideosForPlayback,
@@ -1829,6 +1871,7 @@ export default function App() {
     syncSessionToUnifiedEngine,
     totalDurationSec,
     loopRange,
+    rehearsalMode,
     syncMetronomeToGuide,hardware.settings.audioOutputDeviceId,
   ]);
 
@@ -1920,6 +1963,10 @@ export default function App() {
         const hasValidVideo = Boolean(capturedVideoBlob && capturedVideoBlob.size > 256);
         const realVideoUrl = hasValidVideo && capturedVideoBlob ? URL.createObjectURL(capturedVideoBlob) : null;
         const targetTrackId = recordingTrackIdRef.current;
+        const previousTake = activeTracksRef.current.find(track => track.id === targetTrackId);
+        if (!hasValidVideo && previousTake?.videoUrl && !previousTake.audioOnly) {
+          throw Error('No se obtuvo un video válido. Se conservó la toma audiovisual anterior.');
+        }
 
         if (decodedEntries.length > 0) {
           setTracks((prev) => {
@@ -1943,11 +1990,14 @@ export default function App() {
                   try { URL.revokeObjectURL(prevTrack.videoUrl); } catch { /* ignore */ }
                 }
                 next[targetIdx] = {
-                  ...prevTrack,
+                  ...clearTakeMedia(prevTrack),
+                  zoom: prevTrack.zoom,
+                  fitMode: prevTrack.fitMode,
+                  visualFx: prevTrack.visualFx,
                   // NEVER put a WAV blob URL into videoUrl! Only real WebM video goes into videoUrl.
                   blob: hasValidVideo && capturedVideoBlob ? capturedVideoBlob : entry.blob,
                   videoUrl: realVideoUrl ?? null,
-                  audioOnly: !hasValidVideo,
+                  audioOnly: false,
                   nativeVstiWav: captureVsti ? entry.blob : undefined,
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
@@ -2010,13 +2060,11 @@ export default function App() {
           `Error finalizando captura nativa SIGNAL CORE: ${e instanceof Error ? e.message : String(e)}`
         );
       } finally {
-        if (captureVsti) {
-          if (nativeVideoStreamRef.current && nativeVideoStreamRef.current !== hardware.liveStream) {
-            nativeVideoStreamRef.current.getTracks().forEach((track) => track.stop());
-          }
-          nativeVideoStreamRef.current = null;
-          void discardNativeRecording(sessionId).catch(() => {});
+        if (nativeVideoStreamRef.current && nativeVideoStreamRef.current !== hardware.liveStream) {
+          nativeVideoStreamRef.current.getTracks().forEach((track) => track.stop());
         }
+        nativeVideoStreamRef.current = null;
+        void discardNativeRecording(sessionId).catch(() => {});
         stopRecordingInFlightRef.current = false;
         stopAll();
       }
@@ -2307,7 +2355,8 @@ export default function App() {
       }
 
       const target = overrideTrackId ?? armedTrackId;
-      if(target>=8 || activeTracksRef.current.find(t=>t.id===target)?.audioOnly){
+      if (deletingTakeRef.current || playPreparingRef.current) return;
+      if(target>=8){
         setBannerNotice('Selecciona otra pista para grabar sobre la referencia.');return;
       }
       if(preparingRecordingRef.current||stopRecordingInFlightRef.current||['recording','counting_in','exporting'].includes(statusRef.current))return;
@@ -2317,12 +2366,14 @@ export default function App() {
       if(durationMode==='reference'&&totalDurationSec>0&&start>=totalDurationSec-.05){setBannerNotice('El cursor está al final. Elige un punto anterior para grabar.');return;}
       recordFromRef.current=start;
       stopAll();
+      const preparationGeneration = playGenerationRef.current;
       setCurrentTimeSec(start);
       playbackBaseOffsetRef.current=start;
       if(start>0){setStatus('paused');statusRef.current='paused';}
       setBannerNotice(null);
       try { const ctx=await studioAudioEngine.ensureContextAsync();if(ctx.state!=="running")throw Error("El motor de audio no está activo. Comprueba el dispositivo de salida."); } catch(error) {setBannerNotice(error instanceof Error?error.message:String(error));return;}
 
+      if (preparationGeneration !== playGenerationRef.current) return;
       const targetId = overrideTrackId !== undefined ? overrideTrackId : armedTrackId;
       syncMetronomeToGuide(targetId, recordFromRef.current);
       if (overrideTrackId !== undefined) {
@@ -2423,9 +2474,22 @@ export default function App() {
           nativeVideoStopPromiseRef.current = null;
         }
 
-        // Stage 4: Pre-stage backing tracks & MIDI clips into unified C++ engine for zero-latency overdubbing
-        if (studioAudioEngine.isNativeUnifiedEngineActive()) {
-          await syncSessionToUnifiedEngine(activeTracksRef.current, targetId).catch(() => {});
+        // Stage backing media before starting a native recording.
+        try {
+          if (preparationGeneration !== playGenerationRef.current) throw new DOMException('Captura cancelada.', 'AbortError');
+          if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+            await syncSessionToUnifiedEngine(activeTracksRef.current, targetId);
+            const staged = await scheduleAllTrackAudio(recordFromRef.current, 0, targetId);
+            if (staged?.failedTracks.length) throw Error(`Falló la carga MIDI: ${staged.failedTracks.join(', ')}`);
+          }
+          if (preparationGeneration !== playGenerationRef.current) throw new DOMException('Captura cancelada.', 'AbortError');
+        } catch (error) {
+          if (videoStream && videoStream !== hardware.liveStream) videoStream.getTracks().forEach(track => track.stop());
+          nativeVideoStreamRef.current = null;
+          nativeVideoRecorderRef.current = null;
+          nativeVideoStopPromiseRef.current = null;
+          setBannerNotice(`No se pudo preparar el overdub: ${error instanceof Error ? error.message : String(error)}`);
+          return;
         }
         cueVideosForPlayback(recordFromRef.current, targetId);
         setForceLiveTrackId(targetId);
@@ -2473,6 +2537,7 @@ export default function App() {
                     device: hardware.settings.nativeAudioDeviceId || undefined,
                     arm: vstiTrackId === undefined ? hwArmZeroBased : [],
                     vstiTrackId,
+                    projectStartSec: recordFromRef.current,
                     sampleRate,
                     block: bufferFrames,
                     format,
@@ -2485,11 +2550,9 @@ export default function App() {
                       try { videoRecorder.stop(); } catch { /* ignore */ }
                     }
                     await stopNativeRecording(res.sessionId).catch(() => {});
-                    if (vstiTrackId !== undefined) {
-                      await discardNativeRecording(res.sessionId).catch(() => {});
-                      if (videoStream && videoStream !== hardware.liveStream) videoStream.getTracks().forEach((track) => track.stop());
-                      if (nativeVideoStreamRef.current === videoStream) nativeVideoStreamRef.current = null;
-                    }
+                    await discardNativeRecording(res.sessionId).catch(() => {});
+                    if (videoStream && videoStream !== hardware.liveStream) videoStream.getTracks().forEach((track) => track.stop());
+                    if (nativeVideoStreamRef.current === videoStream) nativeVideoStreamRef.current = null;
                     return;
                   }
                   nativeRecordingSessionRef.current = { id: res.sessionId, captureVsti: vstiTrackId !== undefined };
@@ -2503,12 +2566,12 @@ export default function App() {
                   );
 
                   // Start overdub backing tracks + MIDI clips + visuals
-                  scheduleAllTrackAudio(recordFromRef.current, actualStart, targetId);
                   if (studioAudioEngine.isNativeUnifiedEngineActive()) {
-                    const sr = getUnifiedSampleRate();
-                    await unifiedEngineClient.transportSeek(Math.round(recordFromRef.current * sr)).catch(() => {});
-                    await unifiedEngineClient.transportPlay().catch(() => {});
-                  } else if (metronomeRef.current.enabled) {
+                    nativeMasterClock.primeOnPlay(recordFromRef.current, res.sampleRate);
+                  } else {
+                    scheduleAllTrackAudio(recordFromRef.current, actualStart, targetId);
+                  }
+                  if (!studioAudioEngine.isNativeUnifiedEngineActive() && metronomeRef.current.enabled) {
                     studioAudioEngine.startMetronome(
                       (beat) => setMetroBeat(beat),
                       0.02,
@@ -2692,40 +2755,22 @@ export default function App() {
     [handleRecordToggle]
   );
 
-  const handleDeleteTake = useCallback(
-    (trackId: number) => {
-      if (status === 'playing' || status === 'recording' || status === 'counting_in') {
-        stopAll();
-      }
-      studioAudioEngine.releaseTrackGraph(trackId);
-      const old=activeTracksRef.current.find(t=>t.id===trackId);if(old?.videoUrl)URL.revokeObjectURL(old.videoUrl);
-      const cleanMix = createDefaultMixSettings();
-      setTracks((prev) =>
-        prev.map((t) => {
-          if (t.id !== trackId) return t;
-          return {
-            ...t,
-            blob: null,
-            videoUrl: null,
-            audioBuffer: null,
-            durationSec: 0,
-            trimStartSec: 0,
-            zoom: 1,
-            fitMode: 'cover',
-            visualFx: undefined,
-            source: 'empty',
-            nativeVstiWav: undefined,
-            startSec:0,audioOnly:false,referenceInfo:undefined, clipRegions:undefined,
-            recordedAtMs: null,
-            mix: cleanMix,
-          };
-        })
-      );
+  const handleDeleteTake = useCallback(async (trackId: number) => {
+    if (deletingTakeRef.current || playPreparingRef.current || preparingRecordingRef.current) return;
+    if (!['stopped', 'paused'].includes(statusRef.current)) return;
+    const track = tracks.find(candidate => candidate.id === trackId);
+    if (!track) return;
+    deletingTakeRef.current = true;
+    try {
+      await deleteTakeMedia(track);
       setArmedTrackId(trackId);
       setForceLiveTrackId(null);
-    },
-    [status, stopAll]
-  );
+    } catch (error) {
+      setBannerNotice(`No se pudo eliminar la toma: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      deletingTakeRef.current = false;
+    }
+  }, [tracks, deleteTakeMedia]);
 
   const handleUploadFile = useCallback(
     async (trackId: number, file: File) => {
@@ -2945,7 +2990,7 @@ export default function App() {
 
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
-      if(statusRef.current==='exporting')return;
+      if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
       if (!hasAnyTakes || totalDurationSec <= 0) {setExportError('No hay una toma válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
       const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
@@ -3325,6 +3370,7 @@ export default function App() {
   return (
     <div
       className="jmc-app jmc-workspace-layout atlas-precision-shell flagship-shell"
+      data-atlas-version={versionInfo.version}
       data-theme={theme}
       data-workspace={workspace}
       data-sidebar="none"
@@ -3353,6 +3399,9 @@ export default function App() {
         totalDurationSec={totalDurationSec}
         loopEnabled={loopEnabled}
         metronome={metronome}
+        rehearsalMode={rehearsalMode}
+        rehearsalBeat={rehearsalBeat}
+        onRehearsalModeChange={setRehearsalMode}
         metroBeat={metroBeat}
         autoMeter={activeMidiMeter}
         autoSourceLabel={

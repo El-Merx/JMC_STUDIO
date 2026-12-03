@@ -1,3 +1,4 @@
+import type { RehearsalTick } from '../utils/rehearsalCountIn';
 import {readAudioPrecision,precisionContextOptions,setAudioTarget,scheduleTransportEnvelope,TRANSPORT_FADE_SEC} from './audioPrecision';
 import {actualChannels} from "../utils/desktopU1.mjs";
 import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from '../utils/tempoAnalysis';
@@ -1973,6 +1974,35 @@ export class StudioAudioEngine {
       this.metroRunning = false;
       options.onDownbeat(downbeatTime);
     }, completeDelayMs);
+  }
+
+  public async playRehearsalCountIn(
+    ticks: readonly RehearsalTick[],
+    signal: AbortSignal,
+    onTick: (tick: RehearsalTick) => void,
+  ): Promise<void> {
+    if (!ticks.length) return;
+    const ctx = await this.ensureContextAsync();
+    signal.throwIfAborted();
+    if (ctx.state !== 'running') throw Error('No se pudo activar la salida del preconteo.');
+    this.stopMetronome();
+    const start = ctx.currentTime + 0.10 + ticks[0].beforeStartSec;
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => {
+        this.stopMetronome();
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      for (const tick of ticks) {
+        const at = start - tick.beforeStartSec;
+        this.scheduleClickAt(at, tick.accent ? 1320 : 880, tick.accent);
+        this.visualTimeout(() => onTick(tick), Math.max(0, (at - ctx.currentTime) * 1000));
+      }
+      this.visualTimeout(() => {
+        signal.removeEventListener('abort', abort);
+        resolve();
+      }, Math.max(0, (start - ctx.currentTime) * 1000));
+    });
   }
 
   public stopMetronome(cancelPending=true): void {

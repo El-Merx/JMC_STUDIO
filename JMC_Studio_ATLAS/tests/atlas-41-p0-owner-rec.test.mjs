@@ -192,7 +192,7 @@ test('Native VSTi takes capture selected Pre-FX stereo PCM on the existing devic
 
     async function take(vstiTrackId, durationMs) {
       const clockEpoch = (await bridge.getStatus()).clockEpoch;
-      const start = await post('/api/signal/record/start', { backend: 'synthetic', arm: [0], vstiTrackId });
+      const start = await post('/api/signal/record/start', { backend: 'synthetic', arm: [0], vstiTrackId, projectStartSec: 1.25 });
       assert.equal(start.status, 201, JSON.stringify(start.json));
       const { sessionId, ownerPid, sessionEpoch } = start.json;
       activeIds.add(sessionId);
@@ -205,6 +205,7 @@ test('Native VSTi takes capture selected Pre-FX stereo PCM on the existing devic
       const { files: [file], vstiTrackId: selected } = stop.json.result;
       assert.equal(selected, vstiTrackId);
       assert.equal(file.trackId, vstiTrackId);
+      assert.equal(file.projectStartSample, Math.round(1.25 * sampleRate));
       assert.equal(file.channels, 2);
       assert.equal(file.projectStartSample, start.json.startedInfo.armSamplePos);
       assert.equal(file.clockEpoch, clockEpoch);

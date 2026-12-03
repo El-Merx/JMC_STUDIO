@@ -91,12 +91,17 @@ struct WavHeaderSpec {
     bool float32 = true; // true = IEEE Float32, false = PCM24
 };
 
-inline void writeWavHeader(FILE* f, uint64_t totalFrames, const WavHeaderSpec& spec) {
+inline uint64_t maxWavFrames(const WavHeaderSpec& spec) {
+    return (UINT32_MAX - 36ULL) / (spec.channels * (spec.float32 ? 4 : 3));
+}
+
+inline bool writeWavHeader(FILE* f, uint64_t totalFrames, const WavHeaderSpec& spec) {
     const uint16_t bitsPerSample = spec.float32 ? 32 : 24;
     const uint16_t audioFormat = spec.float32 ? 3 : 1;
     const uint16_t blockAlign = static_cast<uint16_t>(spec.channels * (bitsPerSample / 8));
     const uint32_t byteRate = spec.sampleRate * blockAlign;
-    const uint32_t dataBytes = static_cast<uint32_t>(std::min<uint64_t>(totalFrames * blockAlign, 0xFFFFFF00ULL));
+    if (totalFrames > maxWavFrames(spec)) return false;
+    const uint32_t dataBytes = static_cast<uint32_t>(totalFrames * blockAlign);
     const uint32_t riffSize = 36 + dataBytes;
 
     uint8_t hdr[44];
@@ -115,8 +120,7 @@ inline void writeWavHeader(FILE* f, uint64_t totalFrames, const WavHeaderSpec& s
     std::memcpy(hdr + 36, "data", 4);
     std::memcpy(hdr + 40, &dataBytes, 4);
 
-    std::fseek(f, 0, SEEK_SET);
-    std::fwrite(hdr, 1, 44, f);
+    return std::fseek(f, 0, SEEK_SET) == 0 && std::fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr);
 }
 
 struct TrackRecordingTarget {
@@ -132,6 +136,7 @@ struct TrackRecordingTarget {
     FILE* file = nullptr;
     uint64_t framesWritten = 0;
     uint64_t framesTrimmed = 0;
+    bool writeFailed = false;
 };
 
 struct FinishedRecordingInfo {
@@ -139,6 +144,7 @@ struct FinishedRecordingInfo {
     std::string filePath;
     uint64_t framesWritten = 0;
     uint64_t framesTrimmed = 0;
+    bool writeFailed = false;
     uint64_t ringOverruns = 0;
     int64_t firstDeviceSamplePos = -1;
     int64_t lastDeviceSamplePos = -1;
@@ -166,7 +172,10 @@ public:
                 return false;
             }
             WavHeaderSpec spec{sampleRate_, static_cast<uint16_t>(t.stereo ? 2 : 1), true};
-            writeWavHeader(t.file, 0, spec);
+            if (!writeWavHeader(t.file, 0, spec) || std::fflush(t.file) != 0) {
+                closeAllFiles();
+                return false;
+            }
             t.framesWritten = 0;
             t.framesTrimmed = 0;
         }
@@ -192,8 +201,8 @@ public:
         for (auto& t : targets_) {
             if (t.file) {
                 WavHeaderSpec spec{sampleRate_, static_cast<uint16_t>(t.stereo ? 2 : 1), true};
-                writeWavHeader(t.file, t.framesWritten, spec);
-                std::fclose(t.file);
+                if (!writeWavHeader(t.file, t.framesWritten, spec)) t.writeFailed = true;
+                if (std::fclose(t.file) != 0) t.writeFailed = true;
                 t.file = nullptr;
             }
             FinishedRecordingInfo info{};
@@ -201,6 +210,7 @@ public:
             info.filePath = t.filePath;
             info.framesWritten = t.framesWritten;
             info.framesTrimmed = t.framesTrimmed;
+            info.writeFailed = t.writeFailed;
             info.ringOverruns = t.ring ? t.ring->overruns() : 0;
             info.projectStartSample = t.projectStartSample;
             info.clockEpoch = t.clockEpoch;
@@ -233,7 +243,7 @@ private:
         float monoBuf[kChunkFrames];
 
         for (auto& t : targets_) {
-            if (!t.ring || !t.file) continue;
+            if (!t.ring || !t.file || t.writeFailed) continue;
             while (true) {
                 const size_t n = t.ring->pop(interleaved, kChunkFrames);
                 if (n == 0) break;
@@ -248,15 +258,25 @@ private:
                 const size_t keep = n - startIdx;
                 if (keep == 0) continue;
 
+                const WavHeaderSpec spec{sampleRate_, static_cast<uint16_t>(t.stereo ? 2 : 1), true};
+                if (keep > maxWavFrames(spec) - t.framesWritten) {
+                    t.writeFailed = true;
+                    break;
+                }
+                size_t written;
                 if (t.stereo) {
-                    std::fwrite(interleaved + startIdx * 2, sizeof(float) * 2, keep, t.file);
+                    written = std::fwrite(interleaved + startIdx * 2, sizeof(float) * 2, keep, t.file);
                 } else {
                     for (size_t i = 0; i < keep; ++i) {
                         monoBuf[i] = interleaved[(startIdx + i) * 2];
                     }
-                    std::fwrite(monoBuf, sizeof(float), keep, t.file);
+                    written = std::fwrite(monoBuf, sizeof(float), keep, t.file);
                 }
-                t.framesWritten += keep;
+                t.framesWritten += written;
+                if (written != keep) {
+                    t.writeFailed = true;
+                    break;
+                }
             }
         }
     }

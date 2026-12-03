@@ -51,6 +51,9 @@ interface TopTransportBarProps {
   totalDurationSec: number;
   loopEnabled: boolean;
   metronome: MetronomeSettings;
+  rehearsalMode: CountInMode;
+  rehearsalBeat: number | null;
+  onRehearsalModeChange: (mode: CountInMode) => void;
   metroBeat: number;
   autoMeter?: MidiMeterBeat;
   autoSourceLabel?: string | null;
@@ -114,6 +117,9 @@ export function TopTransportBar({
   totalDurationSec,
   loopEnabled,
   metronome,
+  rehearsalMode,
+  rehearsalBeat,
+  onRehearsalModeChange,
   metroBeat,
   autoMeter,
   autoSourceLabel = null,
@@ -261,6 +267,21 @@ export function TopTransportBar({
               <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
             )}
           </button>
+
+          <select
+            aria-label="Preconteo de ensayo"
+            title="Preconteo de ensayo al pulsar Play"
+            value={rehearsalMode}
+            disabled={isPlaying || isExporting || isRecordingOrCounting || rehearsalBeat !== null}
+            onChange={event => onRehearsalModeChange(event.target.value as CountInMode)}
+            className="flagship-select"
+          >
+            <option value="off">Ensayo sin conteo</option>
+            <option value="countdown_321">Ensayo 3-2-1</option>
+            <option value="1_bar">Ensayo 1 compás</option>
+            <option value="2_bars">Ensayo 2 compases</option>
+          </select>
+          {rehearsalBeat !== null && <output aria-label="Pulso del preconteo de ensayo">{rehearsalBeat}</output>}
 
           <button
             type="button"

@@ -67,6 +67,11 @@ export function signalCoreApi({ deviceManager = null } = {}) {
           ? body.backend
           : 'synthetic';
         const sampleRate = [44100, 48000, 88200, 96000].includes(Number(body.sampleRate)) ? Number(body.sampleRate) : 48000;
+        const projectStartSec = body.projectStartSec;
+        if (projectStartSec !== undefined && (!Number.isFinite(projectStartSec) || projectStartSec < 0 ||
+            !Number.isSafeInteger(Math.round(projectStartSec * 192000)))) {
+          return sendJson(res, 400, { ok: false, message: 'Posición de grabación inválida.' });
+        }
         const vstiTrackId = body.vstiTrackId;
         const captureVsti = vstiTrackId !== undefined;
         if (captureVsti && (!Number.isInteger(vstiTrackId) || vstiTrackId < -1 || vstiTrackId > 0x7fffffff)) {
@@ -114,6 +119,7 @@ export function signalCoreApi({ deviceManager = null } = {}) {
             prefix: 'take',
             format,
             vstiTrackId,
+            projectStartSec,
           });
           if (!dRec.ok) {
             await cleanupSession(sess);

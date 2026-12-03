@@ -561,8 +561,8 @@ int main(int argc, char** argv) {
             bool ok = graph.configureTrack(p);
             ack(ok);
         } else if (cmd == "remove_track") {
-            bool ok = graph.removeTrack(static_cast<int32_t>(jNum(msg, "trackId", 0)));
-            ack(ok);
+            const bool removed = graph.removeTrack(static_cast<int32_t>(jNum(msg, "trackId", 0)));
+            ack(true, removed ? "\"removed\":true" : "\"removed\":false");
         } else if (cmd == "configure_bus") {
             BusConfigPatch bp;
             bp.busId = jStr(msg, "busId");
@@ -673,7 +673,8 @@ int main(int argc, char** argv) {
             bool ok = graph.addTrackAudioClipFromWav(tid, clipId, wavPath, startSample, trimStart, lengthSamples, gain, clearExisting, err);
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "clear_audio_clips") {
-            ack(graph.clearTrackAudioClips(static_cast<int32_t>(jNum(msg, "trackId", 1))));
+            graph.clearTrackAudioClips(static_cast<int32_t>(jNum(msg, "trackId", 1)));
+            ack(true);
         } else if (cmd == "set_clip_impulse") {
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
             int64_t startSample = static_cast<int64_t>(jNum(msg, "startSample", 0));
@@ -789,7 +790,11 @@ int main(int argc, char** argv) {
         } else if (cmd == "stop_recording") {
             std::vector<RecordedMidiEvent> midiEvents;
             auto files = graph.stopRecording(&midiEvents);
+            const bool writeFailed = std::any_of(files.begin(), files.end(), [](const FinishedRecordingInfo& file) {
+                return file.writeFailed;
+            });
             std::ostringstream os;
+            if (writeFailed) os << "\"error\":\"La escritura WAV no se completó o excedió el límite RIFF.\",";
             os << "\"files\":[";
             for (size_t i = 0; i < files.size(); ++i) {
                 if (i > 0) os << ",";
@@ -820,7 +825,7 @@ int main(int argc, char** argv) {
                    << ",\"value\":" << me.event.value << "}";
             }
             os << "]";
-            ack(true, os.str());
+            ack(!writeFailed, os.str());
         } else if (cmd == "loopback_pulse") {
             graph.triggerLoopbackPulse(static_cast<int32_t>(jNum(msg, "inputCh", 0)));
             ack(true);

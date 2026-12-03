@@ -1,3 +1,6 @@
+import { clearTakeMedia } from "./takeMedia";
+import { planRehearsalCountIn } from "./rehearsalCountIn";
+import { recordingStart } from "./editorMath";
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {audibleClock,sessionPlaybackPlan,remainingSeconds,formatElapsed,type RenderTiming} from './sessionPlayback';
@@ -54,4 +57,52 @@ test('A/V VSTi take saves PCM separately from video and reopens with stereo samp
   } finally {
     globalThis.AudioBuffer = old;
   }
+});
+
+test('deleting a take clears media references and keeps its channel and other takes', () => withAudio(buffer => {
+  const [camera, neighbour] = createInitialTracks();
+  const track = {
+    ...camera,
+    blob: new Blob(['old-video']),
+    nativeVstiWav: new Blob(['old-pcm']),
+    pagedPcmSessionId: 'old-session',
+    proxyVideoUrl: 'blob:proxy',
+    videoUrl: 'blob:take',
+    audioBuffer: buffer,
+    durationSec: 1,
+    mix: { ...camera.mix, volume: 73, pan: -0.3, solo: true },
+    inputRoute: { deviceId: 'synthetic', leftChannel: 1, rightChannel: 1, mono: true },
+  };
+  const emptied = clearTakeMedia(track);
+  assert.equal(emptied.mix, track.mix);
+  assert.equal(emptied.inputRoute, track.inputRoute);
+  assert.equal(emptied.id, track.id);
+  assert.equal(emptied.nativeVstiWav, undefined);
+  assert.equal(emptied.pagedPcmSessionId, null);
+  assert.equal(emptied.proxyVideoUrl, null);
+  assert.equal(emptied.blob, null);
+  assert.equal(emptied.videoUrl, null);
+  assert.equal(emptied.audioBuffer, null);
+  assert.equal(track.audioBuffer, buffer);
+  const guide = { ...neighbour, videoUrl: null, audioBuffer: buffer, audioOnly: true, durationSec: 1 };
+  assert.equal(recordingStart([guide], 0.25, 1), 0.25);
+}));
+
+test('rehearsal count-in is optional and keeps variable grid timing', () => {
+  const grid = Object.assign([0, 0.5, 1, 1.5, 2.1, 2.7, 3.3, 3.9], {
+    meterBeats: Array.from({ length: 8 }, (_, index) => ({
+      bar: index < 3 ? 1 : 2,
+      beat: index < 3 ? index : (index - 3) % 4,
+      numerator: index < 3 ? 3 : 4,
+      denominator: 4,
+      quarterBpm: index < 3 ? 120 : 100,
+    })),
+  });
+  assert.deepEqual(planRehearsalCountIn('off', 2.1, 120, '4/4', grid), []);
+  const ticks = planRehearsalCountIn('countdown_321', 2.1, 120, '4/4', grid);
+  assert.deepEqual(ticks.map(tick => tick.beat), [3, 2, 1]);
+  assert.deepEqual(ticks.map(tick => Number(tick.beforeStartSec.toFixed(2))), [1.6, 1.1, 0.6]);
+  const twoBars = planRehearsalCountIn('2_bars', 3.9, 120, '4/4', grid);
+  assert.equal(twoBars.length, 7);
+  assert.deepEqual(twoBars.map(tick => Number(tick.beforeStartSec.toFixed(2))), [3.9, 3.4, 2.9, 2.4, 1.8, 1.2, 0.6]);
 });
