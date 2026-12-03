@@ -81,20 +81,20 @@ export function vstHostApi(opts = {}) {
   }
 
   function parseNumericTrackId(trackId) {
-    if (typeof trackId === 'number' && Number.isInteger(trackId) && trackId > 0) return trackId;
+    if (typeof trackId === 'number' && Number.isInteger(trackId) && trackId >= 0) return trackId;
     if (typeof trackId === 'string') {
       const m = trackId.match(/(\d+)/);
       if (m) {
         const n = Number(m[1]);
-        if (Number.isInteger(n) && n > 0) return n;
+        if (Number.isInteger(n) && n >= 0) return n;
       }
     }
-    return 0;
+    return -1;
   }
 
   async function ensureUnifiedPluginLoaded(inst, bridge) {
     const tid = parseNumericTrackId(inst.trackId);
-    if (!bridge || tid <= 0) return { ok: false, error: 'missing_track_id' };
+    if (!bridge || tid < 0) return { ok: false, error: 'missing_track_id' };
     const isInstrument = Boolean(inst.instrument);
     const slot = Number.isInteger(inst.slotIndex) ? inst.slotIndex : 0;
     if (inst.unifiedEngine && inst.ownerPid === bridge.getPid()) {
@@ -112,7 +112,6 @@ export function vstHostApi(opts = {}) {
         trackId: tid,
         kind: isInstrument ? 'instrument' : 'audio',
         inputEnabled: !isInstrument,
-        monitorEnabled: true,
         muted: false,
         solo: false,
         gain: 1.0,
@@ -236,7 +235,7 @@ export function vstHostApi(opts = {}) {
     // Open the IPlugView directly on the SAME Vst3UnifiedInstance inside jmc-audio-engine.
     const unifiedBridge = getActiveUnifiedBridge();
     const numericTid = parseNumericTrackId(inst.trackId);
-    if (unifiedBridge && numericTid > 0) {
+    if (unifiedBridge && numericTid >= 0) {
       const loaded = await ensureUnifiedPluginLoaded(inst, unifiedBridge);
       if (!loaded.ok) {
         return {
@@ -644,7 +643,7 @@ export function vstHostApi(opts = {}) {
           createdAt: Date.now(),
         };
         const unifiedBridge = getActiveUnifiedBridge();
-        if (unifiedBridge && parseNumericTrackId(inst.trackId) > 0) {
+        if (unifiedBridge && parseNumericTrackId(inst.trackId) >= 0) {
           await ensureUnifiedPluginLoaded(inst, unifiedBridge).catch(() => {});
         }
         instances.set(instanceId, inst);
@@ -665,7 +664,7 @@ export function vstHostApi(opts = {}) {
           await closeGuiSession(id);
           const unifiedBridge = getActiveUnifiedBridge();
           const numericTid = parseNumericTrackId(inst.trackId);
-          if (unifiedBridge && inst.unifiedEngine && numericTid > 0) {
+          if (unifiedBridge && inst.unifiedEngine && numericTid >= 0) {
             await unifiedBridge.unloadPlugin({
               trackId: numericTid,
               isInstrument: Boolean(inst.instrument),
@@ -687,7 +686,7 @@ export function vstHostApi(opts = {}) {
                 inst.params[String(k)] = num;
                 const desc = (inst.parameters || []).find((d) => String(d.id) === String(k));
                 if (desc) desc.plain = num;
-                if (unifiedBridge && inst.unifiedEngine && numericTid > 0) {
+                if (unifiedBridge && inst.unifiedEngine && numericTid >= 0) {
                   await unifiedBridge.setParam({
                     trackId: numericTid,
                     isInstrument: Boolean(inst.instrument),
@@ -703,11 +702,20 @@ export function vstHostApi(opts = {}) {
               }
             }
           }
-          if (typeof body.bypassed === 'boolean') inst.bypassed = body.bypassed;
+          if (typeof body.bypassed === 'boolean') {
+            inst.bypassed = body.bypassed;
+            if (unifiedBridge && inst.unifiedEngine && numericTid >= 0 && !inst.instrument) {
+              await unifiedBridge.setInsertBypass({
+                trackId: numericTid,
+                slot: Number.isInteger(inst.slotIndex) ? inst.slotIndex : 0,
+                bypassed: body.bypassed,
+              }).catch(() => {});
+            }
+          }
           if (Number.isFinite(Number(body.dryWet))) inst.dryWet = Math.max(0, Math.min(100, Number(body.dryWet)));
           if (typeof body.stateBase64 === 'string') {
             inst.stateBase64 = body.stateBase64;
-            if (unifiedBridge && inst.unifiedEngine && numericTid > 0 && body.stateBase64.trim()) {
+            if (unifiedBridge && inst.unifiedEngine && numericTid >= 0 && body.stateBase64.trim()) {
               await unifiedBridge.applyPluginState({
                 trackId: numericTid,
                 isInstrument: Boolean(inst.instrument),

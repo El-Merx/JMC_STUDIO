@@ -198,6 +198,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
     unloadBusPlugin: (opts) => sendCommand({ cmd: 'unload_bus_plugin', ...opts }),
     loadPlugin: (opts) => sendCommand({ cmd: 'load_plugin', ...opts }),
     unloadPlugin: (opts) => sendCommand({ cmd: 'unload_plugin', ...opts }),
+    setInsertBypass: (opts) => sendCommand({ cmd: 'set_insert_bypass', ...opts }),
     openEditor: (opts) => sendCommand({ cmd: 'open_editor', ...opts }),
     closeEditor: (opts) => sendCommand({ cmd: 'close_editor', ...opts }),
     setParam: (opts) => sendCommand({ cmd: 'set_param', ...opts }),

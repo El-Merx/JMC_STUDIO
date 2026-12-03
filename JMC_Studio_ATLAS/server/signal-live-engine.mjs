@@ -128,9 +128,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   }
 
   function parseNumTrackId(tid) {
-    if (typeof tid === 'number' && Number.isInteger(tid) && tid > 0) return tid;
+    if (typeof tid === 'number' && Number.isInteger(tid) && tid >= 0) return tid;
     const m = String(tid ?? '').match(/(\d+)/);
-    return m ? Number(m[1]) : 0;
+    return m ? Number(m[1]) : -1;
   }
 
   // Active persistent VST3 FX monitoring sessions keyed by trackId
@@ -362,14 +362,13 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
 
     const unifiedBridge = getUnifiedBridge();
     const numericTid = parseNumTrackId(trackId);
-    if (unifiedBridge && numericTid > 0) {
+    if (unifiedBridge && numericTid >= 0) {
       if (prev) {
         await stopMonitorSession(trackId);
       }
       await unifiedBridge.configureTrack({
         trackId: numericTid,
         kind: 'audio',
-        inputEnabled: true,
         monitorEnabled: String(monitorMode || 'on') !== 'off' && !Boolean(muted),
         recArmed: Boolean(armed),
         muted: Boolean(muted),
@@ -407,6 +406,11 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
             await unifiedBridge.setParam({ trackId: numericTid, isInstrument: false, slot, paramId: pid, value: val }).catch(() => {});
           }
         }
+        await unifiedBridge.setInsertBypass({
+          trackId: numericTid,
+          slot,
+          bypassed: Boolean(spec.bypassed),
+        }).catch(() => {});
         unifiedChain.push({
           instanceId: spec.instanceId ? String(spec.instanceId) : null,
           pluginPath: spec.pluginPath,
@@ -785,7 +789,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     monitorSessions.delete(key);
     const unifiedBridge = getUnifiedBridge();
     const numericTid = parseNumTrackId(trackId);
-    if (s.unifiedEngine && unifiedBridge && numericTid > 0 && Array.isArray(s.insertChain)) {
+    if (s.unifiedEngine && unifiedBridge && numericTid >= 0 && Array.isArray(s.insertChain)) {
       for (const ins of s.insertChain) {
         const slot = Number.isInteger(ins.slot) ? ins.slot : 0;
         await unifiedBridge.unloadPlugin({ trackId: numericTid, isInstrument: false, slot }).catch(() => {});
@@ -924,7 +928,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     let unifiedStateError = null;
     let unifiedLoaded = false;
 
-    if (unifiedBridge && numericTid > 0) {
+    if (unifiedBridge && numericTid >= 0) {
       if (stream) {
         try { await stream.close(); } catch { /* ignore */ }
         stream = null;
@@ -1062,7 +1066,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       ? { ...(prev?.pendingParams || {}), ...effParams }
       : (prev?.pendingParams ?? {});
 
-    const isUnifiedRoute = Boolean(unifiedBridge && numericTid > 0);
+    const isUnifiedRoute = Boolean(unifiedBridge && numericTid >= 0);
     const route = {
       trackId,
       unifiedEngine: isUnifiedRoute,
@@ -1152,7 +1156,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         midiRoutes.delete(key);
         const unifiedBridge = getUnifiedBridge();
         const numericTid = parseNumTrackId(trackId);
-        if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+        if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           await unifiedBridge.unloadPlugin({ trackId: numericTid, isInstrument: true, slot: 0 }).catch(() => {});
         } else if (route.stream) {
           try { await route.stream.close(); } catch { /* ignore */ }
@@ -1282,6 +1286,47 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     for (const ev of latestPb.values()) queueControlToRoute(route, ev, 0);
   }
 
+  function pushClipToUnifiedEngine(route) {
+    const unifiedBridge = getUnifiedBridge();
+    const numericTid = parseNumTrackId(route.trackId);
+    if (!route.unifiedEngine || !unifiedBridge || numericTid < 0) return false;
+    const tele = unifiedBridge.getLatestTelemetry();
+    const sr = Number(tele?.sampleRate) > 0 ? Number(tele.sampleRate) : (route.sampleRate || 48000);
+    const notes = (route.playbackClip?.notes ?? []).map((n) => {
+      const startSec = Math.max(0, Number(n.startSec) || 0);
+      const durSec = Math.max(0.01, Number(n.durationSec ?? (Number(n.endSec) - startSec)) || 0.1);
+      const rawVel = Number(n.velocity ?? 100);
+      const velNorm = rawVel > 1 ? Math.max(0.01, Math.min(1, rawVel / 127)) : Math.max(0.01, Math.min(1, rawVel));
+      return {
+        startSample: Math.round(startSec * sr),
+        endSample: Math.round((startSec + durSec) * sr),
+        channel: Math.max(0, Math.min(15, Number(n.channel ?? 0))),
+        pitch: mapOutboundPitch(route, Math.max(0, Math.min(127, Math.round(Number(n.pitch ?? 60))))),
+        velocity: velNorm,
+      };
+    });
+    const controls = (route.playbackClip?.controls ?? []).map((c) => {
+      const timeSec = Math.max(0, Number(c.timeSec) || 0);
+      const ch = Math.max(0, Math.min(15, Number(c.channel ?? 0)));
+      if (c.type === 'pitch_bend') {
+        const raw = Number(c.value ?? 0);
+        const pbNorm = raw >= -1 && raw <= 1 ? (raw + 1) * 0.5 : Math.max(0, Math.min(1, (raw + 8192) / 16383));
+        return { samplePos: Math.round(timeSec * sr), kind: 'pitchBend', channel: ch, data1: 0, value: pbNorm };
+      }
+      if (c.type === 'channel_pressure' || c.type === 'aftertouch') {
+        const raw = Number(c.value ?? 0);
+        const vNorm = raw > 1 ? Math.max(0, Math.min(1, raw / 127)) : Math.max(0, Math.min(1, raw));
+        return { samplePos: Math.round(timeSec * sr), kind: 'aftertouch', channel: ch, data1: 0, value: vNorm };
+      }
+      const ctrl = Math.max(0, Math.min(127, Math.round(Number(c.controller ?? 64))));
+      const raw = Number(c.value ?? 0);
+      const vNorm = raw > 1 ? Math.max(0, Math.min(1, raw / 127)) : Math.max(0, Math.min(1, raw));
+      return { samplePos: Math.round(timeSec * sr), kind: 'cc', channel: ch, data1: ctrl, value: vNorm };
+    });
+    void unifiedBridge.setClipMidi({ trackId: numericTid, notes, controls }).catch(() => {});
+    return true;
+  }
+
   function setMidiClipPlayback(trackId, { clip, startSec = 0, playing = true, loopStartSec = null, loopEndSec = null } = {}) {
     const key = String(trackId);
     const route = midiRoutes.get(key);
@@ -1297,12 +1342,15 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     route.playbackPlaying = Boolean(playing && route.playbackClip);
     route.loopStartSec = loopStartSec != null ? Math.max(0, Number(loopStartSec)) : null;
     route.loopEndSec = loopEndSec != null ? Math.max(0, Number(loopEndSec)) : null;
-    if (route.playbackPlaying) {
+    if (route.unifiedEngine) {
+      pushClipToUnifiedEngine(route);
+    } else if (route.playbackPlaying) {
       chaseControlsAt(route, route.playbackCursorSec);
     }
     return {
       ok: true,
       trackId,
+      unified: Boolean(route.unifiedEngine),
       playing: route.playbackPlaying,
       cursorSec: route.playbackCursorSec,
       noteCount: route.playbackClip?.notes?.length ?? 0,
@@ -1311,16 +1359,25 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   }
 
   /**
-   * U01: Atomically arm and start multiple MIDI tracks on the exact same sample cursor (zero HTTP stagger).
+   * U01 + ATLAS 4.1.1: Atomically arm and start multiple MIDI tracks on the exact same sample cursor.
+   * Supports BOTH unified C++ VSTi instances (no route.stream needed!) and legacy streams.
    */
   function startAllMidiClipPlayback(entries = []) {
     const started = [];
     const skipped = [];
+    const unifiedBridge = getUnifiedBridge();
     for (const entry of Array.isArray(entries) ? entries : []) {
       const key = String(entry.trackId);
       const route = midiRoutes.get(key);
-      if (!route || !route.stream || route.stream.faulted) {
-        skipped.push({ trackId: entry.trackId, reason: !route ? 'no_route' : 'no_vsti_stream' });
+      if (!route) {
+        skipped.push({ trackId: entry.trackId, reason: 'no_route' });
+        continue;
+      }
+      const numericTid = parseNumTrackId(route.trackId);
+      const hasUnifiedVsti = Boolean(route.unifiedEngine && unifiedBridge && numericTid >= 0 && route.vstiPluginPath);
+      const hasLegacyStream = Boolean(route.stream && !route.stream.faulted);
+      if (!hasUnifiedVsti && !hasLegacyStream) {
+        skipped.push({ trackId: entry.trackId, reason: 'no_vsti_stream' });
         continue;
       }
       setMidiClipPlayback(entry.trackId, {
@@ -1340,16 +1397,24 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     if (!route) throw new Error(`No existe ruta MIDI configurada para pista ${trackId}.`);
     const released = releasePlaybackNotes(route);
     route.playbackCursorSec = Math.max(0, Number(targetSec) || 0);
-    if (route.playbackClip) chaseControlsAt(route, route.playbackCursorSec);
+    if (!route.unifiedEngine && route.playbackClip) {
+      chaseControlsAt(route, route.playbackCursorSec);
+    }
     return { ok: true, trackId, cursorSec: route.playbackCursorSec, releasedNotes: released };
   }
 
   function stopMidiClipPlayback(trackId = null) {
     let released = 0;
+    const unifiedBridge = getUnifiedBridge();
     for (const route of midiRoutes.values()) {
       if (trackId != null && String(route.trackId) !== String(trackId)) continue;
       route.playbackPlaying = false;
       released += releasePlaybackNotes(route);
+      const numericTid = parseNumTrackId(route.trackId);
+      if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
+        void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'cc', channel: 0, data1: 64, value: 0, sampleOffset: 0 }).catch(() => {});
+        void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'cc', channel: 0, data1: 123, value: 0, sampleOffset: 0 }).catch(() => {});
+      }
     }
     return { ok: true, releasedNotes: released };
   }
@@ -1412,7 +1477,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         const pitch = Math.max(0, Math.min(127, Math.round(Number(ev.pitch))));
         const noteKey = `${deviceId}:${ch}:${pitch}`;
         route.activeNotes.set(noteKey, { pitch, startSec: timeSec, velocity: vel127, channel: ch, deviceId });
-        if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+        if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           const outPitch = mapOutboundPitch(route, pitch);
           route.eventsSentToVsti++;
           void unifiedBridge.sendMidi({
@@ -1436,7 +1501,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           route.activeNotes.delete(noteKey);
           if (route.recording) finalizeRecordedNote(route, active, timeSec);
         }
-        if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+        if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           const outPitch = mapOutboundPitch(route, pitch);
           route.eventsSentToVsti++;
           void unifiedBridge.sendMidi({
@@ -1454,7 +1519,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         route.tailActive = true;
         route.tailSilentBlocks = 0;
       } else if (ev.type === 'cc' || ev.type === 'pitch_bend' || ev.type === 'program_change' || ev.type === 'channel_pressure') {
-        if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+        if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           if (ev.type === 'cc') {
             const ctrl = Math.max(0, Math.min(127, Math.round(Number(ev.controller) || 0)));
             const valNorm = Math.max(0, Math.min(1, Number(ev.value) > 1 ? Number(ev.value) / 127 : Number(ev.value) || 0));
@@ -1684,7 +1749,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     }
     const unifiedBridge = getUnifiedBridge();
     const numericTid = parseNumTrackId(trackId);
-    if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+    if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
       const effMonEnabled = String(route.monitorMode || 'auto') !== 'off' && (String(route.monitorMode || 'auto') === 'on' || Boolean(route.armed));
       void unifiedBridge.configureTrack({
         trackId: numericTid,
@@ -2316,7 +2381,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         if (Number.isFinite(Number(v))) {
           const num = Number(v);
           route.pendingParams[k] = num;
-          if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+          if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
             void unifiedBridge.setParam({
               trackId: numericTid,
               isInstrument: true,
@@ -2335,7 +2400,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     const route = midiRoutes.get(String(trackId));
     const unifiedBridge = getUnifiedBridge();
     const numericTid = parseNumTrackId(trackId);
-    if (route?.unifiedEngine && unifiedBridge && numericTid > 0) {
+    if (route?.unifiedEngine && unifiedBridge && numericTid >= 0) {
       route.stateBase64 = stateBase64;
       const res = await unifiedBridge.applyPluginState({
         trackId: numericTid,
@@ -2522,12 +2587,12 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     for (const route of midiRoutes.values()) {
       if (trackId != null && String(route.trackId) !== String(trackId)) continue;
       const numericTid = parseNumTrackId(route.trackId);
-      if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+      if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
         void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'cc', channel: 0, data1: 64, value: 0, sampleOffset: 0 }).catch(() => {});
         void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'cc', channel: 0, data1: 123, value: 0, sampleOffset: 0 }).catch(() => {});
       }
       for (const active of route.activeNotes.values()) {
-        if (route.unifiedEngine && unifiedBridge && numericTid > 0) {
+        if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
           void unifiedBridge.sendMidi({ trackId: numericTid, kind: 'noteOff', channel: active.channel ?? 0, data1: mapOutboundPitch(route, active.pitch), value: 0, sampleOffset: 0 }).catch(() => {});
         } else {
           route.pendingEvents.push({ type: 'noteOff', channel: active.channel ?? 0, pitch: active.pitch, velocity: 0, sampleOffset: 0 });

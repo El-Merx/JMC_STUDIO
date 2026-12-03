@@ -63,10 +63,14 @@ function runIsolatedScanner(bundlePath, { timeoutMs = 10000 } = {}) {
           cid: p.cid,
           subCategories: p.subCategories,
           category: p.category,
+          pluginRole: p.pluginRole || (p.isInstrument ? 'instrument' : (p.hasEventInput ? 'fx_midi' : 'fx')),
           index: p.classIndex,
           classIndex: p.classIndex,
           instrument: Boolean(p.isInstrument),
           isInstrument: Boolean(p.isInstrument),
+          hasAudioInput: p.hasAudioInput !== undefined ? Boolean(p.hasAudioInput) : !Boolean(p.isInstrument),
+          hasAudioOutput: p.hasAudioOutput !== undefined ? Boolean(p.hasAudioOutput) : true,
+          hasEventInput: p.hasEventInput !== undefined ? Boolean(p.hasEventInput) : Boolean(p.isInstrument),
         }));
         if (classes.length > 0) {
           return finish({ ok: true, plugins: [{ ok: true, path: bundlePath, classes }] });

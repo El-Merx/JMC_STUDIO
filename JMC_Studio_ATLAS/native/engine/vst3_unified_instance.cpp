@@ -376,11 +376,41 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
         component_->activateBus(kEvent, kInput, i, i == 0);
     }
 
-    // Negotiate stereo speaker arrangement for active buses when supported
-    std::vector<SpeakerArrangement> inArrs(static_cast<size_t>(numAudioIn > 0 ? 1 : 0), SpeakerArr::kStereo);
-    std::vector<SpeakerArrangement> outArrs(static_cast<size_t>(std::max<int32>(0, activeOutBuses)), SpeakerArr::kStereo);
-    processor_->setBusArrangements(inArrs.empty() ? nullptr : inArrs.data(), static_cast<int32>(inArrs.size()),
-                                   outArrs.empty() ? nullptr : outArrs.data(), static_cast<int32>(outArrs.size()));
+    // Negotiate speaker arrangements for ALL audio buses (main + auxiliary/sidechain).
+    // VST3 requires inArrs.size() == numAudioIn and outArrs.size() == numAudioOut; mismatched
+    // counts cause plugins like Neural DSP MANTRA (with sidechain/aux buses) to reject the call.
+    std::vector<SpeakerArrangement> inArrs(static_cast<size_t>(std::max<int32>(0, numAudioIn)), SpeakerArr::kStereo);
+    for (int32 i = 0; i < numAudioIn; ++i) {
+        BusInfo bi{};
+        component_->getBusInfo(kAudio, kInput, i, bi);
+        SpeakerArrangement currentArr = SpeakerArr::kStereo;
+        if (processor_->getBusArrangement(kInput, i, currentArr) == kResultOk && currentArr != 0) {
+            inArrs[static_cast<size_t>(i)] = (i == 0 && bi.channelCount >= 2) ? SpeakerArr::kStereo : currentArr;
+        } else {
+            inArrs[static_cast<size_t>(i)] = (bi.channelCount == 1) ? SpeakerArr::kMono : SpeakerArr::kStereo;
+        }
+    }
+    std::vector<SpeakerArrangement> outArrs(static_cast<size_t>(std::max<int32>(0, numAudioOut)), SpeakerArr::kStereo);
+    for (int32 i = 0; i < numAudioOut; ++i) {
+        BusInfo bi{};
+        component_->getBusInfo(kAudio, kOutput, i, bi);
+        SpeakerArrangement currentArr = SpeakerArr::kStereo;
+        if (processor_->getBusArrangement(kOutput, i, currentArr) == kResultOk && currentArr != 0) {
+            outArrs[static_cast<size_t>(i)] = (i == 0 && bi.channelCount >= 2) ? SpeakerArr::kStereo : currentArr;
+        } else {
+            outArrs[static_cast<size_t>(i)] = (bi.channelCount == 1) ? SpeakerArr::kMono : SpeakerArr::kStereo;
+        }
+    }
+    tresult arrRes = processor_->setBusArrangements(
+        inArrs.empty() ? nullptr : inArrs.data(), static_cast<int32>(inArrs.size()),
+        outArrs.empty() ? nullptr : outArrs.data(), static_cast<int32>(outArrs.size()));
+    if (arrRes != kResultOk && arrRes != kNotImplemented && !inArrs.empty()) {
+        // Fallback: if a mono-only audio FX rejected kStereo on main input, retry with kMono input
+        inArrs[0] = SpeakerArr::kMono;
+        processor_->setBusArrangements(
+            inArrs.data(), static_cast<int32>(inArrs.size()),
+            outArrs.empty() ? nullptr : outArrs.data(), static_cast<int32>(outArrs.size()));
+    }
 
     // 6. Strict VST3 sequence: setupProcessing -> setActive(true) -> setProcessing(true)
     ProcessSetup setup{};

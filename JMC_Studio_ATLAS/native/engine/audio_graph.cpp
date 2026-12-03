@@ -190,26 +190,35 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* existing = findTrackLocked(patch.trackId)) {
-            const bool routingChanged = (existing->outputBusId != patch.outputBusId);
+            const bool routingChanged = patch.hasOutputBus && (existing->outputBusId != patch.outputBusId);
             if (!routingChanged) {
-                existing->kind = patch.kind;
-                existing->input = patch.input;
-                existing->midiInputDeviceId = patch.midiInputDeviceId;
-                existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
-                existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
-                const bool prevMon = existing->monitorEnabled.load(std::memory_order_relaxed);
-                existing->recArmed.store(patch.recArmed, std::memory_order_release);
-                existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
-                if (existing->kind == TrackKind::Instrument && prevMon && !patch.monitorEnabled) {
-                    RtMidiEvent sustainOff{RtMidiEvent::Kind::ControlChange, 0, 0, 64, 0.0f};
-                    RtMidiEvent allNotesOff{RtMidiEvent::Kind::ControlChange, 0, 0, 123, 0.0f};
-                    existing->liveMidiQueue.push(sustainOff);
-                    existing->liveMidiQueue.push(allNotesOff);
+                if (patch.hasKind) existing->kind = patch.kind;
+                if (patch.hasInputEnabled) existing->input.enabled = patch.input.enabled;
+                if (patch.hasInputChannels) {
+                    existing->input.stereo = patch.input.stereo;
+                    existing->input.chL = patch.input.chL;
+                    existing->input.chR = patch.input.chR;
                 }
-                existing->muted.store(patch.muted, std::memory_order_release);
-                existing->solo.store(patch.solo, std::memory_order_release);
-                existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
-                existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+                if (patch.hasMidiInput) {
+                    existing->midiInputDeviceId = patch.midiInputDeviceId;
+                    existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
+                    existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
+                }
+                const bool prevMon = existing->monitorEnabled.load(std::memory_order_relaxed);
+                if (patch.hasRecArmed) existing->recArmed.store(patch.recArmed, std::memory_order_release);
+                if (patch.hasMonitorEnabled) {
+                    existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
+                    if (existing->kind == TrackKind::Instrument && prevMon && !patch.monitorEnabled) {
+                        RtMidiEvent sustainOff{RtMidiEvent::Kind::ControlChange, 0, 0, 64, 0.0f};
+                        RtMidiEvent allNotesOff{RtMidiEvent::Kind::ControlChange, 0, 0, 123, 0.0f};
+                        existing->liveMidiQueue.push(sustainOff);
+                        existing->liveMidiQueue.push(allNotesOff);
+                    }
+                }
+                if (patch.hasMuted) existing->muted.store(patch.muted, std::memory_order_release);
+                if (patch.hasSolo) existing->solo.store(patch.solo, std::memory_order_release);
+                if (patch.hasGain) existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+                if (patch.hasPan) existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
                 return true;
             }
         }
@@ -223,18 +232,25 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* existing = findTrackLocked(patch.trackId)) {
-            existing->kind = patch.kind;
-            existing->input = patch.input;
-            existing->outputBusId = patch.outputBusId;
-            existing->midiInputDeviceId = patch.midiInputDeviceId;
-            existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
-            existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
-            existing->recArmed.store(patch.recArmed, std::memory_order_release);
-            existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
-            existing->muted.store(patch.muted, std::memory_order_release);
-            existing->solo.store(patch.solo, std::memory_order_release);
-            existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
-            existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
+            if (patch.hasKind) existing->kind = patch.kind;
+            if (patch.hasInputEnabled) existing->input.enabled = patch.input.enabled;
+            if (patch.hasInputChannels) {
+                existing->input.stereo = patch.input.stereo;
+                existing->input.chL = patch.input.chL;
+                existing->input.chR = patch.input.chR;
+            }
+            if (patch.hasOutputBus) existing->outputBusId = patch.outputBusId;
+            if (patch.hasMidiInput) {
+                existing->midiInputDeviceId = patch.midiInputDeviceId;
+                existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
+                existing->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
+            }
+            if (patch.hasRecArmed) existing->recArmed.store(patch.recArmed, std::memory_order_release);
+            if (patch.hasMonitorEnabled) existing->monitorEnabled.store(patch.monitorEnabled, std::memory_order_release);
+            if (patch.hasMuted) existing->muted.store(patch.muted, std::memory_order_release);
+            if (patch.hasSolo) existing->solo.store(patch.solo, std::memory_order_release);
+            if (patch.hasGain) existing->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
+            if (patch.hasPan) existing->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
             recomputePdcLocked();
         } else {
             auto t = std::make_unique<EngineTrack>();
@@ -433,9 +449,11 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
         if (auto* t = findTrackLocked(trackId)) {
             if (static_cast<size_t>(slotIndex) >= t->inserts.size()) {
                 t->inserts.resize(static_cast<size_t>(slotIndex) + 1);
+                t->insertBypassed.resize(static_cast<size_t>(slotIndex) + 1, 0);
             }
             oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
             t->inserts[static_cast<size_t>(slotIndex)] = std::move(inst);
+            t->insertBypassed[static_cast<size_t>(slotIndex)] = 0;
             recomputePdcLocked();
             ok = true;
         } else {
@@ -459,6 +477,9 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
         if (auto* t = findTrackLocked(trackId)) {
             if (slotIndex >= 0 && slotIndex < static_cast<int>(t->inserts.size())) {
                 oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
+                if (static_cast<size_t>(slotIndex) < t->insertBypassed.size()) {
+                    t->insertBypassed[static_cast<size_t>(slotIndex)] = 0;
+                }
                 recomputePdcLocked();
                 ok = true;
             }
@@ -467,6 +488,17 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
     structuralEditInProgress_.store(false, std::memory_order_release);
     oldInst.reset();
     return ok;
+}
+
+bool AudioGraphEngine::setInsertBypass(int32_t trackId, int slotIndex, bool bypassed) {
+    std::lock_guard<std::mutex> lk(graphMtx_);
+    if (auto* t = findTrackLocked(trackId)) {
+        if (slotIndex >= 0 && slotIndex < static_cast<int>(t->insertBypassed.size())) {
+            t->insertBypassed[static_cast<size_t>(slotIndex)] = bypassed ? 1 : 0;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool AudioGraphEngine::loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut) {
@@ -699,6 +731,12 @@ bool AudioGraphEngine::clearTrackAudioClips(int32_t trackId) {
 }
 
 bool AudioGraphEngine::setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNote> notes) {
+    return setTrackMidiClip(trackId, std::move(notes), {});
+}
+
+bool AudioGraphEngine::setTrackMidiClip(int32_t trackId,
+                                        std::vector<MidiClipNote> notes,
+                                        std::vector<MidiClipControl> controls) {
     structuralEditInProgress_.store(true, std::memory_order_release);
     while (rtCallbackActive_.load(std::memory_order_acquire)) {
         std::this_thread::yield();
@@ -708,6 +746,7 @@ bool AudioGraphEngine::setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNo
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
             t->midiNotes = std::move(notes);
+            t->midiControls = std::move(controls);
             ok = true;
         }
     }
@@ -715,9 +754,71 @@ bool AudioGraphEngine::setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNo
     return ok;
 }
 
+static void releaseAllMidiNotesOnTrack(EngineTrack* t) {
+    if (!t) return;
+    for (int16_t ch = 0; ch < 16; ++ch) {
+        RtMidiEvent sustainOff{RtMidiEvent::Kind::ControlChange, 0, ch, 64, 0.0f};
+        RtMidiEvent allNotesOff{RtMidiEvent::Kind::ControlChange, 0, ch, 123, 0.0f};
+        if (t->instrument && t->instrument->isLoaded()) {
+            t->instrument->enqueueMidiEvent(sustainOff);
+            t->instrument->enqueueMidiEvent(allNotesOff);
+        }
+        for (auto& ins : t->inserts) {
+            if (ins && ins->isLoaded() && ins->meta().hasEventInput) {
+                ins->enqueueMidiEvent(sustainOff);
+                ins->enqueueMidiEvent(allNotesOff);
+            }
+        }
+    }
+}
+
+static void chaseMidiControlsOnTrack(EngineTrack* t, int64_t targetSamplePos) {
+    if (!t || t->midiControls.empty()) return;
+    // Keep only the latest control value at or before targetSamplePos per (kind, channel, data1)
+    std::map<int64_t, MidiClipControl> latest;
+    for (const auto& c : t->midiControls) {
+        if (c.samplePos <= targetSamplePos) {
+            const int64_t key = (static_cast<int64_t>(c.kind) << 24) |
+                                (static_cast<int64_t>(c.channel & 0x0F) << 16) |
+                                static_cast<int64_t>(c.data1 & 0xFFFF);
+            auto it = latest.find(key);
+            if (it == latest.end() || c.samplePos >= it->second.samplePos) {
+                latest[key] = c;
+            }
+        }
+    }
+    for (const auto& kv : latest) {
+        RtMidiEvent ev{};
+        ev.kind = kv.second.kind;
+        ev.sampleOffset = 0;
+        ev.channel = kv.second.channel;
+        ev.data1 = kv.second.data1;
+        ev.value = kv.second.value;
+        if (t->instrument && t->instrument->isLoaded()) {
+            t->instrument->enqueueMidiEvent(ev);
+        }
+        for (auto& ins : t->inserts) {
+            if (ins && ins->isLoaded() && ins->meta().hasEventInput) {
+                ins->enqueueMidiEvent(ev);
+            }
+        }
+    }
+}
+
 void AudioGraphEngine::setTransportPlaying(bool playing) {
-    if (playing && !playing_.load(std::memory_order_acquire)) {
+    const bool wasPlaying = playing_.load(std::memory_order_acquire);
+    if (playing && !wasPlaying) {
         transportAnchorSample_.store(deviceSamplePos_.load(std::memory_order_acquire), std::memory_order_release);
+        const int64_t curPos = projectSamplePos_.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        for (auto& t : tracks_) {
+            chaseMidiControlsOnTrack(t.get(), curPos);
+        }
+    } else if (!playing && wasPlaying) {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        for (auto& t : tracks_) {
+            releaseAllMidiNotesOnTrack(t.get());
+        }
     }
     playing_.store(playing, std::memory_order_release);
 }
@@ -730,8 +831,14 @@ void AudioGraphEngine::setTransportTempo(double tempo, int32_t sigNum, int32_t s
 
 void AudioGraphEngine::seekSamples(int64_t samplePos) {
     // ONLY moves projectSamplePos; NEVER touches monotonic deviceSamplePos!
-    projectSamplePos_.store(std::max<int64_t>(0, samplePos), std::memory_order_release);
+    const int64_t clamped = std::max<int64_t>(0, samplePos);
+    projectSamplePos_.store(clamped, std::memory_order_release);
     transportAnchorSample_.store(deviceSamplePos_.load(std::memory_order_acquire), std::memory_order_release);
+    std::lock_guard<std::mutex> lk(graphMtx_);
+    for (auto& t : tracks_) {
+        releaseAllMidiNotesOnTrack(t.get());
+        chaseMidiControlsOnTrack(t.get(), clamped);
+    }
 }
 
 void AudioGraphEngine::setLoopRange(bool enabled, int64_t startSample, int64_t endSample) {
@@ -979,6 +1086,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
 
             // Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
             if (isPlaying && !t->audioClips.empty()) {
+                uint64_t readThisBlock = 0;
                 for (const auto& clip : t->audioClips) {
                     const int64_t bufLen = static_cast<int64_t>(clip.left.size());
                     const int64_t avail = std::max<int64_t>(0, bufLen - clip.trimStartSample);
@@ -994,6 +1102,26 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                         chL[dstIdx] += clip.left[srcIdx] * cg;
                         chR[dstIdx] += clip.right[srcIdx] * cg;
                     }
+                    readThisBlock += static_cast<uint64_t>(overlapEnd - overlapStart);
+                }
+                if (!isOffline && readThisBlock > 0) {
+                    t->clipSamplesRead.fetch_add(readThisBlock, std::memory_order_relaxed);
+                }
+            }
+
+            // Forward MIDI events to Audio FX inserts that accept MIDI input (e.g. Neural DSP MANTRA)
+            // without converting the audio track into an instrument track.
+            {
+                RtMidiEvent ev{};
+                while (t->liveMidiQueue.pop(ev)) {
+                    for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
+                        auto& ins = t->inserts[idx];
+                        const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
+                        if (!bypassed && ins && ins->isLoaded() && ins->meta().hasEventInput) {
+                            ins->enqueueMidiEvent(ev);
+                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
                 }
             }
         } else {
@@ -1006,28 +1134,47 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                      (ev.data1 == 123 || ev.data1 == 120 || (ev.data1 == 64 && ev.value <= 0.01f)));
                 if ((monOn || isReleaseEvent) && t->instrument && t->instrument->isLoaded()) {
                     t->instrument->enqueueMidiEvent(ev);
+                    if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
                 }
             }
 
-            if (isPlaying && t->instrument && t->instrument->isLoaded() && !t->midiNotes.empty()) {
-                for (const auto& n : t->midiNotes) {
-                    if (n.startSample >= blockStart && n.startSample < blockEnd) {
-                        RtMidiEvent on{};
-                        on.kind = RtMidiEvent::Kind::NoteOn;
-                        on.sampleOffset = static_cast<int32_t>(n.startSample - blockStart);
-                        on.channel = n.channel;
-                        on.data1 = n.pitch;
-                        on.value = n.velocity;
-                        t->instrument->enqueueMidiEvent(on);
+            if (isPlaying && t->instrument && t->instrument->isLoaded()) {
+                if (!t->midiControls.empty()) {
+                    for (const auto& c : t->midiControls) {
+                        if (c.samplePos >= blockStart && c.samplePos < blockEnd) {
+                            RtMidiEvent ce{};
+                            ce.kind = c.kind;
+                            ce.sampleOffset = static_cast<int32_t>(c.samplePos - blockStart);
+                            ce.channel = c.channel;
+                            ce.data1 = c.data1;
+                            ce.value = c.value;
+                            t->instrument->enqueueMidiEvent(ce);
+                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
-                    if (n.endSample >= blockStart && n.endSample < blockEnd) {
-                        RtMidiEvent off{};
-                        off.kind = RtMidiEvent::Kind::NoteOff;
-                        off.sampleOffset = static_cast<int32_t>(n.endSample - blockStart);
-                        off.channel = n.channel;
-                        off.data1 = n.pitch;
-                        off.value = 0.0f;
-                        t->instrument->enqueueMidiEvent(off);
+                }
+                if (!t->midiNotes.empty()) {
+                    for (const auto& n : t->midiNotes) {
+                        if (n.startSample >= blockStart && n.startSample < blockEnd) {
+                            RtMidiEvent on{};
+                            on.kind = RtMidiEvent::Kind::NoteOn;
+                            on.sampleOffset = static_cast<int32_t>(n.startSample - blockStart);
+                            on.channel = n.channel;
+                            on.data1 = n.pitch;
+                            on.value = n.velocity;
+                            t->instrument->enqueueMidiEvent(on);
+                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (n.endSample >= blockStart && n.endSample < blockEnd) {
+                            RtMidiEvent off{};
+                            off.kind = RtMidiEvent::Kind::NoteOff;
+                            off.sampleOffset = static_cast<int32_t>(n.endSample - blockStart);
+                            off.channel = n.channel;
+                            off.data1 = n.pitch;
+                            off.value = 0.0f;
+                            t->instrument->enqueueMidiEvent(off);
+                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -1038,14 +1185,30 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
         }
 
-        // Serial VST3 Insert FX chain
-        for (auto& ins : t->inserts) {
-            if (ins && ins->isLoaded()) {
+        // Pre-FX peak meter (for Signal Trace: verifies signal enters FX chain!)
+        if (!isOffline) {
+            float preFxL = 0.0f;
+            float preFxR = 0.0f;
+            for (int32_t i = 0; i < numFrames; ++i) {
+                const float al = std::fabs(chL[i]);
+                const float ar = std::fabs(chR[i]);
+                if (al > preFxL) preFxL = al;
+                if (ar > preFxR) preFxR = ar;
+            }
+            t->preFxPeakL.store(preFxL, std::memory_order_relaxed);
+            t->preFxPeakR.store(preFxR, std::memory_order_relaxed);
+        }
+
+        // Serial VST3 Insert FX chain (respecting per-slot bypass without losing plugin state/GUI)
+        for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
+            const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
+            auto& ins = t->inserts[idx];
+            if (!bypassed && ins && ins->isLoaded()) {
                 ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
             }
         }
 
-        // Pre-fader peak meter
+        // Post-FX / Pre-fader peak meter
         float prePkL = 0.0f;
         float prePkR = 0.0f;
         if (!isOffline) {
@@ -1055,6 +1218,8 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 if (al > prePkL) prePkL = al;
                 if (ar > prePkR) prePkR = ar;
             }
+            t->postFxPeakL.store(prePkL, std::memory_order_relaxed);
+            t->postFxPeakR.store(prePkR, std::memory_order_relaxed);
             t->prePeakL.store(prePkL, std::memory_order_relaxed);
             t->prePeakR.store(prePkR, std::memory_order_relaxed);
         }
@@ -1464,9 +1629,17 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
                     }
                 }
             }
+            int32_t loadedInserts = 0;
+            for (const auto& ins : t->inserts) {
+                if (ins && ins->isLoaded()) ++loadedInserts;
+            }
             snap.tracks.push_back({
                 t->trackId,
                 t->outputBusId,
+                t->preFxPeakL.load(std::memory_order_relaxed),
+                t->preFxPeakR.load(std::memory_order_relaxed),
+                t->postFxPeakL.load(std::memory_order_relaxed),
+                t->postFxPeakR.load(std::memory_order_relaxed),
                 t->prePeakL.load(std::memory_order_relaxed),
                 t->prePeakR.load(std::memory_order_relaxed),
                 t->peakL.load(std::memory_order_relaxed),
@@ -1474,6 +1647,10 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
                 t->rms.load(std::memory_order_relaxed),
                 t->chainLatencySamples.load(std::memory_order_relaxed),
                 t->pdcDelay.delaySamples(),
+                static_cast<int32_t>(t->audioClips.size()),
+                loadedInserts,
+                t->clipSamplesRead.load(std::memory_order_relaxed),
+                t->midiEventsDelivered.load(std::memory_order_relaxed),
                 t->recArmed.load(std::memory_order_relaxed),
                 t->monitorEnabled.load(std::memory_order_relaxed),
                 t->muted.load(std::memory_order_relaxed),

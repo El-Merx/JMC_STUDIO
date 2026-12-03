@@ -117,6 +117,10 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
         if (i > 0) os << ",";
         os << "{\"trackId\":" << t.trackId
            << ",\"outputBusId\":\"" << jsonEsc(t.outputBusId) << "\""
+           << ",\"preFxPeakL\":" << t.preFxPeakL
+           << ",\"preFxPeakR\":" << t.preFxPeakR
+           << ",\"postFxPeakL\":" << t.postFxPeakL
+           << ",\"postFxPeakR\":" << t.postFxPeakR
            << ",\"prePeakL\":" << t.prePeakL
            << ",\"prePeakR\":" << t.prePeakR
            << ",\"peakL\":" << t.peakL
@@ -124,6 +128,10 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
            << ",\"rms\":" << t.rms
            << ",\"latencySamples\":" << t.latencySamples
            << ",\"pdcDelaySamples\":" << t.pdcDelaySamples
+           << ",\"clipCount\":" << t.clipCount
+           << ",\"insertCount\":" << t.insertCount
+           << ",\"clipSamplesRead\":" << t.clipSamplesRead
+           << ",\"midiEventsDelivered\":" << t.midiEventsDelivered
            << ",\"recArmed\":" << (t.recArmed ? "true" : "false")
            << ",\"monitorEnabled\":" << (t.monitorEnabled ? "true" : "false")
            << ",\"muted\":" << (t.muted ? "true" : "false")
@@ -516,20 +524,31 @@ int main(int argc, char** argv) {
         } else if (cmd == "configure_track") {
             TrackConfigPatch p;
             p.trackId = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            p.hasKind = (jFind(msg, "kind") != nullptr);
             p.kind = (jStr(msg, "kind", "audio") == "instrument") ? TrackKind::Instrument : TrackKind::Audio;
+            p.hasInputEnabled = (jFind(msg, "inputEnabled") != nullptr);
             p.input.enabled = jBool(msg, "inputEnabled", false);
+            p.hasInputChannels = (jFind(msg, "stereo") != nullptr || jFind(msg, "chL") != nullptr || jFind(msg, "chR") != nullptr);
             p.input.stereo = jBool(msg, "stereo", false);
             p.input.chL = static_cast<int32_t>(jNum(msg, "chL", 0));
             p.input.chR = static_cast<int32_t>(jNum(msg, "chR", 1));
+            p.hasOutputBus = (jFind(msg, "outputBusId") != nullptr);
             p.outputBusId = jStr(msg, "outputBusId", "");
+            p.hasMidiInput = (jFind(msg, "midiInputDeviceId") != nullptr || jFind(msg, "midiInputChannel") != nullptr || jFind(msg, "vstOutputBusIndex") != nullptr);
             p.midiInputDeviceId = jStr(msg, "midiInputDeviceId", "");
             p.midiInputChannel = static_cast<int32_t>(jNum(msg, "midiInputChannel", -1));
             p.vstOutputBusIndex = static_cast<int32_t>(jNum(msg, "vstOutputBusIndex", 0));
+            p.hasRecArmed = (jFind(msg, "recArmed") != nullptr);
             p.recArmed = jBool(msg, "recArmed", false);
+            p.hasMonitorEnabled = (jFind(msg, "monitorEnabled") != nullptr);
             p.monitorEnabled = jBool(msg, "monitorEnabled", false);
+            p.hasMuted = (jFind(msg, "muted") != nullptr);
             p.muted = jBool(msg, "muted", false);
+            p.hasSolo = (jFind(msg, "solo") != nullptr);
             p.solo = jBool(msg, "solo", false);
+            p.hasGain = (jFind(msg, "gain") != nullptr);
             p.gain = static_cast<float>(jNum(msg, "gain", 1.0));
+            p.hasPan = (jFind(msg, "pan") != nullptr);
             p.pan = static_cast<float>(jNum(msg, "pan", 0.0));
             bool ok = graph.configureTrack(p);
             ack(ok);
@@ -578,6 +597,11 @@ int main(int argc, char** argv) {
             int slot = static_cast<int>(jNum(msg, "slot", 0));
             bool ok = isInst ? graph.unloadInstrument(tid) : graph.unloadInsert(tid, slot);
             ack(ok);
+        } else if (cmd == "set_insert_bypass") {
+            int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            int slot = static_cast<int>(jNum(msg, "slot", 0));
+            bool bypassed = jBool(msg, "bypassed", false);
+            ack(graph.setInsertBypass(tid, slot, bypassed));
         } else if (cmd == "open_editor") {
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
             bool isInst = jBool(msg, "isInstrument", false);
@@ -622,6 +646,7 @@ int main(int argc, char** argv) {
             else if (kind == "noteOff") ev.kind = RtMidiEvent::Kind::NoteOff;
             else if (kind == "cc") ev.kind = RtMidiEvent::Kind::ControlChange;
             else if (kind == "pitchBend") ev.kind = RtMidiEvent::Kind::PitchBend;
+            else if (kind == "aftertouch" || kind == "channelPressure") ev.kind = RtMidiEvent::Kind::ChannelPressure;
             ev.channel = static_cast<int16_t>(jNum(msg, "channel", 0));
             ev.data1 = static_cast<int16_t>(jNum(msg, "data1", 60));
             ev.value = static_cast<float>(jNum(msg, "value", 0.8));
@@ -668,7 +693,24 @@ int main(int argc, char** argv) {
                     notes.push_back(n);
                 }
             }
-            ack(graph.setTrackMidiNotes(tid, std::move(notes)));
+            std::vector<MidiClipControl> controls;
+            const auto* ctrlVal = jFind(msg, "controls");
+            if (ctrlVal && ctrlVal->type == JsonValue::Array) {
+                for (const auto& cv : ctrlVal->arrVal) {
+                    if (cv.type != JsonValue::Object) continue;
+                    MidiClipControl c;
+                    c.samplePos = static_cast<int64_t>(jNum(cv, "samplePos", 0));
+                    std::string kind = jStr(cv, "kind", "cc");
+                    if (kind == "pitchBend") c.kind = RtMidiEvent::Kind::PitchBend;
+                    else if (kind == "aftertouch" || kind == "channelPressure") c.kind = RtMidiEvent::Kind::ChannelPressure;
+                    else c.kind = RtMidiEvent::Kind::ControlChange;
+                    c.channel = static_cast<int16_t>(jNum(cv, "channel", 0));
+                    c.data1 = static_cast<int16_t>(jNum(cv, "data1", 64));
+                    c.value = static_cast<float>(jNum(cv, "value", 0.0));
+                    controls.push_back(c);
+                }
+            }
+            ack(graph.setTrackMidiClip(tid, std::move(notes), std::move(controls)));
         } else if (cmd == "set_synthetic_signal") {
             driver.synthConfig().injectCh.store(static_cast<int32_t>(jNum(msg, "channel", -1)), std::memory_order_release);
             driver.synthConfig().injectFreqHz.store(static_cast<float>(jNum(msg, "freqHz", 1000.0)), std::memory_order_release);

@@ -685,8 +685,20 @@ export function createAtlasDeviceManager(opts = {}) {
       if (wantsUnified) {
         transitionState('opening', null);
         try {
+          if (deviceSession.recording && unifiedBridge.isRunning()) {
+            await unifiedBridge.stopRecording().catch(() => {});
+            deviceSession.recording = false;
+            activeInfo.recording = false;
+          }
           if (!unifiedBridge.isRunning()) {
             await unifiedBridge.start();
+          } else if (deviceSession.driverOpened) {
+            // Controlled switch: stop transport and close previous driver before opening new one
+            // (never open two drivers simultaneously; jmc-audio-engine preserves all tracks/plugins/clips)
+            await unifiedBridge.transportStop().catch(() => {});
+            await unifiedBridge.closeDevice().catch(() => {});
+            deviceSession.driverOpened = false;
+            deviceSession.callbackRunning = false;
           }
           const openRes = await unifiedBridge.openDevice({
             backend: reqBackend,
@@ -697,7 +709,8 @@ export function createAtlasDeviceManager(opts = {}) {
             outPairL: nextCfg.mainOutputPairLeft,
             outPairR: nextCfg.mainOutputPairRight,
           });
-          if (!openRes?.ok) {
+          const validOutputChannels = Number(openRes?.outputChannels || 0) > 0 || reqBackend === 'synthetic';
+          if (!openRes?.ok || !validOutputChannels) {
             deviceSession.owner = 'none';
             deviceSession.ownerPid = 0;
             deviceSession.driverOpened = false;
@@ -710,8 +723,9 @@ export function createAtlasDeviceManager(opts = {}) {
             activeInfo.effectiveBuffer = 0;
             liveEngineRef?.setUnifiedEngineActive?.(false);
             liveEngineRef?.setNativeOutputActive?.(false);
-            transitionState('driver_error', openRes?.error || `Error abriendo ${reqBackend}`);
-            return { ok: false, unified: true, error: openRes?.error || `No se pudo abrir ${reqBackend}`, status: getStatus() };
+            const errMsg = openRes?.error || (!validOutputChannels ? `El dispositivo ${reqBackend} no expuso canales de salida operativos.` : `Error abriendo ${reqBackend}`);
+            transitionState('driver_error', errMsg);
+            return { ok: false, unified: true, error: errMsg, status: getStatus() };
           }
           deviceSession.owner = 'unified';
           deviceSession.ownerPid = unifiedBridge.getPid();
@@ -744,7 +758,7 @@ export function createAtlasDeviceManager(opts = {}) {
           // Hydrate master & monitor slots into unified engine BEFORE enabling unified output authority
           await unifiedBridge.setMaster(masterConfig.gain, masterConfig.muted).catch(() => {});
           for (const [slot, cfg] of monitorSlots.entries()) {
-            const trackId = Number.isInteger(cfg.trackId) && cfg.trackId > 0 ? cfg.trackId : (slot + 1);
+            const trackId = Number.isInteger(cfg.trackId) && cfg.trackId >= 0 ? cfg.trackId : (slot + 1);
             await unifiedBridge.configureTrack({
               trackId,
               kind: 'audio',
@@ -968,7 +982,7 @@ export function createAtlasDeviceManager(opts = {}) {
             }
           }
           const trackId = existingSlot
-            ? (Number.isInteger(existingSlot.cfg.trackId) && existingSlot.cfg.trackId > 0 ? existingSlot.cfg.trackId : (existingSlot.slotIdx + 1))
+            ? (Number.isInteger(existingSlot.cfg.trackId) && existingSlot.cfg.trackId >= 0 ? existingSlot.cfg.trackId : (existingSlot.slotIdx + 1))
             : (1000 + ch);
           const monOn = existingSlot ? Boolean(existingSlot.cfg.enabled && !existingSlot.cfg.muted) : false;
           unifiedRecTrackMap.set(trackId, { ch, trackId, existingSlot });
@@ -1214,7 +1228,7 @@ export function createAtlasDeviceManager(opts = {}) {
       reverb: 0,
     };
     const next = { ...prev };
-    if (cfg.trackId != null && Number.isInteger(Number(cfg.trackId)) && Number(cfg.trackId) > 0) next.trackId = Number(cfg.trackId);
+    if (cfg.trackId != null && Number.isInteger(Number(cfg.trackId)) && Number(cfg.trackId) >= 0) next.trackId = Number(cfg.trackId);
     if (typeof cfg.enabled === 'boolean') next.enabled = cfg.enabled;
     if (typeof cfg.stereo === 'boolean') next.stereo = cfg.stereo;
     if (typeof cfg.monoSum === 'boolean') next.monoSum = cfg.monoSum;
@@ -1235,7 +1249,7 @@ export function createAtlasDeviceManager(opts = {}) {
     monitorSlots.set(slot, next);
 
     if (deviceSession.owner === 'unified' && deviceSession.driverOpened && unifiedBridge.isRunning()) {
-      const trackId = Number.isInteger(next.trackId) && next.trackId > 0 ? next.trackId : (slot + 1);
+      const trackId = Number.isInteger(next.trackId) && next.trackId >= 0 ? next.trackId : (slot + 1);
       void unifiedBridge.configureTrack({
         trackId,
         kind: 'audio',
@@ -1507,6 +1521,49 @@ export function createAtlasDeviceManager(opts = {}) {
         const body = await readJson(req);
         if (!unifiedBridge.isRunning()) await unifiedBridge.start();
         return sendJson(res, 200, await unifiedBridge.sendCommand(body));
+      }
+      if (p === '/api/audio/unified/clip-upload' && req.method === 'POST') {
+        const q = u.searchParams;
+        const rawKey = String(q.get('clipKey') || `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+          .replace(/[^a-zA-Z0-9._-]/g, '_');
+        const clipDir = path.join(os.tmpdir(), 'jmc-atlas-unified-clips');
+        await mkdir(clipDir, { recursive: true });
+        const wavPath = path.join(clipDir, `${rawKey}.wav`);
+
+        let total = 0;
+        const maxWavBytes = 256 * 1024 * 1024; // 256 MB cap for long float32 stems
+        const chunks = [];
+        for await (const c of req) {
+          total += c.length;
+          if (total > maxWavBytes) {
+            return sendJson(res, 413, { ok: false, error: 'Archivo WAV demasiado grande (>256 MB).' });
+          }
+          chunks.push(c);
+        }
+        if (total < 44) {
+          return sendJson(res, 400, { ok: false, error: 'Payload WAV invalido o vacio.' });
+        }
+        await writeFile(wavPath, Buffer.concat(chunks, total));
+
+        // Optional immediate load into a track if trackId query param is provided
+        const trackIdParam = q.get('trackId');
+        if (trackIdParam != null && trackIdParam !== '' && unifiedBridge.isRunning()) {
+          const tid = Number(trackIdParam);
+          if (Number.isInteger(tid) && tid >= 0) {
+            const loadRes = await unifiedBridge.loadAudioClip({
+              trackId: tid,
+              clipId: String(q.get('clipId') || rawKey),
+              wavPath,
+              startSample: Math.max(0, Math.round(Number(q.get('startSample') || 0))),
+              trimStartSample: Math.max(0, Math.round(Number(q.get('trimStartSample') || 0))),
+              lengthSamples: Math.max(0, Math.round(Number(q.get('lengthSamples') || 0))),
+              gain: Number.isFinite(Number(q.get('gain'))) ? Number(q.get('gain')) : 1.0,
+              clearExisting: q.get('clearExisting') === '1' || q.get('clearExisting') === 'true',
+            });
+            return sendJson(res, loadRes?.ok ? 200 : 422, { ok: Boolean(loadRes?.ok), wavPath, clipKey: rawKey, ...loadRes });
+          }
+        }
+        return sendJson(res, 200, { ok: true, wavPath, clipKey: rawKey, bytes: total });
       }
       if (p === '/api/audio/unified/telemetry' && req.method === 'GET') {
         return sendJson(res, 200, {

@@ -52,6 +52,14 @@ struct MidiClipNote {
     float velocity = 0.8f;
 };
 
+struct MidiClipControl {
+    int64_t samplePos = 0;
+    RtMidiEvent::Kind kind = RtMidiEvent::Kind::ControlChange;
+    int16_t channel = 0;
+    int16_t data1 = 0; // CC number (e.g. 64=Sustain)
+    float value = 0.0f; // normalized 0..1
+};
+
 struct RecordedMidiEvent {
     int32_t trackId = 0;
     int64_t projectSamplePos = 0;
@@ -82,6 +90,19 @@ struct TrackConfigPatch {
     bool solo = false;
     float gain = 1.0f;
     float pan = 0.0f;
+
+    // Presence flags: when true, overwrite existing track field; when false, preserve existing value
+    bool hasKind = true;
+    bool hasInputEnabled = true;
+    bool hasInputChannels = true;
+    bool hasOutputBus = true;
+    bool hasMidiInput = true;
+    bool hasRecArmed = true;
+    bool hasMonitorEnabled = true;
+    bool hasMuted = true;
+    bool hasSolo = true;
+    bool hasGain = true;
+    bool hasPan = true;
 };
 
 struct BusConfigPatch {
@@ -97,6 +118,10 @@ struct BusConfigPatch {
 struct TrackMeterSnapshot {
     int32_t trackId = 0;
     std::string outputBusId;
+    float preFxPeakL = 0.0f;
+    float preFxPeakR = 0.0f;
+    float postFxPeakL = 0.0f;
+    float postFxPeakR = 0.0f;
     float prePeakL = 0.0f;
     float prePeakR = 0.0f;
     float peakL = 0.0f;
@@ -104,6 +129,10 @@ struct TrackMeterSnapshot {
     float rms = 0.0f;
     int32_t latencySamples = 0;
     int32_t pdcDelaySamples = 0;
+    int32_t clipCount = 0;
+    int32_t insertCount = 0;
+    uint64_t clipSamplesRead = 0;
+    uint64_t midiEventsDelivered = 0;
     bool recArmed = false;
     bool monitorEnabled = false;
     bool muted = false;
@@ -208,12 +237,14 @@ struct EngineTrack {
 
     std::unique_ptr<Vst3UnifiedInstance> instrument;
     std::vector<std::unique_ptr<Vst3UnifiedInstance>> inserts;
+    std::vector<uint8_t> insertBypassed;
     PdcDelayLine pdcDelay;
     std::atomic<int32_t> chainLatencySamples{0};
 
     // Preloaded clips (swapped under structural edit barrier)
     std::vector<AudioClipData> audioClips;
     std::vector<MidiClipNote> midiNotes;
+    std::vector<MidiClipControl> midiControls;
 
     // Live MIDI queue for this track (RT-safe SPSC)
     SpscQueue<RtMidiEvent, 512> liveMidiQueue;
@@ -227,12 +258,18 @@ struct EngineTrack {
     std::vector<float> scratchChL;
     std::vector<float> scratchChR;
 
-    // Atomic meters (pre-fader and post-fader)
+    // Atomic meters (pre-FX, post-FX/pre-fader, and post-fader) + Signal Trace counters
+    std::atomic<float> preFxPeakL{0.0f};
+    std::atomic<float> preFxPeakR{0.0f};
+    std::atomic<float> postFxPeakL{0.0f};
+    std::atomic<float> postFxPeakR{0.0f};
     std::atomic<float> prePeakL{0.0f};
     std::atomic<float> prePeakR{0.0f};
     std::atomic<float> peakL{0.0f};
     std::atomic<float> peakR{0.0f};
     std::atomic<float> rms{0.0f};
+    std::atomic<uint64_t> clipSamplesRead{0};
+    std::atomic<uint64_t> midiEventsDelivered{0};
 };
 
 class AudioGraphEngine {
@@ -255,6 +292,7 @@ public:
     bool unloadInstrument(int32_t trackId);
     bool loadInsert(int32_t trackId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
     bool unloadInsert(int32_t trackId, int slotIndex);
+    bool setInsertBypass(int32_t trackId, int slotIndex, bool bypassed);
 
     // Bus Plugins
     bool loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
@@ -283,6 +321,7 @@ public:
                                   std::string& errOut);
     bool clearTrackAudioClips(int32_t trackId);
     bool setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNote> notes);
+    bool setTrackMidiClip(int32_t trackId, std::vector<MidiClipNote> notes, std::vector<MidiClipControl> controls);
 
     // Transport, Loop, Metronome, Master, Loopback
     void setTransportPlaying(bool playing);

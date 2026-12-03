@@ -103,14 +103,30 @@ struct ScannedPlugin {
     std::string cid;
     std::string subCategories;
     std::string category;
+    std::string pluginRole; // "instrument" | "fx" | "fx_midi"
     int classIndex = 0;
     bool isInstrument = false;
+    bool hasAudioInput = false;
+    bool hasAudioOutput = true;
+    bool hasEventInput = false;
 };
 
 struct ScanError {
     std::string path;
     std::string error;
 };
+
+static bool subCatContainsToken(const std::string& subCats, const std::string& token) {
+    size_t pos = 0;
+    while (pos <= subCats.size()) {
+        size_t next = subCats.find('|', pos);
+        std::string part = (next == std::string::npos) ? subCats.substr(pos) : subCats.substr(pos, next - pos);
+        if (part == token) return true;
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return false;
+}
 
 static void scanSingleBundle(const fs::path& bundlePath,
                              std::vector<ScannedPlugin>& plugins,
@@ -154,8 +170,28 @@ static void scanSingleBundle(const fs::path& bundlePath,
         p.version = ci.version();
         p.cid = ci.ID().toString();
         p.subCategories = ci.subCategoriesString();
-        p.isInstrument = (p.subCategories.find("Instrument") != std::string::npos);
+
+        // Classify strictly by VST3 subcategories (never treat Fx|... with MIDI as Instrument)
+        const bool isSubCatInstrument =
+            subCatContainsToken(p.subCategories, "Instrument") ||
+            subCatContainsToken(p.subCategories, "Synth") ||
+            subCatContainsToken(p.subCategories, "Sampler") ||
+            subCatContainsToken(p.subCategories, "Drum");
+        const bool isSubCatFx = subCatContainsToken(p.subCategories, "Fx");
+        const bool mentionsMidi =
+            subCatContainsToken(p.subCategories, "Pitch Shift") ||
+            subCatContainsToken(p.subCategories, "Modulation") ||
+            subCatContainsToken(p.subCategories, "Filter") ||
+            subCatContainsToken(p.subCategories, "External") ||
+            p.subCategories.find("MIDI") != std::string::npos;
+
+        // If subcategories explicitly say Fx without Instrument, it is NEVER an Instrument
+        p.isInstrument = isSubCatInstrument && !isSubCatFx;
+        p.hasAudioInput = !p.isInstrument;
+        p.hasAudioOutput = true;
+        p.hasEventInput = p.isInstrument || mentionsMidi;
         p.category = p.isInstrument ? "Instrument" : "Fx";
+        p.pluginRole = p.isInstrument ? "instrument" : (p.hasEventInput ? "fx_midi" : "fx");
         p.classIndex = audioIdx++;
         plugins.push_back(std::move(p));
     }
@@ -251,8 +287,12 @@ int main(int argc, char** argv) {
                   << "\"cid\":\"" << jsonEscape(p.cid) << "\","
                   << "\"subCategories\":\"" << jsonEscape(p.subCategories) << "\","
                   << "\"category\":\"" << jsonEscape(p.category) << "\","
+                  << "\"pluginRole\":\"" << jsonEscape(p.pluginRole) << "\","
                   << "\"classIndex\":" << p.classIndex << ","
-                  << "\"isInstrument\":" << (p.isInstrument ? "true" : "false")
+                  << "\"isInstrument\":" << (p.isInstrument ? "true" : "false") << ","
+                  << "\"hasAudioInput\":" << (p.hasAudioInput ? "true" : "false") << ","
+                  << "\"hasAudioOutput\":" << (p.hasAudioOutput ? "true" : "false") << ","
+                  << "\"hasEventInput\":" << (p.hasEventInput ? "true" : "false")
                   << "}";
     }
     std::cout << "],\"errors\":[";
