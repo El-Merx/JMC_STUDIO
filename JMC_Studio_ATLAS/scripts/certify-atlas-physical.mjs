@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * JMC Studio ATLAS 4.1.0 — Honest Physical Hardware & Commercial VST3 Certification Runner.
+ * JMC Studio ATLAS 4.1.1 — Honest Physical Hardware & Commercial VST3 Certification Runner.
  *
  * Rules (Non-Negotiable):
  *  - NEVER silently falls back from physical backend (asio/wasapi) to synthetic.
@@ -50,7 +50,7 @@ const isPhysicalBackend = backend !== 'synthetic';
 const defaultRefSynth = path.join(ROOT, 'native', 'vst3', 'bundles', 'JMC_Reference_PolySynth.vst3');
 const defaultRefFx = path.join(ROOT, 'native', 'vst3', 'bundles', 'JMC_Reference_ChannelFX.vst3');
 
-let appVersion = '4.1.0';
+let appVersion = '4.1.1';
 try {
   appVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'version.json'), 'utf8')).version || appVersion;
 } catch { /* ignore */ }

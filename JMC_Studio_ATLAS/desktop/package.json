@@ -1,7 +1,7 @@
 {
   "name": "jmc-studio-atlas-desktop",
   "productName": "JMC Studio ATLAS",
-  "version": "4.1.0",
+  "version": "4.1.1",
   "main": "main.cjs",
   "private": true
 }

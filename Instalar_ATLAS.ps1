@@ -12,8 +12,8 @@ $ErrorActionPreference='Stop'
 Initialize-AtlasDeploymentShell
 $ProgressPreference='SilentlyContinue'
 try { [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false) } catch {}
-$version='4.1.0'
-$installerVersion='4.1.0'
+$version='4.1.1'
+$installerVersion='4.1.1'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -187,7 +187,7 @@ function New-AtlasLink([string]$folder) {
  $file=Join-Path $folder 'JMC Studio ATLAS.lnk'
  $shell=New-Object -ComObject WScript.Shell
  if(Test-Path -LiteralPath $file){$old=$shell.CreateShortcut($file);if($old.Description -notlike 'JMC Studio ATLAS*'){throw ('Existe un acceso directo ajeno: '+$file)};$script:linkBackup[$file]=[IO.File]::ReadAllBytes($file)}
- $link=$shell.CreateShortcut($file);$link.TargetPath=$script:electron;$link.Arguments='"'+(Join-Path $script:target 'desktop')+'"';$link.WorkingDirectory=$script:target;$link.IconLocation=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico')+',0';$link.Description='JMC Studio ATLAS 4.1.0 - Estacion audiovisual profesional';$link.WindowStyle=1;$link.Save();$script:links+=@($file)
+ $link=$shell.CreateShortcut($file);$link.TargetPath=$script:electron;$link.Arguments='"'+(Join-Path $script:target 'desktop')+'"';$link.WorkingDirectory=$script:target;$link.IconLocation=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico')+',0';$link.Description='JMC Studio ATLAS 4.1.1 - Estacion audiovisual profesional';$link.WindowStyle=1;$link.Save();$script:links+=@($file)
  $check=$shell.CreateShortcut($file);if($check.TargetPath -ne $script:electron -or $check.Arguments -ne $link.Arguments -or $check.IconLocation -ne $link.IconLocation){throw ('No se pudo verificar '+$file)}
 }
 function Get-EnvironmentSummary {
@@ -329,7 +329,7 @@ function Execute-InstallPipeline([string]$rawPath,[bool]$makeDesk,[bool]$makeMen
   New-Item -Path $reg -Force|Out-Null;$script:registered=$true
   $ps=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe';$uninstall=Join-Path $script:target 'scripts\Uninstall.ps1'
   $uninstallCommand='"'+$ps+'" -NoProfile -ExecutionPolicy Bypass -File "'+$uninstall+'"'
-  $values=@{DisplayName='JMC Studio ATLAS 4.1.0';DisplayVersion=$installerVersion;Publisher='JMC Studio';InstallLocation=$script:target;DisplayIcon=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico');UninstallString=$uninstallCommand;NoModify=1;NoRepair=1}
+  $values=@{DisplayName='JMC Studio ATLAS 4.1.1';DisplayVersion=$installerVersion;Publisher='JMC Studio';InstallLocation=$script:target;DisplayIcon=(Join-Path $script:target 'desktop\JMC-ATLAS-Beta-2.0.ico');UninstallString=$uninstallCommand;NoModify=1;NoRepair=1}
   foreach($key in $values.Keys){if($values[$key] -is [int]){New-ItemProperty $reg -Name $key -Value $values[$key] -PropertyType DWord -Force|Out-Null}else{New-ItemProperty $reg -Name $key -Value $values[$key] -PropertyType String -Force|Out-Null}}
   $shell=New-Object -ComObject WScript.Shell
   if($makeDesk){New-AtlasLink ($shell.SpecialFolders.Item('Desktop'))}

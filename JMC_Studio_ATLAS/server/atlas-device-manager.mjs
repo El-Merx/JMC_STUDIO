@@ -1419,7 +1419,7 @@ export function createAtlasDeviceManager(opts = {}) {
     return {
       generatedAt: new Date().toISOString(),
       app: 'JMC Studio ATLAS — Unified Core',
-      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.0'; } })(),
+      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.1'; } })(),
       commit: process.env.JMC_BUILD_COMMIT || 'unverified',
       host: {
         platform: process.platform,
@@ -1523,7 +1523,7 @@ export function createAtlasDeviceManager(opts = {}) {
         return sendJson(res, 200, await unifiedBridge.sendCommand(body));
       }
       if (p === '/api/audio/unified/clip-upload' && req.method === 'POST') {
-        const q = u.searchParams;
+        const q = url.searchParams;
         const rawKey = String(q.get('clipKey') || `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
           .replace(/[^a-zA-Z0-9._-]/g, '_');
         const clipDir = path.join(os.tmpdir(), 'jmc-atlas-unified-clips');
@@ -1557,7 +1557,7 @@ export function createAtlasDeviceManager(opts = {}) {
               startSample: Math.max(0, Math.round(Number(q.get('startSample') || 0))),
               trimStartSample: Math.max(0, Math.round(Number(q.get('trimStartSample') || 0))),
               lengthSamples: Math.max(0, Math.round(Number(q.get('lengthSamples') || 0))),
-              gain: Number.isFinite(Number(q.get('gain'))) ? Number(q.get('gain')) : 1.0,
+              gain: q.get('gain') != null && q.get('gain') !== '' && Number.isFinite(Number(q.get('gain'))) ? Number(q.get('gain')) : 1.0,
               clearExisting: q.get('clearExisting') === '1' || q.get('clearExisting') === 'true',
             });
             return sendJson(res, loadRes?.ok ? 200 : 422, { ok: Boolean(loadRes?.ok), wavPath, clipKey: rawKey, ...loadRes });
