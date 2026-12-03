@@ -60,8 +60,9 @@ export function NativeSignalDevicesPanel({
 
   const updateDevStatus = (st: AtlasAudioDeviceStatus | null) => {
     setDevStatus(st);
-    studioAudioEngine.setNativeUnifiedEngineActive(Boolean(st?.nativeActive));
-    midiLiveService.setNativeDuplexMuted(Boolean(st?.nativeActive && st?.pcmBridgeConnected));
+    const unifiedActive = Boolean(st?.nativeActive && st.owner === 'unified' && st.driverOpened);
+    studioAudioEngine.setNativeUnifiedEngineActive(unifiedActive);
+    midiLiveService.setNativeDuplexMuted(unifiedActive || Boolean(st?.nativeActive && st?.pcmBridgeConnected));
     onDeviceStatusChange?.(st);
   };
 

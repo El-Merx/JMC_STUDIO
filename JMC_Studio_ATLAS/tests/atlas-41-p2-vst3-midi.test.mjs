@@ -135,6 +135,16 @@ test('Phase 2 INTEGRATION: VSTi + Live MIDI + FX Insert run inside single jmc-au
     assert.ok(t1, 'Track 1 route must be in trace');
     assert.ok(t1.postFaderPeak > 0.01, `Expected Track 1 postFaderPeak > 0.01, got ${t1.postFaderPeak}`);
 
+    // A reconnecting browser must not restart the legacy PCM loop under native ownership.
+    const competingOutput = await reqJson(srv.baseUrl, 'POST', '/api/live/output', { sampleRate: 44100, blockSize: 512 });
+    assert.equal(competingOutput.status, 200);
+    assert.equal(competingOutput.data.running, false);
+    assert.equal(competingOutput.data.unified, true);
+    const ownerAfterReconnect = await reqJson(srv.baseUrl, 'GET', '/api/audio/unified/telemetry');
+    assert.equal(ownerAfterReconnect.data.owner, 'unified');
+    assert.equal(ownerAfterReconnect.data.driverOpened, true);
+    assert.equal(ownerAfterReconnect.data.ownerPid, ownerPid);
+
     // 6. Panic / All-Notes-Off cleans up cleanly
     const panicRes = await reqJson(srv.baseUrl, 'POST', '/api/live/midi/panic', { trackId: 1 });
     assert.equal(panicRes.status, 200);

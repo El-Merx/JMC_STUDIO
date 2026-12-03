@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
 import { createAtlasDeviceManager } from '../server/atlas-device-manager.mjs';
 import { nativeMasterClock } from '../src/audio/nativeMasterClock.ts';
+import { isUnifiedDeviceActive, normalizeBackendForServer } from '../src/utils/audioDeviceClient.ts';
 import { transposeMidiNotes, computeSafeTransposeDelta } from '../src/utils/midiTranspose.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -247,4 +248,31 @@ test('P2-2: ChannelInsertRack supports double-click reopen on both loaded VSTi a
   assert.ok(rackSrc.includes('onDoubleClick={(e) => {'), 'Both VSTi and VST3 slots must handle double-click with stopPropagation');
   const cppSrc = fs.readFileSync(path.join(ROOT, 'native/engine/vst3_unified_instance.cpp'), 'utf8');
   assert.ok(cppSrc.includes('SW_RESTORE'), 'Refocusing an already-open minimized VST3 editor must restore it cleanly');
+});
+
+test('CORE LOCK: process-ready and stale telemetry cannot claim WebAudio output; persisted WASAPI is not silently normalized to WebAudio', () => {
+  const native = { owner: 'unified', driverOpened: true, running: true, telemetry: { disconnected: false } };
+  assert.equal(isUnifiedDeviceActive(native), true);
+  assert.equal(isUnifiedDeviceActive({ ...native, owner: 'webaudio', driverOpened: false }), false);
+  assert.equal(isUnifiedDeviceActive({ ...native, driverOpened: false }), false);
+  assert.equal(isUnifiedDeviceActive({ ...native, running: false }), false);
+  assert.equal(isUnifiedDeviceActive({ ...native, telemetry: { disconnected: true } }), false);
+  assert.equal(isUnifiedDeviceActive({ ...native, telemetry: null }), false);
+  assert.equal(normalizeBackendForServer('wasapi-shared'), 'wasapi-shared');
+  assert.equal(normalizeBackendForServer('wasapi-exclusive'), 'wasapi-exclusive');
+  assert.equal(normalizeBackendForServer('wasapi_shared'), 'wasapi-shared');
+});
+
+test('CORE LOCK: overlapping engine startup shares one PID and desktop mode does not claim hardware MIDI', async () => {
+  const b = createUnifiedEngineBridge({ externalMidi: true });
+  try {
+    const [one, two] = await Promise.all([b.start(), b.start()]);
+    assert.equal(one.pid, two.pid);
+    assert.equal(one.midiInputOwner, 'external');
+    assert.equal(two.midiInputOwner, 'external');
+    const cfg = await b.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128 });
+    assert.equal(cfg.ok, true);
+    const st = await b.getStatus();
+    assert.equal(st.midiPortsOpen, 0);
+  } finally { await b.stop(); }
 });

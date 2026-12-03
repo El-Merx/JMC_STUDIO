@@ -50,6 +50,7 @@ import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from
 import {
   configureAudioDevice,
   getAudioDeviceStatus,
+  isUnifiedDeviceActive,
   syncNativeInputTaps,
   syncNativeMaster,
   syncNativeMonitorChannels,
@@ -372,24 +373,41 @@ export default function App() {
   const recordingTrackIdRef = useRef<number | null>(null);
   const preparingRecordingRef=useRef(false);
   const lastDriftFixMsRef = useRef<Map<number, number>>(new Map());
+  const [audioSessionKey, setAudioSessionKey] = useState('initial');
 
   // ATLAS 4.1.2 P0: Feed authoritative C++ sample clock telemetry into nativeMasterClock.
   // NEVER hard-seek <video> elements from this 100ms HTTP poll — `startPlaybackLoop` is the
   // single smooth audiovisual synchronizer (matching WebAudio playbackRate fluid behavior).
   useEffect(() => {
     let alive = true;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch('/api/audio/unified/telemetry', { headers: { 'x-jmc-studio': '1' } });
-        if (!alive || !res.ok) return;
+        if (!res.ok) return;
         const data = await res.json();
-        const active = Boolean(data?.running && data?.telemetry);
+        if (!alive) return;
+        const active = isUnifiedDeviceActive(data);
+        const nativeOutput = active || Boolean(data?.owner === 'legacy' && data?.driverOpened && data?.pcmBridgeConnected);
+        const key = active
+          ? `unified:${data.ownerPid}:${data.sessionEpoch}:${data.telemetry.sampleRate}:${data.telemetry.blockSize}`
+          : `${data?.owner || 'none'}:${data?.sessionEpoch || 0}:${data?.effectiveSampleRate || 0}:${data?.effectiveBuffer || 0}`;
         nativeMasterClock.updateFromTelemetry(data?.telemetry ?? null, active);
         studioAudioEngine.setNativeUnifiedEngineActive(active);
+        midiLiveService.setAudioSession(key, active ? {
+          sampleRate: Number(data.telemetry.sampleRate),
+          blockSize: Number(data.telemetry.blockSize),
+        } : null, nativeOutput);
+        setAudioSessionKey(key);
       } catch {
-        /* server offline or unified engine idle */
+        /* Do not substitute a driver on a transient control-plane error. */
+      } finally {
+        inFlight = false;
       }
     };
+    void poll();
     const timer = window.setInterval(() => { void poll(); }, 100);
     return () => {
       alive = false;
@@ -406,7 +424,7 @@ export default function App() {
         if (!alive || !st) return;
         const req = st.requested;
         if (req && req.backend && req.backend !== 'webaudio') {
-          if (st.nativeActive) {
+          if (st.nativeActive && st.owner === 'unified') {
             studioAudioEngine.setNativeUnifiedEngineActive(true);
             return;
           }
@@ -422,7 +440,7 @@ export default function App() {
               format: req.format || 'float32',
             });
             if (!alive) return;
-            if (res.ok && res.status?.nativeActive) {
+            if (res.ok && res.status?.nativeActive && res.status.owner === 'unified') {
               studioAudioEngine.setNativeUnifiedEngineActive(true);
               nativeMasterClock.primeOnSeek(0, res.status.active.effectiveSampleRate || req.sampleRate || 48000);
             } else {
@@ -595,7 +613,7 @@ export default function App() {
     const sigNum = Math.max(1, Number(numStr) || 4);
     const sigDen = Math.max(1, Number(denStr) || 4);
     const bpm = settings.bpm || 120;
-    const gain = Math.max(0.05, Math.min(1, settings.volume ?? 0.35));
+    const gain = Math.max(0, Math.min(2, faderToGain(settings.volume ?? 70) * 0.65));
     void unifiedEngineClient.setTempo(bpm, sigNum, sigDen).catch(() => {});
     const grid = settings.followReferenceTempo ? referenceBeatGridRef.current : null;
     if (grid && grid.length > 0) {
@@ -679,7 +697,7 @@ export default function App() {
       studioAudioEngine.stopMetronome(true);
     }
     syncNativeMetronome(metronome);
-  }, [metronome, syncNativeMetronome]);
+  }, [metronome, syncNativeMetronome, audioSessionKey]);
 
   useEffect(() => {
     activeTracks.forEach((track, idx) => {
@@ -790,13 +808,19 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    for (const t of activeTracks) {
-      if (t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument) {
-        void midiLiveService.syncTrackToEngine(t, t.id === armedTrackId);
-      } else {
-        void midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId);
-      }
-    }
+    let cancelled = false;
+    const routeTasks = activeTracks.map((t) =>
+      t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument
+        ? midiLiveService.syncTrackToEngine(t, t.id === armedTrackId)
+        : midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId)
+    );
+    void Promise.allSettled(routeTasks).then((results) => {
+      if (cancelled) return;
+      const failed = results.flatMap((r, i) =>
+        r.status !== 'fulfilled' || !r.value ? [activeTracks[i].name] : []
+      );
+      if (failed.length) setBannerNotice(`No se pudo sincronizar el motor de audio: ${failed.join(', ')}. Revisa SIGNAL TRACE.`);
+    });
 
     // BUG-010/011: Decouple live MIDI target track from camera armedTrackId so selecting a camera never breaks MIDI playing
     const isMidiOrVsti = (t: TrackState) =>
@@ -947,13 +971,8 @@ export default function App() {
         }
       }
     }
-  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive, inputRouteVersion]);
-
-  useEffect(() => {
-    void getAudioDeviceStatus().then((st) => {
-      if (st) midiLiveService.setNativeDuplexMuted(Boolean(st.nativeActive && st.pcmBridgeConnected));
-    });
-  }, []);
+    return () => { cancelled = true; };
+  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive, inputRouteVersion, audioSessionKey]);
 
   useEffect(() => {
     if (hardware.settings.audioOutputDeviceId) {
@@ -967,7 +986,7 @@ export default function App() {
       gain: faderToGain(master.volume),
       muted: master.volume <= 0,
     });
-  }, [master]);
+  }, [master, audioSessionKey]);
 
   useEffect(() => {
     const [numStr, denStr] = String(metronome.timeSignature || '4/4').split('/');

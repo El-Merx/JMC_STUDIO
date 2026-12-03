@@ -96,9 +96,9 @@ export class StudioAudioEngine {
    */
   public setNativeUnifiedEngineActive(active: boolean): void {
     this.nativeUnifiedEngineActive = Boolean(active);
-    if (this.ctx && this.masterGain) {
+    if (this.ctx && this.musicMonitorGate) {
       const now = this.ctx.currentTime;
-      setAudioTarget(this.masterGain.gain, this.nativeUnifiedEngineActive ? 0 : 1, now);
+      setAudioTarget(this.musicMonitorGate.gain, this.nativeUnifiedEngineActive ? 0 : 1, now);
     }
   }
 
@@ -131,6 +131,7 @@ export class StudioAudioEngine {
   // One physical monitoring endpoint shared by backing tracks and the metronome.
   // The export bus stays separate so the click is never baked into the final mix.
   private monitorBusGain: GainNode | null = null;
+  private musicMonitorGate: GainNode | null = null;
 
   // Export silent keep-alive oscillator (prevents Chromium MediaRecorder muxer stall on silence)
   private exportKeepAliveOsc: OscillatorNode | null = null;
@@ -354,7 +355,11 @@ export class StudioAudioEngine {
     this.monitorBusGain = ctx.createGain();
     this.monitorBusGain.gain.value = 1;
     this.monitorBusGain.connect(ctx.destination);
-    this.masterGain.connect(this.monitorBusGain);
+    // Only the listening output is gated; the export/analysis master must remain intact.
+    this.musicMonitorGate = ctx.createGain();
+    this.musicMonitorGate.gain.value = this.nativeUnifiedEngineActive ? 0 : 1;
+    this.masterGain.connect(this.musicMonitorGate);
+    this.musicMonitorGate.connect(this.monitorBusGain);
 
     this.metroGain = ctx.createGain();
     this.metroGain.gain.value = faderToGain(this.metroSettings.volume) * 0.65;

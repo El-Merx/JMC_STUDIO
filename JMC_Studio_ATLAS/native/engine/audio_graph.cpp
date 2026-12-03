@@ -632,7 +632,7 @@ void AudioGraphEngine::routePhysicalMidi(const std::string& deviceId, const RtMi
         const bool armed = t->recArmed.load(std::memory_order_relaxed);
         const bool mon = t->monitorEnabled.load(std::memory_order_relaxed);
         if (!armed && !mon && ev.kind != RtMidiEvent::Kind::NoteOff) continue;
-        if (!t->midiInputDeviceId.empty() && !deviceId.empty() && t->midiInputDeviceId != deviceId) continue;
+        if (!t->midiInputDeviceId.empty() && t->midiInputDeviceId != "all" && t->midiInputDeviceId != deviceId) continue;
         const int32_t reqCh = t->midiInputChannel.load(std::memory_order_relaxed);
         if (reqCh >= 0 && reqCh != ev.channel) continue;
         t->liveMidiQueue.push(ev);

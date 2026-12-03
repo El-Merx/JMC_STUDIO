@@ -392,7 +392,9 @@ static bool jBool(const JsonValue& obj, const std::string& key, bool def = false
 }
 
 int main(int argc, char** argv) {
+    bool externalMidi = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--external-midi") externalMidi = true;
         if (std::string(argv[i]) == "--version") {
             emitJsonLine("{\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}");
             return 0;
@@ -412,9 +414,13 @@ int main(int argc, char** argv) {
 
     PhysicalMidiInputManager midiManager;
     std::string midiErr;
-    midiManager.startAll([&graph](const IncomingPhysicalMidi& m) {
-        graph.routePhysicalMidi(m.deviceId, m.event);
-    }, midiErr);
+    // In desktop mode the WebMIDI router is the sole physical MIDI ingress.
+    // Standalone/native certification retains direct WinMM input.
+    if (!externalMidi) {
+        midiManager.startAll([&graph](const IncomingPhysicalMidi& m) {
+            graph.routePhysicalMidi(m.deviceId, m.event);
+        }, midiErr);
+    }
 
     UnifiedDriverRunner driver(graph);
     std::atomic<bool> telemetryStop{false};
@@ -430,7 +436,7 @@ int main(int argc, char** argv) {
         }
     });
 
-    emitJsonLine("{\"type\":\"ready\",\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"protocol\":\"atlas-unified-v2\",\"ok\":true}");
+    emitJsonLine(std::string("{\"type\":\"ready\",\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"protocol\":\"atlas-unified-v2\",\"ok\":true,\"midiInputOwner\":\"") + (externalMidi ? "external" : "native") + "\"}");
 
     std::string line;
     while (std::getline(std::cin, line)) {

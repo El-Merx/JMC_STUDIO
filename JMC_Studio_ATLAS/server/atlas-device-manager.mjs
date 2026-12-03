@@ -1574,14 +1574,18 @@ export function createAtlasDeviceManager(opts = {}) {
         return sendJson(res, 200, { ok: true, wavPath, clipKey: rawKey, bytes: total });
       }
       if (p === '/api/audio/unified/telemetry' && req.method === 'GET') {
+        const status = getStatus();
         return sendJson(res, 200, {
           ok: true,
-          owner: deviceSession.owner,
-          ownerPid: deviceSession.ownerPid,
-          sessionEpoch: deviceSession.sessionEpoch,
-          driverOpened: deviceSession.driverOpened,
+          owner: status.owner,
+          ownerPid: status.ownerPid,
+          sessionEpoch: status.sessionEpoch,
+          driverOpened: status.driverOpened,
+          pcmBridgeConnected: status.pcmBridgeConnected,
+          effectiveSampleRate: status.active.effectiveSampleRate,
+          effectiveBuffer: status.active.effectiveBuffer,
           running: unifiedBridge.isRunning(),
-          telemetry: unifiedBridge.getLatestTelemetry(),
+          telemetry: status.owner === 'unified' && status.driverOpened ? unifiedBridge.getLatestTelemetry() : null,
         });
       }
       if (p === '/api/audio/diagnostics/export' && req.method === 'GET') {
@@ -1607,7 +1611,8 @@ export function createAtlasDeviceManager(opts = {}) {
     }
   }
 
-  const unifiedBridge = createUnifiedEngineBridge();
+  // The desktop's existing WebMIDI router owns physical MIDI on every audio backend.
+  const unifiedBridge = createUnifiedEngineBridge({ externalMidi: true });
 
   function attachLiveEngine(engine) {
     liveEngineRef = engine;

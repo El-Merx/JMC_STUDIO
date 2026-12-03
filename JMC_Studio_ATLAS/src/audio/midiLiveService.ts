@@ -63,6 +63,8 @@ class MidiLiveService {
   private activeMonitorKeys = new Map<number, string>(); // trackId -> signature
 
   private nativeDuplexMuted = false;
+  private audioSessionKey = '';
+  private nativeFormat: { sampleRate: number; blockSize: number } | null = null;
 
   private state: LiveServiceSnapshot = {
     wsConnected: false,
@@ -98,6 +100,15 @@ class MidiLiveService {
   private emit() {
     const snap = this.getSnapshot();
     for (const fn of this.listeners) fn(snap);
+  }
+
+  public setAudioSession(key: string, nativeFormat: { sampleRate: number; blockSize: number } | null, nativeOutput: boolean) {
+    if (key !== this.audioSessionKey) {
+      this.audioSessionKey = key;
+      this.activeMonitorKeys.clear(); // a new owner/session must rehydrate effect chains
+    }
+    this.nativeFormat = nativeFormat;
+    this.setNativeDuplexMuted(nativeOutput);
   }
 
   public setNativeDuplexMuted(muted: boolean) {
@@ -440,14 +451,18 @@ class MidiLiveService {
   public sendMidiEvent(ev: Record<string, unknown>) {
     if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(ev));
-      return;
+      try { this.ws.send(JSON.stringify(ev)); return; } catch { /* use the acknowledged HTTP route */ }
     }
     void fetch('/api/live/midi/event', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify(ev),
-    }).catch(() => {});
+    }).then((res) => {
+      if (!res.ok) throw new Error(`Evento MIDI rechazado (${res.status})`);
+    }).catch((err) => {
+      this.state.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+    });
   }
 
   /**
@@ -480,8 +495,8 @@ class MidiLiveService {
     const vsti = track.mix.vstiInstrument ?? track.mix.vstInserts?.find((v) => v.isInstrument && v.enabled && !v.bypassed);
     const classIdx = vsti?.pluginUid?.includes('#') ? Number(vsti.pluginUid.split('#').pop()) || 0 : 0;
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'auto');
-    const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
-    const effBlock = this.state.blockSize || 256;
+    const effSr = this.nativeFormat?.sampleRate || this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
+    const effBlock = this.nativeFormat?.blockSize || this.state.blockSize || 256;
     const bodyRoute: Record<string, unknown> = {
       trackId: track.id,
       deviceId: track.mix.midiInputDeviceId || 'all',
@@ -624,8 +639,8 @@ class MidiLiveService {
       return true;
     }
 
-    const effSr = this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
-    const effBlock = this.state.blockSize || 256;
+    const effSr = this.nativeFormat?.sampleRate || this.audioCtx?.sampleRate || this.state.sampleRate || 48000;
+    const effBlock = this.nativeFormat?.blockSize || this.state.blockSize || 256;
     const effPan = Math.max(-1, Math.min(1, Number(track.mix.pan) || 0));
     const insertsPayload = activeInserts.map((fx) => ({
       instanceId: fx.instanceId || null,

@@ -121,7 +121,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   function getUnifiedBridge() {
     if (!unifiedEngineActive || !deviceManager) return null;
     const sess = typeof deviceManager.getDeviceSession === 'function' ? deviceManager.getDeviceSession() : null;
-    if (!sess || sess.owner !== 'unified') return null;
+    if (!sess || sess.owner !== 'unified' || !sess.driverOpened) return null;
     const bridge = typeof deviceManager.getUnifiedBridge === 'function' ? deviceManager.getUnifiedBridge() : null;
     if (!bridge || !bridge.isRunning()) return null;
     return bridge;
@@ -2310,6 +2310,12 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   }
 
   function startRealtimeOutput({ sampleRate, blockSize } = {}) {
+    // A reconnecting WebSocket must not restart the legacy render loop while C++ owns output.
+    if (unifiedEngineActive) {
+      stopRealtimeOutput();
+      const tele = getUnifiedBridge()?.getLatestTelemetry();
+      return { ok: true, running: false, unified: true, sampleRate: tele?.sampleRate || realtimeSampleRate, blockSize: tele?.blockSize || realtimeBlockSize };
+    }
     const validSr = [44100, 48000, 88200, 96000];
     const validBlocks = [64, 128, 256, 512, 1024];
     if (sampleRate != null && validSr.includes(Number(sampleRate))) realtimeSampleRate = Number(sampleRate);

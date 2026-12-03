@@ -121,10 +121,21 @@ export interface NativeMonitorSlotConfig {
 }
 
 export function normalizeBackendForServer(backend?: string): string {
-  if (backend === 'wasapi_shared') return 'wasapi-shared';
-  if (backend === 'wasapi_exclusive') return 'wasapi-exclusive';
+  if (backend === 'wasapi_shared' || backend === 'wasapi-shared') return 'wasapi-shared';
+  if (backend === 'wasapi_exclusive' || backend === 'wasapi-exclusive') return 'wasapi-exclusive';
   if (backend === 'asio' || backend === 'synthetic' || backend === 'webaudio') return backend;
   return 'webaudio';
+}
+
+/** A live process or cached telemetry alone never owns the physical device. */
+export function isUnifiedDeviceActive(envelope: {
+  owner?: string;
+  driverOpened?: boolean;
+  running?: boolean;
+  telemetry?: { disconnected?: boolean } | null;
+} | null | undefined): boolean {
+  return Boolean(envelope?.owner === 'unified' && envelope.driverOpened === true &&
+    envelope.running === true && envelope.telemetry && !envelope.telemetry.disconnected);
 }
 
 export async function getAudioDeviceStatus(): Promise<AtlasAudioDeviceStatus | null> {

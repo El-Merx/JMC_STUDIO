@@ -22,12 +22,13 @@ export const UNIFIED_ENGINE_BIN = path.resolve(
   process.platform === 'win32' ? 'jmc-audio-engine.exe' : 'jmc-audio-engine'
 );
 
-export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = {}) {
+export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN, externalMidi = false } = {}) {
   let proc = null;
   let rl = null;
   let reqSeq = 0;
   let running = false;
   let latestTelemetry = null;
+  let startPromise = null;
   const pending = new Map();
   const telemetryListeners = new Set();
 
@@ -43,12 +44,14 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
     if (proc && proc.exitCode === null && running) {
       return { ok: true, alreadyRunning: true, pid: proc.pid };
     }
+    if (startPromise) return startPromise;
     if (!fs.existsSync(binaryPath)) {
       throw new Error(`Binario motor unificado no encontrado: ${binaryPath}`);
     }
 
-    return new Promise((resolve, reject) => {
-      const child = spawn(binaryPath, [], {
+    latestTelemetry = null;
+    startPromise = new Promise((resolve, reject) => {
+      const child = spawn(binaryPath, externalMidi ? ['--external-midi'] : [], {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -66,7 +69,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
 
       rl = readline.createInterface({ input: child.stdout });
       rl.on('line', (line) => {
-        if (!line || !line.trim()) return;
+        if (proc !== child || !line || !line.trim()) return;
         let msg;
         try {
           msg = JSON.parse(line);
@@ -77,7 +80,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
           readySettled = true;
           running = true;
           clearTimeout(readyTimer);
-          resolve({ ok: true, pid: child.pid, protocol: msg.protocol });
+          resolve({ ok: true, pid: child.pid, protocol: msg.protocol, midiInputOwner: msg.midiInputOwner });
           return;
         }
         if (msg.type === 'telemetry' || msg.type === 'status') {
@@ -102,7 +105,9 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
       });
 
       child.on('error', (err) => {
+        if (proc !== child) return;
         running = false;
+        latestTelemetry = null;
         if (!readySettled) {
           readySettled = true;
           clearTimeout(readyTimer);
@@ -112,8 +117,10 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
       });
 
       child.on('exit', (code, signal) => {
+        if (proc !== child) return;
         running = false;
-        if (proc === child) proc = null;
+        latestTelemetry = null;
+        proc = null;
         if (!readySettled) {
           readySettled = true;
           clearTimeout(readyTimer);
@@ -122,6 +129,8 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
         rejectAllPending(`jmc-audio-engine cerrado (code=${code}, signal=${signal})`);
       });
     });
+    try { return await startPromise; }
+    finally { startPromise = null; }
   }
 
   function sendCommand(payload, { timeoutMs = 8000 } = {}) {
@@ -150,6 +159,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
   }
 
   async function stop() {
+    if (startPromise) await startPromise.catch(() => {});
     if (!proc || proc.exitCode !== null) {
       running = false;
       proc = null;
@@ -169,6 +179,8 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN } = 
     rl = null;
     proc = null;
     running = false;
+    latestTelemetry = null;
+    rejectAllPending('jmc-audio-engine detenido');
     return { ok: true };
   }
 
