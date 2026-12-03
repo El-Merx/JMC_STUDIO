@@ -1073,11 +1073,17 @@ export default function App() {
     setBannerNotice(`Pista "${copyName}" duplicada.`);
   }, [tracks]);
 
+  const releaseTakeCache = useCallback((trackId: number) => {
+    const buffer = activeTracksRef.current.find(track => track.id === trackId)?.audioBuffer;
+    void unifiedEngineClient.releaseStagedAudioBuffer(buffer).catch(() => {});
+  }, []);
+
   const deleteTakeMedia = useCallback(async (track: TrackState) => {
     if (studioAudioEngine.isNativeUnifiedEngineActive()) {
       await unifiedEngineClient.clearAudioClips(track.id);
     }
     studioAudioEngine.stopTrackBuffer(track.id);
+    releaseTakeCache(track.id);
     const element = videoElementsRef.current.get(track.id);
     element?.pause();
     if (track.videoUrl) URL.revokeObjectURL(track.videoUrl);
@@ -1086,7 +1092,7 @@ export default function App() {
     }
     setTracks(prev => prev.map(candidate => candidate.id === track.id && candidate.blob === track.blob ? clearTakeMedia(candidate) : candidate));
     referenceBeatGridRef.current = null;
-  }, []);
+  }, [releaseTakeCache]);
 
   const handleDeleteTrackUnified = useCallback(async (trackId: number) => {
     if (deletingTakeRef.current || playPreparingRef.current || preparingRecordingRef.current) return;
@@ -1111,6 +1117,7 @@ export default function App() {
         }
         await midiLiveService.deleteTrackRoute(trackId);
         studioAudioEngine.releaseTrackGraph(trackId);
+        releaseTakeCache(trackId);
         if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
         setTracks((prev) => prev.filter((x) => x.id !== trackId));
         if (recordAudioSource === `vsti:${trackId}`) {
@@ -1133,7 +1140,7 @@ export default function App() {
     } finally {
       deletingTakeRef.current = false;
     }
-  }, [tracks, selectedTrackId, recordAudioSource, deleteTakeMedia]);
+  }, [tracks, selectedTrackId, recordAudioSource, deleteTakeMedia, releaseTakeCache]);
 
   // U06/U07: Single authoritative VSTi/VST3/DSP assignment shared across Browser, Estudio & Mezcla
   const handleAssignVstToTrack = useCallback(
@@ -1969,6 +1976,7 @@ export default function App() {
         }
 
         if (decodedEntries.length > 0) {
+          if (targetTrackId !== null) releaseTakeCache(targetTrackId);
           setTracks((prev) => {
             const next = [...prev];
             let maxId = next.reduce((m, t) => Math.max(m, t.id), 7);
@@ -2089,7 +2097,7 @@ export default function App() {
       stopRecordingInFlightRef.current = false;
       stopAll();
     }
-  }, [hardware.settings.audioDriverBackend, hardware.settings.nativeAudioDeviceId, hardware.settings.recordingLatencyCompMs, pauseAllVideos, stopAll]);
+  }, [hardware.settings.audioDriverBackend, hardware.settings.nativeAudioDeviceId, hardware.settings.recordingLatencyCompMs, pauseAllVideos, stopAll, releaseTakeCache]);
 
   // Pre-roll stage (~300ms BEFORE downbeat):
   // Starts raw Web Audio PCM capture slightly early so sample 0 is ready with zero startup gap.

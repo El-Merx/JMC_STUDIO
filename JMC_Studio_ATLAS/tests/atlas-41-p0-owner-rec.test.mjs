@@ -263,3 +263,41 @@ test('Native VSTi takes capture selected Pre-FX stereo PCM on the existing devic
     await rm(tmpCfg, { recursive: true, force: true });
   }
 });
+
+test('native clip staging preserves distinct uploads and releases only the requested cache entry', async () => {
+  const configDir = await mkdtemp(path.join(os.tmpdir(), 'atlas-clip-test-'));
+  const manager = createAtlasDeviceManager({ configDir });
+  const { baseUrl, close } = await startTestHttpServer(manager, signalCoreApi({ deviceManager: manager }));
+  const { readFile } = await import('node:fs/promises');
+  try {
+    const first = Buffer.alloc(48);
+    first.write('RIFF');
+    first.write('WAVE', 8);
+    first.writeFloatLE(0.25, 44);
+    const second = Buffer.from(first);
+    second.writeFloatLE(-0.5, 44);
+    async function upload(body) {
+      const response = await fetch(`${baseUrl}/api/audio/unified/clip-upload?clipKey=same-take`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav', 'x-jmc-studio': '1' },
+        body,
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    }
+    const [a, b] = await Promise.all([upload(first), upload(second)]);
+    assert.notEqual(a.wavPath, b.wavPath);
+    assert.deepEqual(await readFile(a.wavPath), first);
+    assert.deepEqual(await readFile(b.wavPath), second);
+    const released = await apiReq(baseUrl, 'POST', '/api/audio/unified/clip-release', { uploadId: a.uploadId });
+    assert.equal(released.status, 200);
+    await assert.rejects(readFile(a.wavPath), { code: 'ENOENT' });
+    assert.deepEqual(await readFile(b.wavPath), second);
+    await manager.close();
+    await assert.rejects(readFile(b.wavPath), { code: 'ENOENT' });
+  } finally {
+    await manager.close();
+    await close();
+    await rm(configDir, { recursive: true, force: true });
+  }
+});

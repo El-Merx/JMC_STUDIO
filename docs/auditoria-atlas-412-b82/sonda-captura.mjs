@@ -11,6 +11,9 @@ import { createUnifiedEngineBridge } from '../../JMC_Studio_ATLAS/server/unified
 
 const bundles = fileURLToPath(new URL('../../JMC_Studio_ATLAS/native/vst3/bundles/', import.meta.url));
 const durationSec = 4;
+const midiNotesPerTrack = Number(process.env.JMC_AUDIT_MIDI_NOTES || 0);
+const requestedBlock = Number(process.env.JMC_AUDIT_BLOCK || 0);
+const repetitions = Number(process.env.JMC_AUDIT_REPETITIONS || 1);
 const ffmpeg = process.env.JMC_FFMPEG || 'ffmpeg';
 const ffprobe = process.env.JMC_FFPROBE || 'ffprobe';
 
@@ -48,7 +51,7 @@ async function resources(pid) {
 
 async function capture(blockSize, video) {
   const directory = await mkdtemp(join(tmpdir(), 'atlas-audit-av-'));
-  const bridge = createUnifiedEngineBridge();
+  const bridge = createUnifiedEngineBridge({ binaryPath: process.env.JMC_AUDIT_ENGINE });
   const controller = new AbortController();
   let encoding;
   try {
@@ -57,6 +60,14 @@ async function capture(blockSize, video) {
     for (const trackId of [1, 2, 3]) {
       await expectOk(bridge.configureTrack({ trackId, kind: 'instrument', gain: 0.15, monitorEnabled: true }));
       await expectOk(bridge.loadPlugin({ trackId, isInstrument: true, path: join(bundles, 'JMC_Reference_PolySynth.vst3'), classIndex: 0 }));
+      if (midiNotesPerTrack > 0) {
+        const notes = Array.from({ length: midiNotesPerTrack }, (_, i) => ({
+          startSample: 480000 + i * 2400,
+          endSample: 481800 + i * 2400,
+          channel: 0, pitch: 48 + i % 24, velocity: 0.3,
+        }));
+        await expectOk(bridge.setClipMidi({ trackId, notes }));
+      }
       for (let note = 0; note < 8; note++) {
         await expectOk(bridge.sendMidi({ trackId, kind: 'noteOn', data1: 42 + note * 2, value: 0.7 }));
       }
@@ -103,7 +114,9 @@ async function capture(blockSize, video) {
     return { blockSize, videoEncoding: video, videoFrames, framesWritten: file.framesWritten,
       periodMs: blockSize / 48, p99BlockMs: post.p99BlockMs,
       xruns: post.xruns - pre.xruns, overruns: file.overruns,
-      callbacks: post.callbacksProcessed - pre.callbacksProcessed, pdcSamples: post.maxGraphLatencySamples,
+      callbacks: post.callbacksProcessed - pre.callbacksProcessed,
+      skipped: post.callbacksSkipped === undefined ? null : post.callbacksSkipped - pre.callbacksSkipped,
+      pdcSamples: post.maxGraphLatencySamples,
       engineCpuTicks: stop.cpuTicks - start.cpuTicks, engineRssKiB: stop.rssKiB };
   } finally {
     controller.abort();
@@ -114,7 +127,9 @@ async function capture(blockSize, video) {
 }
 
 const results = [];
-for (const blockSize of [64, 128, 256, 512]) {
-  for (const video of [false, true]) results.push(await capture(blockSize, video));
+for (let repeat = 0; repeat < repetitions; repeat++) {
+  for (const blockSize of requestedBlock ? [requestedBlock] : [64, 128, 256, 512]) {
+    for (const video of [false, true]) results.push(await capture(blockSize, video));
+  }
 }
-console.log(JSON.stringify({ durationSec, sampleRate: 48000, instruments: 3, effects: 1, results }, null, 2));
+console.log(JSON.stringify({ durationSec, sampleRate: 48000, instruments: 3, effects: 1, midiNotesPerTrack, results }, null, 2));

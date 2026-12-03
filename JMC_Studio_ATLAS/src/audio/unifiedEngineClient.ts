@@ -86,6 +86,8 @@ export interface UnifiedEngineTelemetry {
   masterPeakL: number;
   masterPeakR: number;
   callbacksProcessed: number;
+  callbacksSkipped?: number;
+  truncatedFrames?: number;
   xruns: number;
   overruns: number;
   lastBlockMs: number;
@@ -150,7 +152,7 @@ export function encodeAudioBufferToFloat32Wav(buffer: AudioBuffer): ArrayBuffer 
   return ab;
 }
 
-const uploadedWavPathCache = new WeakMap<AudioBuffer, Promise<string>>();
+const uploadedWavPathCache = new WeakMap<AudioBuffer, Promise<{ wavPath: string; uploadId?: string }>>();
 
 export const unifiedEngineClient = {
   async listDevices() {
@@ -215,7 +217,7 @@ export const unifiedEngineClient = {
   },
   async ensureAudioBufferStaged(clipKey: string, audioBuffer: AudioBuffer): Promise<string> {
     const cached = uploadedWavPathCache.get(audioBuffer);
-    if (cached) return cached;
+    if (cached) return (await cached).wavPath;
     const uploadPromise = (async () => {
       const wavAb = encodeAudioBufferToFloat32Wav(audioBuffer);
       const res = await fetch(`/api/audio/unified/clip-upload?clipKey=${encodeURIComponent(clipKey)}`, {
@@ -223,15 +225,26 @@ export const unifiedEngineClient = {
         headers: { ...H, 'Content-Type': 'audio/wav' },
         body: wavAb,
       });
-      const data = (await res.json()) as { ok?: boolean; wavPath?: string; error?: string };
+      const data = (await res.json()) as { ok?: boolean; wavPath?: string; uploadId?: string; error?: string };
       if (!res.ok || !data?.ok || !data.wavPath) {
-        uploadedWavPathCache.delete(audioBuffer);
         throw new Error(data?.error || 'No se pudo transferir clip WAV al motor nativo.');
       }
-      return data.wavPath;
-    })();
+      return { wavPath: data.wavPath, uploadId: data.uploadId };
+    })().catch(error => {
+      if (uploadedWavPathCache.get(audioBuffer) === uploadPromise) uploadedWavPathCache.delete(audioBuffer);
+      throw error;
+    });
     uploadedWavPathCache.set(audioBuffer, uploadPromise);
-    return uploadPromise;
+    return (await uploadPromise).wavPath;
+  },
+  async releaseStagedAudioBuffer(audioBuffer: AudioBuffer | null | undefined) {
+    if (!audioBuffer) return;
+    const pending = uploadedWavPathCache.get(audioBuffer);
+    uploadedWavPathCache.delete(audioBuffer);
+    const upload = await pending;
+    if (upload?.uploadId) {
+      await postJson('/api/audio/unified/clip-release', { uploadId: upload.uploadId });
+    }
   },
   transportPlay() {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'transport_play' });

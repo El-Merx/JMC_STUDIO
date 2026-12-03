@@ -12,8 +12,9 @@
  *  - Zero silent fallback and immediate bridge/state invalidation on disconnect/error
  */
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,6 +61,8 @@ export function createAtlasDeviceManager(opts = {}) {
     opts.configDir ||
     process.env.JMC_USER_BASE ||
     path.join(process.env.LOCALAPPDATA || os.homedir(), 'JMCStudioAtlas');
+  let stagedClipDirectory;
+  const stagedClips = new Map();
   const configFile = path.join(configDir, 'device-config.json');
 
   let persistedConfig = { ...DEFAULT_CONFIG };
@@ -1542,24 +1545,31 @@ export function createAtlasDeviceManager(opts = {}) {
         const q = url.searchParams;
         const rawKey = String(q.get('clipKey') || `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
           .replace(/[^a-zA-Z0-9._-]/g, '_');
-        const clipDir = path.join(os.tmpdir(), 'jmc-atlas-unified-clips');
-        await mkdir(clipDir, { recursive: true });
-        const wavPath = path.join(clipDir, `${rawKey}.wav`);
-
+        const clipDir = await (stagedClipDirectory ??= mkdtemp(path.join(os.tmpdir(), 'jmc-atlas-clips-')));
+        const uploadId = randomUUID();
+        const wavPath = path.join(clipDir, `${uploadId}.wav`);
+        const fd = await open(wavPath, 'wx');
+        let retained = false;
         let total = 0;
-        const maxWavBytes = 256 * 1024 * 1024; // 256 MB cap for long float32 stems
-        const chunks = [];
-        for await (const c of req) {
-          total += c.length;
-          if (total > maxWavBytes) {
-            return sendJson(res, 413, { ok: false, error: 'Archivo WAV demasiado grande (>256 MB).' });
+        const maxWavBytes = 256 * 1024 * 1024;
+        try {
+          for await (const chunk of req) {
+            total += chunk.length;
+            if (total > maxWavBytes) {
+              return sendJson(res, 413, { ok: false, error: 'Archivo WAV demasiado grande (>256 MB).' });
+            }
+            await fd.writeFile(chunk);
           }
-          chunks.push(c);
+          if (total < 44) return sendJson(res, 400, { ok: false, error: 'Payload WAV invalido o vacio.' });
+          await fd.close();
+          stagedClips.set(uploadId, wavPath);
+          retained = true;
+        } finally {
+          if (!retained) {
+            await fd.close().catch(() => {});
+            await rm(wavPath, { force: true }).catch(() => {});
+          }
         }
-        if (total < 44) {
-          return sendJson(res, 400, { ok: false, error: 'Payload WAV invalido o vacio.' });
-        }
-        await writeFile(wavPath, Buffer.concat(chunks, total));
 
         // Optional immediate load into a track if trackId query param is provided
         const trackIdParam = q.get('trackId');
@@ -1576,10 +1586,19 @@ export function createAtlasDeviceManager(opts = {}) {
               gain: q.get('gain') != null && q.get('gain') !== '' && Number.isFinite(Number(q.get('gain'))) ? Number(q.get('gain')) : 1.0,
               clearExisting: q.get('clearExisting') === '1' || q.get('clearExisting') === 'true',
             });
-            return sendJson(res, loadRes?.ok ? 200 : 422, { ok: Boolean(loadRes?.ok), wavPath, clipKey: rawKey, ...loadRes });
+            return sendJson(res, loadRes?.ok ? 200 : 422, { ok: Boolean(loadRes?.ok), wavPath, uploadId, clipKey: rawKey, ...loadRes });
           }
         }
-        return sendJson(res, 200, { ok: true, wavPath, clipKey: rawKey, bytes: total });
+        return sendJson(res, 200, { ok: true, wavPath, uploadId, clipKey: rawKey, bytes: total });
+      }
+      if (p === '/api/audio/unified/clip-release' && req.method === 'POST') {
+        const { uploadId } = await readJson(req);
+        const wavPath = stagedClips.get(uploadId);
+        if (wavPath) {
+          await rm(wavPath, { force: true });
+          stagedClips.delete(uploadId);
+        }
+        return sendJson(res, 200, { ok: true });
       }
       if (p === '/api/audio/unified/telemetry' && req.method === 'GET') {
         const status = getStatus();
@@ -1638,6 +1657,10 @@ export function createAtlasDeviceManager(opts = {}) {
     liveEngineRef?.setUnifiedEngineActive?.(false);
     await unifiedBridge.stop();
     await stopNativeDuplex();
+    const directory = await stagedClipDirectory?.catch(() => null);
+    stagedClipDirectory = undefined;
+    stagedClips.clear();
+    if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
     deviceSession.owner = 'none';
     deviceSession.ownerPid = 0;
     deviceSession.driverOpened = false;

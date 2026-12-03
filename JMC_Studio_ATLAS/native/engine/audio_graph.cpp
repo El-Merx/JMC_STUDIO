@@ -17,8 +17,8 @@ AudioGraphEngine::AudioGraphEngine(Vst3UiThread& uiThread) : uiThread_(uiThread)
 
 AudioGraphEngine::~AudioGraphEngine() {
     stopRecording();
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     std::lock_guard<std::mutex> lk(graphMtx_);
@@ -28,8 +28,8 @@ AudioGraphEngine::~AudioGraphEngine() {
 }
 
 void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockSize) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     std::lock_guard<std::mutex> lk(graphMtx_);
@@ -227,8 +227,8 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
     }
 
     // Structural insertion or routing change
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     {
@@ -283,8 +283,8 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
 }
 
 bool AudioGraphEngine::removeTrack(int32_t trackId) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool removed = false;
@@ -308,8 +308,8 @@ bool AudioGraphEngine::configureBus(const BusConfigPatch& patch, std::string& er
         errOut = "busId requerido.";
         return false;
     }
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -349,8 +349,8 @@ bool AudioGraphEngine::configureBus(const BusConfigPatch& patch, std::string& er
 }
 
 bool AudioGraphEngine::removeBus(const std::string& busId) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool removed = false;
@@ -386,8 +386,8 @@ bool AudioGraphEngine::loadInstrument(int32_t trackId, const std::string& plugin
     }
 
     std::unique_ptr<Vst3UnifiedInstance> oldInst;
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -410,8 +410,8 @@ bool AudioGraphEngine::loadInstrument(int32_t trackId, const std::string& plugin
 
 bool AudioGraphEngine::unloadInstrument(int32_t trackId) {
     std::unique_ptr<Vst3UnifiedInstance> oldInst;
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -441,8 +441,8 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
     }
 
     std::unique_ptr<Vst3UnifiedInstance> oldInst;
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -469,8 +469,8 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
 
 bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
     std::unique_ptr<Vst3UnifiedInstance> oldInst;
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -515,8 +515,8 @@ bool AudioGraphEngine::loadBusInsert(const std::string& busId, int slotIndex, co
         return false;
     }
 
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -538,8 +538,8 @@ bool AudioGraphEngine::loadBusInsert(const std::string& busId, int slotIndex, co
 }
 
 bool AudioGraphEngine::unloadBusInsert(const std::string& busId, int slotIndex) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -645,8 +645,8 @@ void AudioGraphEngine::routePhysicalMidi(const std::string& deviceId, const RtMi
 }
 
 bool AudioGraphEngine::setTrackAudioClip(int32_t trackId, int64_t startSample, std::vector<float> L, std::vector<float> R) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -688,8 +688,8 @@ bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
         return false;
     }
 
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -716,8 +716,8 @@ bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
 }
 
 bool AudioGraphEngine::clearTrackAudioClips(int32_t trackId) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
@@ -739,15 +739,26 @@ bool AudioGraphEngine::setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNo
 bool AudioGraphEngine::setTrackMidiClip(int32_t trackId,
                                         std::vector<MidiClipNote> notes,
                                         std::vector<MidiClipControl> controls) {
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    // Build the immutable timeline off the audio thread. Keep source order for equal timestamps.
+    auto timeline = controls;
+    timeline.reserve(controls.size() + notes.size() * 2);
+    for (const auto& note : notes) {
+        timeline.push_back({note.startSample, RtMidiEvent::Kind::NoteOn, note.channel, note.pitch, note.velocity});
+        timeline.push_back({note.endSample, RtMidiEvent::Kind::NoteOff, note.channel, note.pitch, 0.0f});
+    }
+    std::stable_sort(timeline.begin(), timeline.end(), [](const MidiClipControl& a, const MidiClipControl& b) {
+        return a.samplePos < b.samplePos;
+    });
+
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     bool ok = false;
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
-            t->midiNotes = std::move(notes);
+            t->midiTimeline.swap(timeline);
             t->midiControls = std::move(controls);
             ok = true;
         }
@@ -858,8 +869,8 @@ void AudioGraphEngine::setMetronomeGrid(std::vector<MetroBeatEvent> beats) {
     std::sort(beats.begin(), beats.end(), [](const MetroBeatEvent& a, const MetroBeatEvent& b) {
         return a.samplePos < b.samplePos;
     });
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
     {
@@ -992,7 +1003,7 @@ std::vector<FinishedRecordingInfo> AudioGraphEngine::stopRecording(std::vector<R
         }
     }
     // Let the current producer finish before the writer drains its last block.
-    while (rtCallbackActive_.load(std::memory_order_acquire)) std::this_thread::yield();
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
     auto files = diskWriter_.stopAndFinalize();
     const int64_t firstDev = recFirstDeviceSamplePos_.load(std::memory_order_acquire);
     const int64_t lastDev = recLastDeviceSamplePos_.load(std::memory_order_acquire);
@@ -1195,43 +1206,12 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
 
             if (isPlaying && t->instrument && t->instrument->isLoaded()) {
-                if (!t->midiControls.empty()) {
-                    for (const auto& c : t->midiControls) {
-                        if (c.samplePos >= blockStart && c.samplePos < blockEnd) {
-                            RtMidiEvent ce{};
-                            ce.kind = c.kind;
-                            ce.sampleOffset = static_cast<int32_t>(c.samplePos - blockStart);
-                            ce.channel = c.channel;
-                            ce.data1 = c.data1;
-                            ce.value = c.value;
-                            t->instrument->enqueueMidiEvent(ce);
-                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    }
-                }
-                if (!t->midiNotes.empty()) {
-                    for (const auto& n : t->midiNotes) {
-                        if (n.startSample >= blockStart && n.startSample < blockEnd) {
-                            RtMidiEvent on{};
-                            on.kind = RtMidiEvent::Kind::NoteOn;
-                            on.sampleOffset = static_cast<int32_t>(n.startSample - blockStart);
-                            on.channel = n.channel;
-                            on.data1 = n.pitch;
-                            on.value = n.velocity;
-                            t->instrument->enqueueMidiEvent(on);
-                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
-                        }
-                        if (n.endSample >= blockStart && n.endSample < blockEnd) {
-                            RtMidiEvent off{};
-                            off.kind = RtMidiEvent::Kind::NoteOff;
-                            off.sampleOffset = static_cast<int32_t>(n.endSample - blockStart);
-                            off.channel = n.channel;
-                            off.data1 = n.pitch;
-                            off.value = 0.0f;
-                            t->instrument->enqueueMidiEvent(off);
-                            if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    }
+                auto event = std::lower_bound(t->midiTimeline.begin(), t->midiTimeline.end(), blockStart,
+                    [](const MidiClipControl& entry, int64_t start) { return entry.samplePos < start; });
+                for (; event != t->midiTimeline.end() && event->samplePos < blockEnd; ++event) {
+                    t->instrument->enqueueMidiEvent({event->kind, static_cast<int32_t>(event->samplePos - blockStart),
+                                                    event->channel, event->data1, event->value});
+                    if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
                 }
             }
 
@@ -1535,19 +1515,29 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t n = std::min<int32_t>(numFrames, maxBlockSize_.load(std::memory_order_relaxed));
 
-    if (structuralEditInProgress_.load(std::memory_order_acquire) || n <= 0) {
-        if (hwOutputs) {
-            for (int32_t ch = 0; ch < numHwOutputs; ++ch) {
-                if (hwOutputs[ch]) std::memset(hwOutputs[ch], 0, sizeof(float) * static_cast<size_t>(std::max<int32_t>(0, numFrames)));
-            }
+    const auto zeroOutput = [=](int32_t firstFrame) {
+        if (!hwOutputs || firstFrame >= numFrames) return;
+        for (int32_t ch = 0; ch < numHwOutputs; ++ch) {
+            if (hwOutputs[ch]) std::fill(hwOutputs[ch] + firstFrame, hwOutputs[ch] + numFrames, 0.0f);
         }
-        if (n > 0) deviceSamplePos_.fetch_add(n, std::memory_order_release);
+    };
+    if (n <= 0) {
+        zeroOutput(0);
         return;
     }
 
-    rtCallbackActive_.store(true, std::memory_order_release);
-    if (structuralEditInProgress_.load(std::memory_order_acquire)) {
-        rtCallbackActive_.store(false, std::memory_order_release);
+    bool editActive = structuralEditInProgress_.load(std::memory_order_acquire);
+    if (!editActive) {
+        // The paired seq_cst stores/loads prevent the callback and editor from both
+        // observing the other as inactive while entering their critical sections.
+        rtCallbackActive_.store(true, std::memory_order_seq_cst);
+        editActive = structuralEditInProgress_.load(std::memory_order_seq_cst);
+        if (editActive) rtCallbackActive_.store(false, std::memory_order_release);
+    }
+    if (editActive) {
+        zeroOutput(0);
+        deviceSamplePos_.fetch_add(numFrames, std::memory_order_release);
+        callbacksSkipped_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
@@ -1560,20 +1550,26 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
         }
     }
 
-    rtCallbackActive_.store(false, std::memory_order_release);
+    if (n < numFrames) {
+        zeroOutput(n);
+        const auto missing = numFrames - n;
+        deviceSamplePos_.fetch_add(missing, std::memory_order_release);
+        truncatedFrames_.fetch_add(missing, std::memory_order_relaxed);
+    }
 
     const auto t1 = std::chrono::steady_clock::now();
     const double elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     lastBlockMs_.store(elapsedMs, std::memory_order_relaxed);
-    const size_t idx = blockTimingIdx_.fetch_add(1, std::memory_order_relaxed) & (kTimingRingSize - 1);
-    blockTimingsMs_[idx] = elapsedMs;
-    callbacksProcessed_.fetch_add(1, std::memory_order_relaxed);
+    const auto previousCount = callbacksProcessed_.load(std::memory_order_relaxed);
+    blockTimingsMs_[previousCount & (kTimingRingSize - 1)].store(elapsedMs, std::memory_order_relaxed);
+    callbacksProcessed_.store(previousCount + 1, std::memory_order_release);
 
     const double sr = sampleRate_.load(std::memory_order_relaxed);
     const double periodMs = (static_cast<double>(n) / std::max(8000.0, sr)) * 1000.0;
     if (elapsedMs > periodMs) {
         xruns_.fetch_add(1, std::memory_order_relaxed);
     }
+    rtCallbackActive_.store(false, std::memory_order_release);
 }
 
 // ==================== OFFLINE WAV RENDER (100% MIX FIDELITY) ====================
@@ -1588,8 +1584,8 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
         return false;
     }
 
-    structuralEditInProgress_.store(true, std::memory_order_release);
-    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
 
@@ -1707,16 +1703,19 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
     snap.compensatedLatencySamples = compensatedLatencySamples_.load(std::memory_order_acquire);
     snap.masterPeakL = masterPeakL_.load(std::memory_order_relaxed);
     snap.masterPeakR = masterPeakR_.load(std::memory_order_relaxed);
-    snap.callbacksProcessed = callbacksProcessed_.load(std::memory_order_relaxed);
+    snap.callbacksProcessed = callbacksProcessed_.load(std::memory_order_acquire);
+    snap.callbacksSkipped = callbacksSkipped_.load(std::memory_order_relaxed);
+    snap.truncatedFrames = truncatedFrames_.load(std::memory_order_relaxed);
     snap.xruns = xruns_.load(std::memory_order_relaxed);
     snap.lastBlockMs = lastBlockMs_.load(std::memory_order_relaxed);
 
-    const size_t total = static_cast<size_t>(std::min<uint64_t>(callbacksProcessed_.load(std::memory_order_relaxed), kTimingRingSize));
+    const size_t total = static_cast<size_t>(std::min<uint64_t>(snap.callbacksProcessed, kTimingRingSize));
     if (total > 0) {
-        std::vector<double> sorted(blockTimingsMs_.begin(), blockTimingsMs_.begin() + static_cast<ptrdiff_t>(total));
-        std::sort(sorted.begin(), sorted.end());
-        const size_t p99Idx = std::min(sorted.size() - 1, static_cast<size_t>(std::floor(0.99 * static_cast<double>(sorted.size()))));
-        snap.p99BlockMs = sorted[p99Idx];
+        std::array<double, kTimingRingSize> values;
+        for (size_t i = 0; i < total; ++i) values[i] = blockTimingsMs_[i].load(std::memory_order_relaxed);
+        const size_t p99Idx = std::min(total - 1, static_cast<size_t>(std::floor(0.99 * static_cast<double>(total))));
+        std::nth_element(values.begin(), values.begin() + p99Idx, values.begin() + total);
+        snap.p99BlockMs = values[p99Idx];
     }
 
     snap.loopback.running = lbArmed_.load(std::memory_order_acquire);

@@ -100,25 +100,34 @@ export function SignalTracePanel() {
 
   useEffect(() => {
     const unsub = midiLiveService.subscribe(setLiveSnap);
-    let alive = true;
+    const pollController = new AbortController();
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight || pollController.signal.aborted) return;
+      inFlight = true;
+      const options = { headers: H, signal: pollController.signal };
       try {
         const [rLive, rUni] = await Promise.all([
-          fetch('/api/live/trace', { headers: H }),
-          fetch('/api/audio/unified/telemetry', { headers: H }),
+          fetch('/api/live/trace', options),
+          fetch('/api/audio/unified/telemetry', options),
         ]);
-        if (rLive.ok && alive) setTrace(await rLive.json());
-        if (rUni.ok && alive) {
+        if (rLive.ok) {
+          const value = await rLive.json();
+          if (!pollController.signal.aborted) setTrace(value);
+        }
+        if (rUni.ok) {
           const u = await rUni.json();
+          if (pollController.signal.aborted) return;
           setUnifiedRunning(Boolean(u?.running));
           setUnifiedTel((u?.telemetry ?? null) as UnifiedEngineTelemetry | null);
         }
-      } catch { /* server may be starting */ }
+      } catch { /* Server may be starting or the panel may have closed. */ }
+      finally { inFlight = false; }
     };
     void poll();
     const id = setInterval(() => void poll(), 400);
     return () => {
-      alive = false;
+      pollController.abort();
       clearInterval(id);
       unsub();
     };

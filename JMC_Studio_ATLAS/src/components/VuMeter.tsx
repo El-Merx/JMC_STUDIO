@@ -170,8 +170,18 @@ export function VuMeter({
       rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(rafId);
+    const observer = typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver(([entry]) => {
+        cancelAnimationFrame(rafId);
+        if (entry?.isIntersecting) rafId = requestAnimationFrame(render);
+      })
+      : null;
+    if (observer) observer.observe(canvas);
+    else rafId = requestAnimationFrame(render);
+    return () => {
+      observer?.disconnect();
+      cancelAnimationFrame(rafId);
+    };
   }, [mode, trackId, orientation, stereo]);
 
   const w = width ?? (orientation === 'vertical' ? (stereo ? 14 : 7) : 110);

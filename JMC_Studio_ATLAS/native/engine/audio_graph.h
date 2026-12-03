@@ -188,6 +188,8 @@ struct EngineTelemetrySnapshot {
     float masterPeakL = 0.0f;
     float masterPeakR = 0.0f;
     uint64_t callbacksProcessed = 0;
+    uint64_t callbacksSkipped = 0;
+    uint64_t truncatedFrames = 0;
     uint64_t xruns = 0;
     uint64_t ringOverruns = 0;
     double lastBlockMs = 0.0;
@@ -243,7 +245,7 @@ struct EngineTrack {
 
     // Preloaded clips (swapped under structural edit barrier)
     std::vector<AudioClipData> audioClips;
-    std::vector<MidiClipNote> midiNotes;
+    std::vector<MidiClipControl> midiTimeline;
     std::vector<MidiClipControl> midiControls;
 
     // Live MIDI queue for this track (RT-safe SPSC)
@@ -456,11 +458,13 @@ private:
     std::atomic<float> masterPeakL_{0.0f};
     std::atomic<float> masterPeakR_{0.0f};
     std::atomic<uint64_t> callbacksProcessed_{0};
+    std::atomic<uint64_t> callbacksSkipped_{0};
+    std::atomic<uint64_t> truncatedFrames_{0};
     std::atomic<uint64_t> xruns_{0};
     std::atomic<double> lastBlockMs_{0.0};
     static constexpr size_t kTimingRingSize = 512;
-    std::array<double, kTimingRingSize> blockTimingsMs_{};
-    std::atomic<size_t> blockTimingIdx_{0};
+    static_assert(std::atomic<double>::is_always_lock_free, "RT timing requires lock-free atomic stores");
+    std::array<std::atomic<double>, kTimingRingSize> blockTimingsMs_{};
 };
 
 } // namespace jmc::engine

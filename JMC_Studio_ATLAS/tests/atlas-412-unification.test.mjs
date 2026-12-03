@@ -287,3 +287,35 @@ test('CORE LOCK: overlapping engine startup shares one PID and desktop mode does
     }
   } finally { await b.stop(); }
 });
+
+test('the native take can be excluded and replaced without touching adjacent PCM or channel configuration', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-take-pcm-'));
+  const bridge = createUnifiedEngineBridge();
+  async function render(name) {
+    const outPath = path.join(dir, name + '.wav');
+    assert.ok((await bridge.renderOfflineWav({ outPath, startSec: 0, endSec: 0.1 })).ok);
+    const audio = fs.readFileSync(outPath);
+    const data = audio.indexOf('data', 12) + 8;
+    assert.ok(data >= 20);
+    return [400, 600, 800].map(sample => audio.readFloatLE(data + sample * 8));
+  }
+  try {
+    await bridge.start();
+    assert.ok((await bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128 })).ok);
+    for (const trackId of [0, 1]) {
+      assert.ok((await bridge.configureTrack({ trackId, kind: 'audio', gain: 0.75, pan: -0.1, monitorEnabled: true })).ok);
+      assert.ok((await bridge.setClipImpulse({ trackId, startSample: 0, lengthSamples: 4800,
+        impulseAt: trackId === 0 ? 400 : 800, amplitude: 0.5 })).ok);
+    }
+    const original = await render('original');
+    assert.ok(original[0] > 0.1 && original[2] > 0.1);
+    assert.ok((await bridge.clearAudioClips(0)).ok);
+    assert.deepEqual(await render('excluded'), [0, 0, original[2]]);
+    assert.equal((await bridge.getStatus()).tracks.find(track => track.trackId === 0).monitorEnabled, true);
+    assert.ok((await bridge.setClipImpulse({ trackId: 0, startSample: 0, lengthSamples: 4800, impulseAt: 600, amplitude: 0.5 })).ok);
+    assert.deepEqual(await render('replacement'), [0, original[0], original[2]]);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
