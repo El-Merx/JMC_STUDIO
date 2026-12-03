@@ -619,6 +619,14 @@ export function createAtlasDeviceManager(opts = {}) {
 
   async function configure(input = {}) {
     const run = operationLock.catch(() => {}).then(async () => {
+      if ((deviceSession.recording || activeInfo.recording) && !input.force) {
+        return {
+          ok: false,
+          error: 'No se puede cambiar el controlador de audio mientras hay una grabación activa. Detén la grabación primero.',
+          code: 'recording_active_driver_switch_blocked',
+          status: getStatus(),
+        };
+      }
       const nextCfg = normalizeConfig(input, persistedConfig);
       persistedConfig = nextCfg;
       masterConfig.outPairL = nextCfg.mainOutputPairLeft;
@@ -1419,7 +1427,7 @@ export function createAtlasDeviceManager(opts = {}) {
     return {
       generatedAt: new Date().toISOString(),
       app: 'JMC Studio ATLAS — Unified Core',
-      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.1'; } })(),
+      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.2'; } })(),
       commit: process.env.JMC_BUILD_COMMIT || 'unverified',
       host: {
         platform: process.platform,

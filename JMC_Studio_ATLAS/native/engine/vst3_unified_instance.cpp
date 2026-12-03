@@ -753,7 +753,7 @@ bool Vst3UnifiedInstance::openEditorOnUiThread(const std::string& windowTitle, s
     if (editorOpen_.load(std::memory_order_acquire) && editorState_) {
 #if defined(_WIN32)
         if (editorState_->hwnd && IsWindow(editorState_->hwnd)) {
-            ShowWindow(editorState_->hwnd, SW_SHOW);
+            ShowWindow(editorState_->hwnd, IsIconic(editorState_->hwnd) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(editorState_->hwnd);
         }
 #endif

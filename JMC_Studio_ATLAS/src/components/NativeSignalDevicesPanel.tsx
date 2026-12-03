@@ -17,9 +17,13 @@ import {
   type AtlasAudioDeviceStatus,
 } from '../utils/audioDeviceClient';
 import { midiLiveService } from '../audio/midiLiveService';
+import { nativeMasterClock } from '../audio/nativeMasterClock';
+import { studioAudioEngine } from '../audio/StudioAudioEngine';
 
 interface NativeSignalDevicesPanelProps {
   settings: HardwareSettings;
+  recordingActive?: boolean;
+  onBeforeDriverSwitch?: () => void;
   onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
   onDeviceStatusChange?: (status: AtlasAudioDeviceStatus | null) => void;
 }
@@ -28,6 +32,8 @@ const DEFAULT_CHANNELS = [1, 2];
 
 export function NativeSignalDevicesPanel({
   settings,
+  recordingActive = false,
+  onBeforeDriverSwitch,
   onUpdateSettings,
   onDeviceStatusChange,
 }: NativeSignalDevicesPanelProps) {
@@ -54,6 +60,7 @@ export function NativeSignalDevicesPanel({
 
   const updateDevStatus = (st: AtlasAudioDeviceStatus | null) => {
     setDevStatus(st);
+    studioAudioEngine.setNativeUnifiedEngineActive(Boolean(st?.nativeActive));
     midiLiveService.setNativeDuplexMuted(Boolean(st?.nativeActive && st?.pcmBridgeConnected));
     onDeviceStatusChange?.(st);
   };
@@ -73,6 +80,10 @@ export function NativeSignalDevicesPanel({
   }
 
   async function applyDeviceConfig(override?: Partial<HardwareSettings>) {
+    if (recordingActive) {
+      setError('No se puede cambiar el controlador mientras hay una grabación activa. Detén la grabación primero.');
+      return;
+    }
     const merged = { ...settings, ...override };
     const nextBackend = merged.audioDriverBackend ?? 'webaudio';
     const nextSr = merged.sampleRatePreferred ?? 48000;
@@ -84,6 +95,9 @@ export function NativeSignalDevicesPanel({
     setError('');
     setNotice('');
     try {
+      onBeforeDriverSwitch?.();
+      nativeMasterClock.markStopped(0);
+
       const res = await configureAudioDevice({
         backend: nextBackend,
         deviceId: merged.nativeAudioDeviceId || '',
@@ -98,11 +112,18 @@ export function NativeSignalDevicesPanel({
       if (!res.ok) {
         setError(res.error || 'No se pudo abrir el dispositivo de audio solicitado.');
       } else {
+        const effSr = res.status?.active.effectiveSampleRate || nextSr;
+        const effBuf = res.status?.active.effectiveBuffer || nextBuf;
+        if (!res.status?.nativeActive) {
+          nativeMasterClock.updateFromTelemetry(null, false);
+        } else {
+          nativeMasterClock.primeOnSeek(0, effSr);
+        }
         const opened = res.status?.active.openedDevice || nextBackend.toUpperCase();
         setNotice(
           res.status?.nativeActive
-            ? `Dispositivo nativo abierto: ${opened} (${res.status.active.effectiveSampleRate} Hz · ${res.status.active.effectiveBuffer} smp).`
-            : `Modo WebAudio activo (${nextSr} Hz · ${nextBuf} smp). Sin motor ASIO/WASAPI nativo abierto.`
+            ? `Dispositivo nativo abierto: ${opened} (${effSr} Hz · ${effBuf} smp).`
+            : `Modo WebAudio activo (${effSr} Hz · ${effBuf} smp). Sin motor ASIO/WASAPI nativo abierto.`
         );
       }
       // Keep live service output profile aligned with effective buffer/SR

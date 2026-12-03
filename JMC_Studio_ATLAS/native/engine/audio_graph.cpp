@@ -852,6 +852,21 @@ void AudioGraphEngine::setMetronome(bool enabled, float gain) {
     metroGain_.store(std::max(0.0f, std::min(2.0f, gain)), std::memory_order_release);
 }
 
+void AudioGraphEngine::setMetronomeGrid(std::vector<MetroBeatEvent> beats) {
+    std::sort(beats.begin(), beats.end(), [](const MetroBeatEvent& a, const MetroBeatEvent& b) {
+        return a.samplePos < b.samplePos;
+    });
+    structuralEditInProgress_.store(true, std::memory_order_release);
+    while (rtCallbackActive_.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        metroGrid_ = std::move(beats);
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+}
+
 void AudioGraphEngine::setMaster(float gain, bool muted) {
     masterGain_.store(std::max(0.0f, std::min(4.0f, gain)), std::memory_order_release);
     masterMuted_.store(muted, std::memory_order_release);
@@ -1317,23 +1332,49 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
-    // 3. Built-in C++ Metronome driven strictly by projectSamplePos
+    // 3. Built-in C++ Metronome driven strictly by projectSamplePos (supports variable MIDI tempo/meter maps)
     if (!isOffline && isPlaying && metroEnabled_.load(std::memory_order_relaxed)) {
         const float mGain = metroGain_.load(std::memory_order_relaxed);
-        const double samplesPerBeat = (sr * 60.0) / std::max(20.0, tempo);
-        const int64_t beatLen = std::max<int64_t>(1, static_cast<int64_t>(std::llround(samplesPerBeat)));
-        const int64_t clickLen = std::min<int64_t>(beatLen / 4, static_cast<int64_t>(sr * 0.015));
-        for (int32_t i = 0; i < numFrames; ++i) {
-            const int64_t s = blockStart + i;
-            const int64_t beatIdx = s / beatLen;
-            const int64_t inBeat = s % beatLen;
-            if (inBeat < clickLen) {
-                const bool downbeat = (beatIdx % std::max<int32_t>(1, sigNum)) == 0;
-                const double freq = downbeat ? 1500.0 : 1000.0;
-                const double env = 1.0 - (static_cast<double>(inBeat) / static_cast<double>(clickLen));
-                const float click = static_cast<float>(std::sin(2.0 * kPi * freq * (static_cast<double>(inBeat) / sr)) * env * mGain);
-                outMasterL[i] += click;
-                outMasterR[i] += click;
+        const int64_t clickLenDefault = std::max<int64_t>(1, static_cast<int64_t>(sr * 0.015));
+        if (!metroGrid_.empty()) {
+            const int64_t searchStart = std::max<int64_t>(0, blockStart - clickLenDefault);
+            auto it = std::lower_bound(
+                metroGrid_.begin(),
+                metroGrid_.end(),
+                searchStart,
+                [](const MetroBeatEvent& ev, int64_t pos) { return ev.samplePos < pos; });
+            for (; it != metroGrid_.end() && it->samplePos < blockEnd; ++it) {
+                const int64_t beatStart = it->samplePos;
+                const int64_t beatEnd = beatStart + clickLenDefault;
+                const int64_t ovStart = std::max(blockStart, beatStart);
+                const int64_t ovEnd = std::min(blockEnd, beatEnd);
+                if (ovEnd <= ovStart) continue;
+                const double freq = it->downbeat ? 1500.0 : 1000.0;
+                for (int64_t s = ovStart; s < ovEnd; ++s) {
+                    const int64_t inBeat = s - beatStart;
+                    const double env = 1.0 - (static_cast<double>(inBeat) / static_cast<double>(clickLenDefault));
+                    const float click = static_cast<float>(std::sin(2.0 * kPi * freq * (static_cast<double>(inBeat) / sr)) * env * mGain);
+                    const int32_t idx = static_cast<int32_t>(s - blockStart);
+                    outMasterL[idx] += click;
+                    outMasterR[idx] += click;
+                }
+            }
+        } else {
+            const double samplesPerBeat = (sr * 60.0) / std::max(20.0, tempo);
+            const int64_t beatLen = std::max<int64_t>(1, static_cast<int64_t>(std::llround(samplesPerBeat)));
+            const int64_t clickLen = std::min<int64_t>(beatLen / 4, clickLenDefault);
+            for (int32_t i = 0; i < numFrames; ++i) {
+                const int64_t s = blockStart + i;
+                const int64_t beatIdx = s / beatLen;
+                const int64_t inBeat = s % beatLen;
+                if (inBeat < clickLen) {
+                    const bool downbeat = (beatIdx % std::max<int32_t>(1, sigNum)) == 0;
+                    const double freq = downbeat ? 1500.0 : 1000.0;
+                    const double env = 1.0 - (static_cast<double>(inBeat) / static_cast<double>(clickLen));
+                    const float click = static_cast<float>(std::sin(2.0 * kPi * freq * (static_cast<double>(inBeat) / sr)) * env * mGain);
+                    outMasterL[i] += click;
+                    outMasterR[i] += click;
+                }
             }
         }
     }

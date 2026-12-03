@@ -246,6 +246,9 @@ export const unifiedEngineClient = {
   setMetronome(enabled: boolean, gain = 0.35) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_metronome', enabled, gain });
   },
+  setMetronomeGrid(beats: Array<{ samplePos: number; downbeat: boolean }>) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_metronome_grid', beats });
+  },
   setMaster(gain: number, muted = false) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_master', gain, muted });
   },

@@ -1,7 +1,7 @@
 import {warmRecorder} from './utils/recorderPreflight';
 import versionInfo from '../version.json';
 import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
-import { nativeMasterClock, syncVideoElementToMasterClock } from './audio/nativeMasterClock';
+import { nativeMasterClock } from './audio/nativeMasterClock';
 import { unifiedEngineClient } from './audio/unifiedEngineClient';
 import {mapSequential,recordingAnchor,uiInterval} from "./utils/atlas";
 import { SystemCenter } from './components/SystemCenter';
@@ -48,6 +48,7 @@ import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
 import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
 import {
+  configureAudioDevice,
   getAudioDeviceStatus,
   syncNativeInputTaps,
   syncNativeMaster,
@@ -372,7 +373,9 @@ export default function App() {
   const preparingRecordingRef=useRef(false);
   const lastDriftFixMsRef = useRef<Map<number, number>>(new Map());
 
-  // Fase 4: Synchronize VideoTile <video> elements & playhead against C++ absSamplePos / sampleRate
+  // ATLAS 4.1.2 P0: Feed authoritative C++ sample clock telemetry into nativeMasterClock.
+  // NEVER hard-seek <video> elements from this 100ms HTTP poll — `startPlaybackLoop` is the
+  // single smooth audiovisual synchronizer (matching WebAudio playbackRate fluid behavior).
   useEffect(() => {
     let alive = true;
     const poll = async () => {
@@ -383,25 +386,6 @@ export default function App() {
         const active = Boolean(data?.running && data?.telemetry);
         nativeMasterClock.updateFromTelemetry(data?.telemetry ?? null, active);
         studioAudioEngine.setNativeUnifiedEngineActive(active);
-        if (active && data.telemetry.playing) {
-          const targetSec = nativeMasterClock.getInterpolatedProjectTimeSec();
-          setCurrentTimeSec(targetSec);
-          const trackList = activeTracksRef.current;
-          videoElementsRef.current.forEach((el, trackId) => {
-            const track = trackList.find((t) => t.id === trackId);
-            if (!track || track.audioOnly || !track.videoUrl) return;
-            const plan = visualPlan(targetSec, track);
-            if (!plan.shouldPlay || plan.delayBeforePlaySec > 0.01) {
-              if (!el.paused) {
-                try { el.pause(); } catch { /* ignore */ }
-              }
-              return;
-            }
-            const maxDur = Number.isFinite(el.duration) && el.duration > 0.05 ? el.duration - 0.03 : plan.mediaTimeSec;
-            const clampedSec = Math.max(0, Math.min(plan.mediaTimeSec, maxDur));
-            syncVideoElementToMasterClock(el, clampedSec);
-          });
-        }
       } catch {
         /* server offline or unified engine idle */
       }
@@ -411,6 +395,49 @@ export default function App() {
       alive = false;
       window.clearInterval(timer);
     };
+  }, []);
+
+  // ATLAS 4.1.2 P0: Restore last persisted audio driver on startup; if unavailable, notify explicitly without silent substitution.
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const st = await getAudioDeviceStatus();
+        if (!alive || !st) return;
+        const req = st.requested;
+        if (req && req.backend && req.backend !== 'webaudio') {
+          if (st.nativeActive) {
+            studioAudioEngine.setNativeUnifiedEngineActive(true);
+            return;
+          }
+          if (st.state === 'closed') {
+            const res = await configureAudioDevice({
+              backend: req.backend,
+              deviceId: req.deviceId || '',
+              outputDeviceId: req.outputDeviceId || '',
+              sampleRate: req.sampleRate || 48000,
+              bufferSize: req.bufferSize || 128,
+              mainOutputPairLeft: req.mainOutputPairLeft ?? 0,
+              mainOutputPairRight: req.mainOutputPairRight ?? 1,
+              format: req.format || 'float32',
+            });
+            if (!alive) return;
+            if (res.ok && res.status?.nativeActive) {
+              studioAudioEngine.setNativeUnifiedEngineActive(true);
+              nativeMasterClock.primeOnSeek(0, res.status.active.effectiveSampleRate || req.sampleRate || 48000);
+            } else {
+              const label = req.deviceId || req.backend.toUpperCase();
+              setBannerNotice(
+                `Dispositivo guardado no disponible (${label}). Abre Dispositivos para reconectarlo o cambiar explícitamente a WebAudio.`
+              );
+            }
+          }
+        }
+      } catch {
+        /* server offline during initial boot */
+      }
+    })();
+    return () => { alive = false; };
   }, []);
   const referenceBeatGridRef = useRef<MeterBeatGrid | null>(null);
 
@@ -559,18 +586,66 @@ export default function App() {
     return analysis;
   }, []);
 
+  // ATLAS 4.1.2 P1: Single authoritative metronome sync for native C++ engine (ASIO/WASAPI)
+  // Supports variable MIDI tempo/meter maps (e.g. Historia Negra 3/4 -> 4/4) and guarantees instant mute on disable.
+  const syncNativeMetronome = useCallback((settings: MetronomeSettings) => {
+    if (!studioAudioEngine.isNativeUnifiedEngineActive()) return;
+    const sr = Math.max(8000, nativeMasterClock.getSnapshot().sampleRate || hardware.settings.sampleRatePreferred || 48000);
+    const [numStr, denStr] = String(settings.timeSignature || '4/4').split('/');
+    const sigNum = Math.max(1, Number(numStr) || 4);
+    const sigDen = Math.max(1, Number(denStr) || 4);
+    const bpm = settings.bpm || 120;
+    const gain = Math.max(0.05, Math.min(1, settings.volume ?? 0.35));
+    void unifiedEngineClient.setTempo(bpm, sigNum, sigDen).catch(() => {});
+    const grid = settings.followReferenceTempo ? referenceBeatGridRef.current : null;
+    if (grid && grid.length > 0) {
+      const meters = grid.meterBeats;
+      const beats = grid.map((sec, idx) => ({
+        samplePos: Math.max(0, Math.round(sec * sr)),
+        downbeat: meters && meters[idx] ? meters[idx].beat === 1 : idx % sigNum === 0,
+      }));
+      void unifiedEngineClient.setMetronomeGrid(beats).catch(() => {});
+    } else {
+      void unifiedEngineClient.setMetronomeGrid([]).catch(() => {});
+    }
+    void unifiedEngineClient.setMetronome(Boolean(settings.enabled), gain).catch(() => {});
+  }, [hardware.settings.sampleRatePreferred]);
+
   // Load saved local sessions list on mount
   const updateMetronomeFromControl = useCallback((patch: Partial<MetronomeSettings>, alignTap = false) => {
     const old = metronomeRef.current;
     const next = {...old, ...patch};
     const playing = statusRef.current === 'playing';
+    const nativeActive = studioAudioEngine.isNativeUnifiedEngineActive();
     const now = playing ? studioAudioEngine.getAudioCurrentTime() : 0;
-    const position = playing ? playbackBaseOffsetRef.current + Math.max(0, now-playbackStartAudioRef.current) : 0;
+    const position = playing
+      ? (nativeActive
+          ? nativeMasterClock.getInterpolatedProjectTimeSec()
+          : playbackBaseOffsetRef.current + Math.max(0, now - playbackStartAudioRef.current))
+      : 0;
     if (alignTap && playing) next.manualPhaseSec = position - (next.clickOffsetMs??0)/1000;
     metronomeRef.current = next; setMetronome(next); studioAudioEngine.updateMetronomeSettings(next);
+
+    // Always cancel WebAudio metronome immediately when disabled or when native engine owns audio!
+    if (!next.enabled || nativeActive) {
+      studioAudioEngine.stopMetronome(true);
+    }
+    if (!next.enabled) {
+      setMetroBeat(0);
+    }
+
+    if (nativeActive) {
+      if (next.followReferenceTempo !== old.followReferenceTempo || (next.enabled && !old.enabled)) {
+        syncMetronomeToGuide(null, position);
+      }
+      syncNativeMetronome(next);
+      if (!next.followReferenceTempo && old.followReferenceTempo) setBannerNotice('Clic MANUAL · el mapa AUTO permanece intacto.');
+      return;
+    }
+
     const changed = old.enabled!==next.enabled || old.followReferenceTempo!==next.followReferenceTempo || old.clickOffsetMs!==next.clickOffsetMs || (!next.followReferenceTempo && (old.bpm!==next.bpm || old.manualPhaseSec!==next.manualPhaseSec || old.timeSignature!==next.timeSignature));
     if (!playing || !changed) return;
-    studioAudioEngine.stopMetronome();
+    studioAudioEngine.stopMetronome(true);
     if (!next.enabled) {setMetroBeat(0);return;}
     // AUTO always rebuilds the original reference map; MANUAL clears the old grid.
     syncMetronomeToGuide(null, position);
@@ -578,7 +653,7 @@ export default function App() {
     const projectAtAnchor=playbackBaseOffsetRef.current+Math.max(0,anchor-playbackStartAudioRef.current);
     studioAudioEngine.startMetronome((beat)=>setMetroBeat(beat),.04,anchor,projectAtAnchor,referenceBeatGridRef.current);
     if (!next.followReferenceTempo && old.followReferenceTempo) setBannerNotice('Clic MANUAL · el mapa AUTO permanece intacto.');
-  }, [syncMetronomeToGuide]);
+  }, [syncMetronomeToGuide, syncNativeMetronome]);
 
   const refreshSavedProjects = useCallback(async () => {
     try {
@@ -600,7 +675,11 @@ export default function App() {
 
   useEffect(() => {
     studioAudioEngine.updateMetronomeSettings(metronome);
-  }, [metronome]);
+    if (!metronome.enabled) {
+      studioAudioEngine.stopMetronome(true);
+    }
+    syncNativeMetronome(metronome);
+  }, [metronome, syncNativeMetronome]);
 
   useEffect(() => {
     activeTracks.forEach((track, idx) => {
@@ -1203,13 +1282,9 @@ export default function App() {
       const sr = getUnifiedSampleRate();
       const candidates = tracksToSync.filter((t) => t.id !== excludeTrackId);
 
-      // Sync tempo, metronome, and loop range to native C++ master clock
-      const bpm = metronomeRef.current.bpm || 120;
-      const sigNum = Number(String(metronomeRef.current.timeSignature || '4/4').split('/')[0]) || 4;
-      await unifiedEngineClient.setTempo(bpm, sigNum, 4).catch(() => {});
-      await unifiedEngineClient
-        .setMetronome(Boolean(metronomeRef.current.enabled), Math.max(0.05, Math.min(1, metronomeRef.current.volume ?? 0.35)))
-        .catch(() => {});
+      // Sync tempo, metronome (including variable MIDI meter map), and loop range to native C++ master clock
+      syncMetronomeToGuide(excludeTrackId, playbackBaseOffsetRef.current);
+      syncNativeMetronome(metronomeRef.current);
       const dur = totalDurationRef.current;
       const lr = loopRangeRef.current;
       const loopOn = Boolean(loopEnabledRef.current || lr.enabled);
@@ -1277,7 +1352,7 @@ export default function App() {
         })
       );
     },
-    [getUnifiedSampleRate]
+    [getUnifiedSampleRate, syncMetronomeToGuide, syncNativeMetronome]
   );
 
   const scheduleAllTrackAudio = useCallback(
@@ -1369,8 +1444,11 @@ export default function App() {
         const plan = visualPlan(fromTimeSec,track);
         if (!plan.shouldPlay) return;
 
-        const previewClock=excludeTrackId===null&&track.audioBuffer?studioAudioEngine.getAudibleAudioTime():nowAudio;
-        const delaySec = Math.max(0, anchorAudioTime - previewClock) + plan.delayBeforePlaySec;
+        const nativeActive = studioAudioEngine.isNativeUnifiedEngineActive();
+        const previewClock = excludeTrackId === null && track.audioBuffer ? studioAudioEngine.getAudibleAudioTime() : nowAudio;
+        const delaySec = nativeActive
+          ? plan.delayBeforePlaySec
+          : Math.max(0, anchorAudioTime - previewClock) + plan.delayBeforePlaySec;
         if (delaySec > 0.012) {
           const timer = window.setTimeout(() => {
             if (statusRef.current === 'playing' || statusRef.current === 'recording') {
@@ -1395,6 +1473,7 @@ export default function App() {
     studioAudioEngine.stopAllTrackBuffers();
     studioAudioEngine.cancelPcmCapture();
     if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+      nativeMasterClock.markStopped(0);
       void unifiedEngineClient.transportStop().catch(() => {});
       void unifiedEngineClient.transportSeek(0).catch(() => {});
       midiLiveService.stopRealtimeMidiPlayback();
@@ -1457,7 +1536,7 @@ export default function App() {
           : playbackBaseOffsetRef.current +
             Math.max(0, studioAudioEngine.getAudioCurrentTime() - playbackStartAudioRef.current);
         const visualElapsed = nativeActive
-          ? elapsed
+          ? nativeMasterClock.getInterpolatedAudibleTimeSec()
           : playbackBaseOffsetRef.current + Math.max(0, studioAudioEngine.getAudibleAudioTime() - playbackStartAudioRef.current);
         const dur = totalDurationRef.current;
         const lr = loopRangeRef.current;
@@ -1469,7 +1548,8 @@ export default function App() {
         if (activeLoopEnd > 0 && (loopEnabledRef.current||lr.enabled?elapsed:visualElapsed) >= activeLoopEnd) {
           if (loopEnabledRef.current || lr.enabled) {
             if (nativeActive) {
-              // C++ engine wraps loop natively; re-cue videos on wrap
+              // C++ engine wraps loop natively; prime clock and re-cue videos cleanly on wrap
+              nativeMasterClock.primeOnSeek(activeLoopStart, getUnifiedSampleRate());
               cueVideosForPlayback(activeLoopStart, null);
               lastDriftFixMsRef.current.clear();
               setCurrentTimeSec(activeLoopStart);
@@ -1553,6 +1633,7 @@ export default function App() {
 
       if (studioAudioEngine.isNativeUnifiedEngineActive()) {
         const sr = getUnifiedSampleRate();
+        nativeMasterClock.primeOnSeek(clamped, sr);
         void unifiedEngineClient.transportSeek(Math.round(clamped * sr)).catch(() => {});
         cueVideosForPlayback(clamped, null);
         if (statusRef.current === 'playing') {
@@ -1643,6 +1724,7 @@ export default function App() {
       studioAudioEngine.stopAllTrackBuffers();
       studioAudioEngine.stopMetronome();
       if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+        nativeMasterClock.markStopped(currentTimeSec);
         void unifiedEngineClient.transportStop().catch(() => {});
         midiLiveService.stopRealtimeMidiPlayback();
       }
@@ -1664,7 +1746,7 @@ export default function App() {
       startFrom = loopRange.startSec;
     }
 
-    // ATLAS 4.1.1: Native Unified C++ Engine playback path (SINGLE audio engine, ZERO WebAudio output!)
+    // ATLAS 4.1.2: Native Unified C++ Engine playback path (SINGLE audio engine, ZERO WebAudio output!)
     if (studioAudioEngine.isNativeUnifiedEngineActive()) {
       clearScheduledTimers();
       studioAudioEngine.stopAllTrackBuffers();
@@ -1677,6 +1759,7 @@ export default function App() {
         scheduleAllTrackAudio(startFrom, 0, null);
         await unifiedEngineClient.transportSeek(Math.round(startFrom * sr));
         await unifiedEngineClient.transportPlay();
+        nativeMasterClock.primeOnPlay(startFrom, sr);
         statusRef.current = 'playing';
         setStatus('playing');
         launchTrackVisuals(startFrom, studioAudioEngine.getAudioCurrentTime(), null);
@@ -2257,6 +2340,10 @@ export default function App() {
           }
           if (videoStream && videoStream.getVideoTracks().some((tr) => tr.readyState === 'live')) {
             nativeVideoStreamRef.current = videoStream;
+            // ATLAS 4.1.2 P1: Immediately bind acquired camera stream to live preview so tile is never black!
+            if (existingVideoTracks.length === 0) {
+              hardware.adoptVideoStream(videoStream);
+            }
             const { mimeType } = pickSupportedVideoMimeType('webm_vp8');
             nativeVideoMimeRef.current = mimeType || 'video/webm';
             const probeRec = (() => {
@@ -2525,10 +2612,19 @@ export default function App() {
 
   // Track Actions
   const handleSelectArm = useCallback((trackId: number) => {
-    if(trackId>=8)return;
+    if (trackId >= 8) return;
     setArmedTrackId(trackId);
     setForceLiveTrackId(null);
-  }, []);
+    // ATLAS 4.1.2 P1: In ASIO/WASAPI mode, ensure live video-only camera preview starts immediately on arm
+    // without touching Chromium audio!
+    const isNative =
+      studioAudioEngine.isNativeUnifiedEngineActive() ||
+      Boolean(hardware.settings.audioDriverBackend && hardware.settings.audioDriverBackend !== 'webaudio');
+    const hasLiveCam = Boolean(hardware.liveStream?.getVideoTracks().some((t) => t.readyState === 'live'));
+    if (isNative && !hasLiveCam && !hardware.isRequesting && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+      void hardware.startLiveStream(undefined, { videoOnly: true });
+    }
+  }, [hardware]);
 
   const handleQuickRecordHere = useCallback(
     async (trackId: number) => {
@@ -3936,26 +4032,34 @@ export default function App() {
               setTracks((prev) =>
                 prev.map((t) => (t.id === tid ? { ...t, midiClip: nextClip, durationSec: dur } : t))
               );
+              const isPlayingNow = statusRef.current === 'playing';
               fetch('/api/live/midi/playback/set', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
-                body: JSON.stringify({ trackId: tid, clip: nextClip, startSec: currentTimeSec, playing: false }),
+                body: JSON.stringify({ trackId: tid, clip: nextClip, startSec: currentTimeSec, playing: isPlayingNow }),
               }).catch(() => {});
+              if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+                const sr = getUnifiedSampleRate();
+                const baseStartSec = (midiTrack.startSec ?? 0) + (midiTrack.mix.syncOffsetMs || 0) / 1000;
+                const notes = nextClip.notes.map((n) => {
+                  const s0 = Math.max(0, Math.round((baseStartSec + n.startSec) * sr));
+                  const s1 = Math.max(s0 + 1, Math.round((baseStartSec + n.startSec + Math.max(0.02, n.durationSec)) * sr));
+                  return {
+                    startSample: s0,
+                    endSample: s1,
+                    channel: Number.isFinite(n.channel) ? n.channel : nextClip.isPercussion ? 9 : 0,
+                    pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
+                    velocity: Math.max(0.008, Math.min(1, (n.velocity ?? 100) / 127)),
+                  };
+                });
+                void unifiedEngineClient.setClipMidi({ trackId: tid, notes }).catch(() => {});
+              }
             }}
             onOpenVstiGui={(tid) => {
               const tr = tracks.find((t) => t.id === tid);
               const vsti = tr?.mix.vstiInstrument;
-              if (!vsti?.pluginPath) return;
-              fetch('/api/vst/gui/open', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
-                body: JSON.stringify({
-                  instanceId: vsti.instanceId,
-                  pluginPath: vsti.pluginPath,
-                  title: `${vsti.pluginName} · ${tr?.name ?? ''}`,
-                  params: vsti.parameters ?? {},
-                }),
-              }).catch(() => {});
+              if (!vsti?.instanceId) return;
+              void openVst3NativeGui(vsti.instanceId).catch(() => {});
             }}
             onClose={() => setPianoRollTrackId(null)}
           />
@@ -3986,6 +4090,8 @@ export default function App() {
         permissionError={hardware.permissionError}
         hasLiveStream={Boolean(hardware.liveStream)}
         inputClipping={inputClipping}
+        recordingActive={status === 'recording' || status === 'counting_in'}
+        onBeforeDriverSwitch={stopAll}
         onClose={() => setHardwareModalOpen(false)}
         onUpdateSettings={hardware.updateSettings}
         onRequestPermissions={() => void hardware.startLiveStream()}

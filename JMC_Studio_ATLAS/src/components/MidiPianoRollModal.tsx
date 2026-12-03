@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Music2, Plus, Redo2, Sliders, Trash2, Undo2, Wand2, X } from 'lucide-react';
 import type { MidiControlEvent, MidiNoteEvent, MidiTrackClip, TrackState } from '../types/studio';
 import { exportClipsToSmf } from '../utils/midiNative';
+import { transposeMidiNotes } from '../utils/midiTranspose';
 
 interface MidiPianoRollModalProps {
   track: TrackState;
@@ -18,6 +19,13 @@ function midiNoteName(pitch: number): string {
 }
 
 type LaneMode = 'velocity' | 'cc11' | 'cc64' | 'pitch_bend';
+
+interface MarqueeRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
 
 export function MidiPianoRollModal({
   track,
@@ -36,44 +44,62 @@ export function MidiPianoRollModal({
   const clipRef = useRef<MidiTrackClip>(clip);
   clipRef.current = clip;
 
-  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(clip.notes[0]?.id ?? null);
+  const [selectedNoteIds, setSelectedNoteIds] = useState<Set<string>>(() =>
+    clip.notes[0]?.id ? new Set([clip.notes[0].id]) : new Set()
+  );
   const [quantizeDiv, setQuantizeDiv] = useState<number>(4); // 1=1/4, 2=1/8, 4=1/16
   const [laneMode, setLaneMode] = useState<LaneMode>('velocity');
   const [undoStack, setUndoStack] = useState<MidiTrackClip[]>([]);
   const [redoStack, setRedoStack] = useState<MidiTrackClip[]>([]);
   const [statusMsg, setStatusMsg] = useState<string>('');
+  const [customSemitones, setCustomSemitones] = useState<number>(0);
+  const [marquee, setMarquee] = useState<MarqueeRect | null>(null);
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
+  const marqueeAdditiveRef = useRef<boolean>(false);
 
-  const commitClip = (next: MidiTrackClip, notice?: string) => {
-    const prevClip = clipRef.current;
-    clipRef.current = next;
-    setUndoStack((prev) => [...prev.slice(-29), prevClip]);
-    setRedoStack([]);
-    onUpdateClip(track.id, next);
-    if (notice) setStatusMsg(notice);
-  };
+  const commitClip = useCallback(
+    (next: MidiTrackClip, notice?: string) => {
+      const prevClip = clipRef.current;
+      clipRef.current = next;
+      setUndoStack((prev) => [...prev.slice(-29), prevClip]);
+      setRedoStack([]);
+      onUpdateClip(track.id, next);
+      if (notice) setStatusMsg(notice);
+    },
+    [onUpdateClip, track.id]
+  );
 
-  const handleUndo = () => {
-    if (undoStack.length === 0) return;
-    const prev = undoStack[undoStack.length - 1];
-    setUndoStack((s) => s.slice(0, -1));
-    setRedoStack((r) => [...r, clipRef.current]);
-    clipRef.current = prev;
-    onUpdateClip(track.id, prev);
-    setStatusMsg('Cambio deshecho.');
-  };
+  const handleUndo = useCallback(() => {
+    setUndoStack((s) => {
+      if (s.length === 0) return s;
+      const prev = s[s.length - 1];
+      setRedoStack((r) => [...r, clipRef.current]);
+      clipRef.current = prev;
+      onUpdateClip(track.id, prev);
+      setStatusMsg('Cambio deshecho.');
+      return s.slice(0, -1);
+    });
+  }, [onUpdateClip, track.id]);
 
-  const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const next = redoStack[redoStack.length - 1];
-    setRedoStack((r) => r.slice(0, -1));
-    setUndoStack((u) => [...u, clipRef.current]);
-    clipRef.current = next;
-    onUpdateClip(track.id, next);
-    setStatusMsg('Cambio rehecho.');
-  };
+  const handleRedo = useCallback(() => {
+    setRedoStack((r) => {
+      if (r.length === 0) return r;
+      const next = r[r.length - 1];
+      setUndoStack((u) => [...u, clipRef.current]);
+      clipRef.current = next;
+      onUpdateClip(track.id, next);
+      setStatusMsg('Cambio rehecho.');
+      return r.slice(0, -1);
+    });
+  }, [onUpdateClip, track.id]);
+
+  const selectedNoteId = useMemo(() => {
+    for (const id of selectedNoteIds) return id;
+    return null;
+  }, [selectedNoteIds]);
 
   const selectedNote = useMemo(
-    () => clip.notes.find((n) => n.id === selectedNoteId) ?? null,
+    () => (selectedNoteId ? clip.notes.find((n) => n.id === selectedNoteId) ?? null : null),
     [clip.notes, selectedNoteId]
   );
 
@@ -102,6 +128,51 @@ export function MidiPianoRollModal({
     return arr;
   }, [pitchBounds]);
 
+  const handleSelectAll = useCallback(() => {
+    const cur = clipRef.current;
+    const allIds = new Set(cur.notes.map((n) => n.id));
+    setSelectedNoteIds(allIds);
+    setStatusMsg(`${allIds.size} notas seleccionadas.`);
+  }, []);
+
+  const handleTranspose = useCallback(
+    (semitones: number) => {
+      const delta = Math.trunc(semitones);
+      if (delta === 0) return;
+      const cur = clipRef.current;
+      if (cur.notes.length === 0) return;
+
+      // Protect percussion drum-map tracks from accidental collective transposition
+      if (cur.isPercussion && selectedNoteIds.size === 0) {
+        setStatusMsg('Pista de percusión: selecciona notas específicas antes de transponer para no alterar el mapa de batería.');
+        return;
+      }
+
+      const targets =
+        selectedNoteIds.size > 0
+          ? selectedNoteIds
+          : new Set(cur.notes.map((n) => n.id));
+
+      const res = transposeMidiNotes(cur.notes, targets, delta);
+      if (res.changedCount === 0) {
+        setStatusMsg(
+          res.clampedByRange
+            ? 'Límite MIDI (0–127) alcanzado: se conservaron los intervalos sin deformar el acorde.'
+            : 'No hay notas seleccionadas para transponer.'
+        );
+        return;
+      }
+
+      const sign = res.appliedDelta > 0 ? '+' : '';
+      const clampNote = res.clampedByRange ? ` (ajustado desde ${delta > 0 ? '+' : ''}${delta} por límite 0–127)` : '';
+      commitClip(
+        { ...cur, notes: res.notes },
+        `Transpuestas ${res.changedCount} nota${res.changedCount === 1 ? '' : 's'} (${sign}${res.appliedDelta} st)${clampNote}.`
+      );
+    },
+    [commitClip, selectedNoteIds]
+  );
+
   const handleAddNote = (pitch = 60, startSec?: number) => {
     const cur = clipRef.current;
     const beatSec = 60 / Math.max(40, bpm || 120);
@@ -122,7 +193,7 @@ export function MidiPianoRollModal({
     };
     const nextNotes = [...cur.notes, newNote].sort((a, b) => a.startSec - b.startSec);
     commitClip({ ...cur, notes: nextNotes }, `Nota ${midiNoteName(newNote.pitch)} añadida.`);
-    setSelectedNoteId(id);
+    setSelectedNoteIds(new Set([id]));
   };
 
   const handleUpdateSelected = (patch: Partial<MidiNoteEvent>) => {
@@ -145,26 +216,125 @@ export function MidiPianoRollModal({
     commitClip({ ...cur, notes: nextNotes });
   };
 
-  const handleDeleteSelected = () => {
-    if (!selectedNote) return;
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedNoteIds.size === 0) return;
     const cur = clipRef.current;
-    const nextNotes = cur.notes.filter((n) => n.id !== selectedNote.id);
-    commitClip({ ...cur, notes: nextNotes }, `Nota ${midiNoteName(selectedNote.pitch)} eliminada.`);
-    setSelectedNoteId(nextNotes[0]?.id ?? null);
-  };
+    const count = selectedNoteIds.size;
+    const nextNotes = cur.notes.filter((n) => !selectedNoteIds.has(n.id));
+    commitClip(
+      { ...cur, notes: nextNotes },
+      count === 1 ? 'Nota eliminada.' : `${count} notas eliminadas.`
+    );
+    setSelectedNoteIds(nextNotes[0]?.id ? new Set([nextNotes[0].id]) : new Set());
+  }, [commitClip, selectedNoteIds]);
 
   const handleQuantize = () => {
     const cur = clipRef.current;
     const beatSec = 60 / Math.max(40, bpm || 120);
     const stepSec = beatSec / quantizeDiv;
+    const targetIds = selectedNoteIds.size > 0 ? selectedNoteIds : null;
     const nextNotes = cur.notes
-      .map((n) => ({
-        ...n,
-        startSec: Math.max(0, Number((Math.round(n.startSec / stepSec) * stepSec).toFixed(4))),
-        durationSec: Math.max(stepSec * 0.5, Number((Math.max(1, Math.round(n.durationSec / stepSec)) * stepSec).toFixed(4))),
-      }))
+      .map((n) =>
+        !targetIds || targetIds.has(n.id)
+          ? {
+              ...n,
+              startSec: Math.max(0, Number((Math.round(n.startSec / stepSec) * stepSec).toFixed(4))),
+              durationSec: Math.max(
+                stepSec * 0.5,
+                Number((Math.max(1, Math.round(n.durationSec / stepSec)) * stepSec).toFixed(4))
+              ),
+            }
+          : n
+      )
       .sort((a, b) => a.startSec - b.startSec);
     commitClip({ ...cur, notes: nextNotes }, `Cuantizado a 1/${quantizeDiv * 4} (${bpm.toFixed(0)} BPM).`);
+  };
+
+  // Keyboard shortcuts: Ctrl+A, Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z, ArrowUp/Down (+Shift), Delete/Backspace
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+      const mod = e.ctrlKey || e.metaKey;
+
+      if (mod && e.key.toLowerCase() === 'a' && !isInput) {
+        e.preventDefault();
+        handleSelectAll();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey && !isInput) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey)) && !isInput) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (!isInput && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        e.preventDefault();
+        const step = e.shiftKey ? 12 : 1;
+        handleTranspose(e.key === 'ArrowUp' ? step : -step);
+        return;
+      }
+      if (!isInput && (e.key === 'Delete' || e.key === 'Backspace')) {
+        e.preventDefault();
+        handleDeleteSelected();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleDeleteSelected, handleRedo, handleSelectAll, handleTranspose, handleUndo]);
+
+  const handleGridPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button[data-note-id]')) return;
+    const container = gridContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    marqueeAdditiveRef.current = e.shiftKey || e.ctrlKey || e.metaKey;
+    setMarquee({ x0: x, y0: y, x1: x, y1: y });
+  };
+
+  const handleGridPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!marquee || !gridContainerRef.current) return;
+    const rect = gridContainerRef.current.getBoundingClientRect();
+    setMarquee((prev) => (prev ? { ...prev, x1: e.clientX - rect.left, y1: e.clientY - rect.top } : null));
+  };
+
+  const handleGridPointerUp = () => {
+    if (!marquee || !gridContainerRef.current) return;
+    const minX = Math.min(marquee.x0, marquee.x1);
+    const maxX = Math.max(marquee.x0, marquee.x1);
+    const minY = Math.min(marquee.y0, marquee.y1);
+    const maxY = Math.max(marquee.y0, marquee.y1);
+    setMarquee(null);
+
+    if (maxX - minX < 4 && maxY - minY < 4) {
+      if (!marqueeAdditiveRef.current) setSelectedNoteIds(new Set());
+      return;
+    }
+
+    const containerRect = gridContainerRef.current.getBoundingClientRect();
+    const hitIds = new Set<string>(marqueeAdditiveRef.current ? selectedNoteIds : []);
+    const buttons = gridContainerRef.current.querySelectorAll<HTMLButtonElement>('button[data-note-id]');
+    buttons.forEach((btn) => {
+      const bRect = btn.getBoundingClientRect();
+      const bx0 = bRect.left - containerRect.left;
+      const bx1 = bRect.right - containerRect.left;
+      const by0 = bRect.top - containerRect.top;
+      const by1 = bRect.bottom - containerRect.top;
+      if (bx1 >= minX && bx0 <= maxX && by1 >= minY && by0 <= maxY) {
+        const id = btn.dataset.noteId;
+        if (id) hitIds.add(id);
+      }
+    });
+    setSelectedNoteIds(hitIds);
+    setStatusMsg(`${hitIds.size} nota${hitIds.size === 1 ? '' : 's'} seleccionada${hitIds.size === 1 ? '' : 's'}.`);
   };
 
   const handleAddControlPoint = () => {
@@ -210,6 +380,7 @@ export function MidiPianoRollModal({
   }, [clip.controls, laneMode]);
 
   const vsti = track.mix.vstiInstrument;
+  const selCount = selectedNoteIds.size;
 
   return (
     <div
@@ -229,7 +400,7 @@ export function MidiPianoRollModal({
                 Piano Roll MIDI · {track.name}
               </h2>
               <p className="text-[11px] text-zinc-400">
-                {clip.notes.length} notas · {(clip.controls ?? []).length} eventos CC/Bend ·{' '}
+                {clip.notes.length} notas ({selCount} sel.) · {(clip.controls ?? []).length} eventos CC/Bend ·{' '}
                 {vsti ? `VSTi: ${vsti.pluginName}` : 'Sin VSTi asignado (asígnalo en Mezcla)'}
               </p>
             </div>
@@ -276,13 +447,89 @@ export function MidiPianoRollModal({
             </button>
             <button
               type="button"
-              disabled={!selectedNote}
+              onClick={handleSelectAll}
+              disabled={clip.notes.length === 0}
+              title="Seleccionar todas las notas (Ctrl+A)"
+              data-testid="piano-roll-select-all"
+              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 border border-zinc-700 text-zinc-200 font-semibold"
+            >
+              Todo (Ctrl+A)
+            </button>
+            <button
+              type="button"
+              disabled={selCount === 0}
               onClick={handleDeleteSelected}
               className="px-2 py-1 rounded bg-red-600/20 hover:bg-red-600/35 disabled:opacity-40 border border-red-500/40 text-red-200 flex items-center gap-1"
             >
               <Trash2 className="w-3.5 h-3.5" /> Borrar
             </button>
-            <span className="h-4 w-px bg-zinc-700 mx-1" />
+            <span className="h-4 w-px bg-zinc-700 mx-0.5" />
+
+            {/* Collective Transposition Controls */}
+            <div className="flex items-center gap-1 bg-zinc-900 border border-zinc-800 rounded px-1.5 py-0.5" aria-label="Transposición MIDI">
+              <span className="text-[10px] text-zinc-400 font-semibold mr-0.5">Transponer:</span>
+              <button
+                type="button"
+                disabled={clip.notes.length === 0}
+                onClick={() => handleTranspose(-12)}
+                data-testid="piano-roll-transpose-oct-down"
+                title="Bajar una octava (-12 semitonos · Shift+↓)"
+                className="px-1.5 py-0.5 rounded bg-purple-600/25 hover:bg-purple-600/45 disabled:opacity-40 border border-purple-500/40 text-purple-200 font-mono font-bold"
+              >
+                -12
+              </button>
+              <button
+                type="button"
+                disabled={clip.notes.length === 0}
+                onClick={() => handleTranspose(-1)}
+                data-testid="piano-roll-transpose-semi-down"
+                title="Bajar un semitono (-1 · ↓)"
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 border border-zinc-700 text-zinc-200 font-mono font-bold"
+              >
+                -1
+              </button>
+              <button
+                type="button"
+                disabled={clip.notes.length === 0}
+                onClick={() => handleTranspose(1)}
+                data-testid="piano-roll-transpose-semi-up"
+                title="Subir un semitono (+1 · ↑)"
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 border border-zinc-700 text-zinc-200 font-mono font-bold"
+              >
+                +1
+              </button>
+              <button
+                type="button"
+                disabled={clip.notes.length === 0}
+                onClick={() => handleTranspose(12)}
+                data-testid="piano-roll-transpose-oct-up"
+                title="Subir una octava (+12 semitonos · Shift+↑)"
+                className="px-1.5 py-0.5 rounded bg-purple-600/25 hover:bg-purple-600/45 disabled:opacity-40 border border-purple-500/40 text-purple-200 font-mono font-bold"
+              >
+                +12
+              </button>
+              <input
+                type="number"
+                aria-label="Semitonos personalizados"
+                data-testid="piano-roll-transpose-custom-input"
+                min={-48}
+                max={48}
+                value={customSemitones}
+                onChange={(e) => setCustomSemitones(Number(e.target.value))}
+                className="w-12 bg-zinc-950 border border-zinc-700 rounded px-1 py-0.5 text-center font-mono text-[11px]"
+              />
+              <button
+                type="button"
+                disabled={clip.notes.length === 0 || customSemitones === 0}
+                onClick={() => handleTranspose(customSemitones)}
+                data-testid="piano-roll-transpose-custom-apply"
+                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 border border-zinc-700 text-zinc-200 text-[11px]"
+              >
+                Aplicar
+              </button>
+            </div>
+
+            <span className="h-4 w-px bg-zinc-700 mx-0.5" />
             <label className="flex items-center gap-1 text-zinc-300">
               Rejilla:
               <select
@@ -307,7 +554,8 @@ export function MidiPianoRollModal({
               type="button"
               disabled={undoStack.length === 0}
               onClick={handleUndo}
-              title="Deshacer"
+              title="Deshacer (Ctrl+Z)"
+              data-testid="piano-roll-undo"
               className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-35"
             >
               <Undo2 className="w-3.5 h-3.5" />
@@ -316,14 +564,15 @@ export function MidiPianoRollModal({
               type="button"
               disabled={redoStack.length === 0}
               onClick={handleRedo}
-              title="Rehacer"
+              title="Rehacer (Ctrl+Y / Ctrl+Shift+Z)"
+              data-testid="piano-roll-redo"
               className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-35"
             >
               <Redo2 className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {selectedNote && (
+          {selectedNote && selCount === 1 && (
             <div className="flex items-center gap-2 bg-zinc-900 border border-zinc-800 rounded px-2 py-1">
               <span className="font-mono text-purple-300 font-bold">{midiNoteName(selectedNote.pitch)}</span>
               <label className="flex items-center gap-1">
@@ -374,9 +623,16 @@ export function MidiPianoRollModal({
           )}
         </div>
 
-        {/* Piano Roll Grid */}
+        {/* Piano Roll Grid (supports click, Shift/Ctrl multi-select, and drag marquee rectangle) */}
         <div className="flex-1 overflow-auto bg-zinc-950 p-2 min-h-[260px]">
-          <div className="relative border border-zinc-800 rounded bg-zinc-900/40" style={{ minWidth: '720px' }}>
+          <div
+            ref={gridContainerRef}
+            onPointerDown={handleGridPointerDown}
+            onPointerMove={handleGridPointerMove}
+            onPointerUp={handleGridPointerUp}
+            className="relative border border-zinc-800 rounded bg-zinc-900/40 select-none"
+            style={{ minWidth: '720px' }}
+          >
             {pitches.map((p) => {
               const isBlack = [1, 3, 6, 8, 10].includes(p % 12);
               const rowNotes = clip.notes.filter((n) => n.pitch === p);
@@ -406,12 +662,25 @@ export function MidiPianoRollModal({
                     {rowNotes.map((n) => {
                       const leftPct = (n.startSec / totalSec) * 100;
                       const widthPct = Math.max(1.2, (n.durationSec / totalSec) * 100);
-                      const isSel = n.id === selectedNoteId;
+                      const isSel = selectedNoteIds.has(n.id);
                       return (
                         <button
                           key={n.id}
                           type="button"
-                          onClick={() => setSelectedNoteId(n.id)}
+                          data-note-id={n.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                              setSelectedNoteIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(n.id)) next.delete(n.id);
+                                else next.add(n.id);
+                                return next;
+                              });
+                            } else {
+                              setSelectedNoteIds(new Set([n.id]));
+                            }
+                          }}
                           title={`${midiNoteName(n.pitch)} · ${n.startSec.toFixed(2)}s (${n.durationSec.toFixed(2)}s) · Vel ${n.velocity}`}
                           style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                           className={`absolute top-0.5 bottom-0.5 rounded-sm text-[9px] font-mono truncate px-1 transition-colors ${
@@ -428,6 +697,18 @@ export function MidiPianoRollModal({
                 </div>
               );
             })}
+            {marquee && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute z-20 border border-amber-400 bg-amber-400/15"
+                style={{
+                  left: Math.min(marquee.x0, marquee.x1),
+                  top: Math.min(marquee.y0, marquee.y1),
+                  width: Math.abs(marquee.x1 - marquee.x0),
+                  height: Math.abs(marquee.y1 - marquee.y0),
+                }}
+              />
+            )}
           </div>
         </div>
 
@@ -469,7 +750,7 @@ export function MidiPianoRollModal({
                       height: `${Math.max(8, (n.velocity / 127) * 100)}%`,
                     }}
                     className={`absolute bottom-0 w-1.5 rounded-t ${
-                      n.id === selectedNoteId ? 'bg-amber-400' : 'bg-purple-400/80'
+                      selectedNoteIds.has(n.id) ? 'bg-amber-400' : 'bg-purple-400/80'
                     }`}
                     title={`Vel ${n.velocity}`}
                   />

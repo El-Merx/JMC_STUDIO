@@ -328,7 +328,12 @@ public:
     void setTransportTempo(double tempo, int32_t sigNum = 4, int32_t sigDen = 4);
     void seekSamples(int64_t samplePos);
     void setLoopRange(bool enabled, int64_t startSample, int64_t endSample);
+    struct MetroBeatEvent {
+        int64_t samplePos = 0;
+        bool downbeat = false;
+    };
     void setMetronome(bool enabled, float gain = 0.35f);
+    void setMetronomeGrid(std::vector<MetroBeatEvent> beats);
     void setMaster(float gain, bool muted);
     void setCompensatedLatencySamples(int32_t samples);
 
@@ -413,6 +418,7 @@ private:
     // Metronome
     std::atomic<bool> metroEnabled_{false};
     std::atomic<float> metroGain_{0.35f};
+    std::vector<MetroBeatEvent> metroGrid_;
 
     // Recording & latency compensation
     std::atomic<bool> recording_{false};

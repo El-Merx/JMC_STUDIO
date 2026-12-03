@@ -78,8 +78,28 @@ export function useMediaHardware() {
     }
   }, []);
 
+  const adoptVideoStream = useCallback((stream: MediaStream | null) => {
+    if (!stream) return;
+    const vTrack = stream.getVideoTracks().find((t) => t.readyState === 'live');
+    if (!vTrack) return;
+    if (streamRef.current === stream) return;
+    streamRef.current = stream;
+    setLiveStream(stream);
+    setPermissionError(null);
+    vTrack.onended = () => {
+      if (streamRef.current === stream) {
+        streamRef.current = null;
+        setLiveStream(null);
+        setPermissionError('La cámara se desconectó. Reconéctala o selecciona otra cámara en Dispositivos.');
+      }
+    };
+  }, []);
+
   const startLiveStream = useCallback(
-    async (overrideSettings?: HardwareSettings): Promise<MediaStream | null> => {
+    async (
+      overrideSettings?: HardwareSettings,
+      options?: { videoOnly?: boolean }
+    ): Promise<MediaStream | null> => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setPermissionError(
           'Tu navegador no admite captura de cámara y audio (getUserMedia). Usa un navegador moderno en HTTPS o localhost.'
@@ -88,23 +108,30 @@ export function useMediaHardware() {
       }
 
       const cfg = overrideSettings ?? settingsRef.current;
+      const nativeOwnsAudio =
+        Boolean(options?.videoOnly) ||
+        studioAudioEngine.isNativeUnifiedEngineActive() ||
+        Boolean(cfg.audioDriverBackend && cfg.audioDriverBackend !== 'webaudio');
+
       setIsRequesting(true);
       setPermissionError(null);
-      const previous=streamRef.current;
-      const existingVideo=previous?.getVideoTracks().find(t=>t.readyState==='live');
-      const keepVideo=!!existingVideo&&appliedSettings.current?.videoDeviceId===cfg.videoDeviceId;
-      if(!keepVideo)stopCurrentStream();
-      const request=++generation.current;setIsRequesting(true);
-      const stale=(stream:MediaStream)=>{if(request===generation.current)return false;stream.getTracks().forEach(t=>t.stop());return true;};
+      const previous = streamRef.current;
+      const existingVideo = previous?.getVideoTracks().find((t) => t.readyState === 'live');
+      const keepVideo = Boolean(existingVideo) && appliedSettings.current?.videoDeviceId === cfg.videoDeviceId;
 
-      const precision=studioAudioEngine.getAudioPrecision();
-      const audioConstraints: MediaTrackConstraints = {
-        deviceId: cfg.audioInputDeviceId ? { exact: cfg.audioInputDeviceId } : undefined,
-        echoCancellation: cfg.musicMode ? false : cfg.echoCancellation,
-        noiseSuppression: cfg.musicMode ? false : cfg.noiseSuppression,
-        autoGainControl: cfg.musicMode ? false : cfg.autoGainControl,
-        channelCount: { ideal: precision.channels, ...(precision.channels===2?{max:2}:{}) },
-        sampleRate: { ideal: precision.rate||studioAudioEngine.ensureContext().sampleRate },
+      // In ASIO/WASAPI mode, if we already have the requested live camera track, reuse it immediately!
+      if (nativeOwnsAudio && keepVideo && existingVideo && previous) {
+        setIsRequesting(false);
+        return previous;
+      }
+
+      if (!keepVideo) stopCurrentStream();
+      const request = ++generation.current;
+      setIsRequesting(true);
+      const stale = (stream: MediaStream) => {
+        if (request === generation.current) return false;
+        stream.getTracks().forEach((t) => t.stop());
+        return true;
       };
 
       const videoConstraints: MediaTrackConstraints = {
@@ -114,62 +141,121 @@ export function useMediaHardware() {
         frameRate: { ideal: 30 },
       };
 
-      let pending:MediaStream|null=null;
+      let pending: MediaStream | null = null;
       try {
-        const acquired = pending=await navigator.mediaDevices.getUserMedia({
+        // ATLAS 4.1.2 P1: When ASIO/WASAPI native engine owns the audio device, NEVER open browser audio!
+        if (nativeOwnsAudio) {
+          const acquired = (pending = await navigator.mediaDevices.getUserMedia({
+            video: videoConstraints,
+            audio: false,
+          }));
+          if (stale(acquired)) return null;
+          const vTrack = acquired.getVideoTracks()[0];
+          if (vTrack) {
+            vTrack.onended = () => {
+              if (streamRef.current === acquired) {
+                streamRef.current = null;
+                setLiveStream(null);
+                setPermissionError('La cámara se desconectó. Reconéctala o selecciona otra cámara en Dispositivos.');
+              }
+            };
+          }
+          streamRef.current = acquired;
+          appliedSettings.current = { ...cfg };
+          pending = null;
+          setLiveStream(acquired);
+          await refreshDevices();
+          if (request !== generation.current) return null;
+          setIsRequesting(false);
+          return acquired;
+        }
+
+        const precision = studioAudioEngine.getAudioPrecision();
+        const audioConstraints: MediaTrackConstraints = {
+          deviceId: cfg.audioInputDeviceId ? { exact: cfg.audioInputDeviceId } : undefined,
+          echoCancellation: cfg.musicMode ? false : cfg.echoCancellation,
+          noiseSuppression: cfg.musicMode ? false : cfg.noiseSuppression,
+          autoGainControl: cfg.musicMode ? false : cfg.autoGainControl,
+          channelCount: { ideal: precision.channels, ...(precision.channels === 2 ? { max: 2 } : {}) },
+          sampleRate: { ideal: precision.rate || studioAudioEngine.ensureContext().sampleRate },
+        };
+
+        const acquired = (pending = await navigator.mediaDevices.getUserMedia({
           video: keepVideo ? false : videoConstraints,
           audio: audioConstraints,
-        });
-        if(stale(acquired))return null;
-        const stream=keepVideo&&existingVideo?new MediaStream([existingVideo,...acquired.getAudioTracks()]):acquired;
-        rememberStreamDevice(stream,cfg.audioInputDeviceId);
-        await probeInputChannels(stream,studioAudioEngine.ensureContext());
-        if(stale(acquired))return null;
-        if(keepVideo&&existingVideo?.readyState!=='live')throw Error('La cámara se desconectó durante el cambio de entrada.');
-        studioAudioEngine.attachInputStream(stream,cfg.channelMode);
-        if(keepVideo)previous?.getAudioTracks().forEach(t=>t.stop());
-        streamRef.current=stream;appliedSettings.current={...cfg};pending=null;
+        }));
+        if (stale(acquired)) return null;
+        const stream =
+          keepVideo && existingVideo ? new MediaStream([existingVideo, ...acquired.getAudioTracks()]) : acquired;
+        rememberStreamDevice(stream, cfg.audioInputDeviceId);
+        await probeInputChannels(stream, studioAudioEngine.ensureContext());
+        if (stale(acquired)) return null;
+        if (keepVideo && existingVideo?.readyState !== 'live')
+          throw Error('La cámara se desconectó durante el cambio de entrada.');
+        studioAudioEngine.attachInputStream(stream, cfg.channelMode);
+        if (keepVideo) previous?.getAudioTracks().forEach((t) => t.stop());
+        const vTrack = stream.getVideoTracks()[0];
+        if (vTrack) {
+          vTrack.onended = () => {
+            if (streamRef.current === stream) {
+              setPermissionError('La cámara se desconectó. Reconéctala o selecciona otra cámara en Dispositivos.');
+            }
+          };
+        }
+        streamRef.current = stream;
+        appliedSettings.current = { ...cfg };
+        pending = null;
         setLiveStream(stream);
-        if(cfg.audioOutputDeviceId && !(await studioAudioEngine.setAudioOutputDevice(cfg.audioOutputDeviceId)))setPermissionError("La salida guardada no está disponible; revisa Dispositivos.");
+        if (cfg.audioOutputDeviceId && !(await studioAudioEngine.setAudioOutputDevice(cfg.audioOutputDeviceId)))
+          setPermissionError('La salida guardada no está disponible; revisa Dispositivos.');
         await refreshDevices();
-        if(request!==generation.current)return null;
+        if (request !== generation.current) return null;
         setIsRequesting(false);
         return stream;
       } catch (err) {
-        pending?.getTracks().forEach(t=>t.stop());pending=null;
-        if(request!==generation.current)return null;
-        // Fallback if specific deviceId rejected ideal sampleRate/channelCount or was disconnected
+        pending?.getTracks().forEach((t) => t.stop());
+        pending = null;
+        if (request !== generation.current) return null;
+        // Fallback if specific deviceId rejected ideal constraints or was disconnected
         if (!keepVideo && err instanceof DOMException && err.name === 'OverconstrainedError') {
           try {
-            const fallbackStream = pending=await navigator.mediaDevices.getUserMedia({
+            const fallbackStream = (pending = await navigator.mediaDevices.getUserMedia({
               video: cfg.videoDeviceId ? { deviceId: { ideal: cfg.videoDeviceId } } : true,
-              audio: {
-                ...(cfg.audioInputDeviceId ? { deviceId: { ideal: cfg.audioInputDeviceId } } : {}),
-                echoCancellation: cfg.musicMode ? false : cfg.echoCancellation,
-                noiseSuppression: cfg.musicMode ? false : cfg.noiseSuppression,
-                autoGainControl: cfg.musicMode ? false : cfg.autoGainControl,
-              },
-            });
-            if(stale(fallbackStream))return null;
-        rememberStreamDevice(fallbackStream,'');
-            await probeInputChannels(fallbackStream,studioAudioEngine.ensureContext());
-        if(stale(fallbackStream))return null;
-            streamRef.current = fallbackStream;appliedSettings.current={...cfg};pending=null;
+              audio: nativeOwnsAudio
+                ? false
+                : {
+                    ...(cfg.audioInputDeviceId ? { deviceId: { ideal: cfg.audioInputDeviceId } } : {}),
+                    echoCancellation: cfg.musicMode ? false : cfg.echoCancellation,
+                    noiseSuppression: cfg.musicMode ? false : cfg.noiseSuppression,
+                    autoGainControl: cfg.musicMode ? false : cfg.autoGainControl,
+                  },
+            }));
+            if (stale(fallbackStream)) return null;
+            if (!nativeOwnsAudio) {
+              rememberStreamDevice(fallbackStream, '');
+              await probeInputChannels(fallbackStream, studioAudioEngine.ensureContext());
+              if (stale(fallbackStream)) return null;
+              studioAudioEngine.attachInputStream(fallbackStream, cfg.channelMode);
+              if (cfg.audioOutputDeviceId && !(await studioAudioEngine.setAudioOutputDevice(cfg.audioOutputDeviceId)))
+                setPermissionError('La salida guardada no está disponible; revisa Dispositivos.');
+            }
+            streamRef.current = fallbackStream;
+            appliedSettings.current = { ...cfg };
+            pending = null;
             setLiveStream(fallbackStream);
-            studioAudioEngine.attachInputStream(fallbackStream, cfg.channelMode);
-            if(cfg.audioOutputDeviceId && !(await studioAudioEngine.setAudioOutputDevice(cfg.audioOutputDeviceId)))setPermissionError("La salida guardada no está disponible; revisa Dispositivos.");
             await refreshDevices();
-            if(request!==generation.current)return null;
+            if (request !== generation.current) return null;
             setIsRequesting(false);
             return fallbackStream;
           } catch (fallbackErr) {
-            pending?.getTracks().forEach(t=>t.stop());pending=null;
-            if(request===generation.current)setPermissionError(mapMediaErrorToSpanish(fallbackErr));
+            pending?.getTracks().forEach((t) => t.stop());
+            pending = null;
+            if (request === generation.current) setPermissionError(mapMediaErrorToSpanish(fallbackErr));
           }
         } else {
           setPermissionError(mapMediaErrorToSpanish(err));
         }
-        if(request===generation.current)setIsRequesting(false);
+        if (request === generation.current) setIsRequesting(false);
         return null;
       }
     },
@@ -208,6 +294,7 @@ export function useMediaHardware() {
     isRequesting,
     supportsOutputRouting: studioAudioEngine.supportsSetSinkId(),
     startLiveStream,
+    adoptVideoStream,
     stopCurrentStream,
     refreshDevices,
     updateSettings,

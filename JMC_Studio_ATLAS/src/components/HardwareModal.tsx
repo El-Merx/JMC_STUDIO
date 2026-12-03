@@ -36,6 +36,8 @@ interface HardwareModalProps {
   permissionError: string | null;
   hasLiveStream: boolean;
   inputClipping: boolean;
+  recordingActive?: boolean;
+  onBeforeDriverSwitch?: () => void;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<HardwareSettings>) => void;
   onRequestPermissions: () => void;
@@ -54,6 +56,8 @@ export function HardwareModal({
   permissionError,
   hasLiveStream,
   inputClipping,
+  recordingActive = false,
+  onBeforeDriverSwitch,
   onClose,
   onUpdateSettings,
   onRequestPermissions,
@@ -538,7 +542,12 @@ export function HardwareModal({
               </div>
             )}
           </div>
-          <NativeSignalDevicesPanel settings={settings} onUpdateSettings={onUpdateSettings} />
+          <NativeSignalDevicesPanel
+            settings={settings}
+            recordingActive={recordingActive}
+            onBeforeDriverSwitch={onBeforeDriverSwitch}
+            onUpdateSettings={onUpdateSettings}
+          />
           </>}
           {activeTab === 'midi' && <MidiLivePanel />}
           {activeTab === 'trace' && <SignalTracePanel />}

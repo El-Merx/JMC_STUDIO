@@ -222,19 +222,49 @@ export function ChannelInsertRack({
   );
   const vstiSlot = mix.vstiInstrument ?? foundVsti?.vst ?? null;
 
+  async function handleOpenVstiGui(vsti: VstPluginSlot) {
+    setGuiBusyId(vsti.instanceId);
+    setErr('');
+    setNotice('');
+    try {
+      const res = await openVst3NativeGui(vsti.instanceId);
+      setNotice(
+        res.focused
+          ? `Editor enfocado (${vsti.pluginName})`
+          : `Editor abierto (${vsti.pluginName}${res.hwnd ? ` · ${res.hwnd}` : ''})`
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'No se pudo abrir la interfaz nativa VSTi.';
+      setErr(msg);
+    } finally {
+      setGuiBusyId(null);
+    }
+  }
+
   return (
     <div
       className="jmc-channel-inserts rounded bg-[#101319] border border-[#303742] p-1"
       aria-label={`Insertos de ${scopeLabel}`}
     >
-      {isInstrumentTrack && (
-        <div className="mb-1 pb-1 border-b border-[#303742]">
+      {(isInstrumentTrack || Boolean(vstiSlot)) && (
+        <div className="mb-1 pb-1 border-b border-[#303742] flex items-center gap-0.5">
           <button
             type="button"
             disabled={locked || busy}
-            onClick={() => onFocusBrowser?.(scopeKey, 'Instrumento VSTi')}
-            title={vstiSlot ? `Instrumento VSTi: ${vstiSlot.pluginName} · Clic para cambiar` : 'Asignar instrumento virtual VSTi'}
-            className={`w-full px-1 py-0.5 rounded text-[9px] font-semibold truncate border text-left flex items-center justify-between gap-1 ${
+            data-testid={`channel-vsti-slot-${scopeKey}`}
+            onClick={() => {
+              if (!vstiSlot) onFocusBrowser?.(scopeKey, 'Instrumento VSTi');
+            }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (vstiSlot) void handleOpenVstiGui(vstiSlot);
+            }}
+            title={
+              vstiSlot
+                ? `Instrumento VSTi: ${vstiSlot.pluginName} · Doble clic: abrir editor original`
+                : 'Asignar instrumento virtual VSTi'
+            }
+            className={`flex-1 min-w-0 px-1 py-0.5 rounded text-[9px] font-semibold truncate border text-left flex items-center justify-between gap-1 ${
               vstiSlot
                 ? 'bg-[#2A203E] border-[#AB91E8]/70 text-[#EDF1F7]'
                 : 'bg-[#161A21] border-dashed border-[#AB91E8]/50 text-[#AB91E8]'
@@ -242,6 +272,21 @@ export function ChannelInsertRack({
           >
             <span className="truncate">{vstiSlot ? `🎹 ${vstiSlot.pluginName}` : '+ VSTi'}</span>
           </button>
+          {vstiSlot && (
+            <button
+              type="button"
+              disabled={locked || guiBusyId === vstiSlot.instanceId}
+              aria-label={`Abrir editor nativo ${vstiSlot.pluginName}`}
+              title="Abrir/enfocar interfaz original del instrumento VSTi"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleOpenVstiGui(vstiSlot);
+              }}
+              className="px-1 py-0.5 rounded text-[8px] font-mono bg-[#242B35] hover:bg-[#AB91E8] hover:text-[#101319] text-[#AB91E8] border border-[#303742] shrink-0"
+            >
+              {guiBusyId === vstiSlot.instanceId ? '…' : 'UI'}
+            </button>
+          )}
         </div>
       )}
 
@@ -294,7 +339,10 @@ export function ChannelInsertRack({
                   type="button"
                   disabled={locked}
                   onClick={() => onSelectInsert?.(scopeKey, it)}
-                  onDoubleClick={() => void handleOpenGui(it)}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    void handleOpenGui(it);
+                  }}
                   title={
                     it.kind === 'vst3'
                       ? `${label} (${isInst ? 'Instrumento VSTi' : 'Efecto VST3'}) · Clic: inspector · Doble clic: abrir editor original`

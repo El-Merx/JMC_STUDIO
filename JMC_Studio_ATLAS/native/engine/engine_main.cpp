@@ -740,6 +740,21 @@ int main(int argc, char** argv) {
         } else if (cmd == "set_metronome") {
             graph.setMetronome(jBool(msg, "enabled", false), static_cast<float>(jNum(msg, "gain", 0.35)));
             ack(true);
+        } else if (cmd == "set_metronome_grid") {
+            std::vector<AudioGraphEngine::MetroBeatEvent> beats;
+            const auto* beatsVal = jFind(msg, "beats");
+            if (beatsVal && beatsVal->type == JsonValue::Array) {
+                beats.reserve(beatsVal->arrVal.size());
+                for (const auto& bv : beatsVal->arrVal) {
+                    if (bv.type != JsonValue::Object) continue;
+                    AudioGraphEngine::MetroBeatEvent ev;
+                    ev.samplePos = static_cast<int64_t>(jNum(bv, "samplePos", 0));
+                    ev.downbeat = jBool(bv, "downbeat", false);
+                    beats.push_back(ev);
+                }
+            }
+            graph.setMetronomeGrid(std::move(beats));
+            ack(true);
         } else if (cmd == "set_master") {
             graph.setMaster(static_cast<float>(jNum(msg, "gain", 1.0)), jBool(msg, "muted", false));
             ack(true);
