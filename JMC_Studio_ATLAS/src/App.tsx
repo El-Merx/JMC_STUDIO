@@ -2,6 +2,7 @@ import {warmRecorder} from './utils/recorderPreflight';
 import versionInfo from '../version.json';
 import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
 import { nativeMasterClock, syncVideoElementToMasterClock } from './audio/nativeMasterClock';
+import { unifiedEngineClient } from './audio/unifiedEngineClient';
 import {mapSequential,recordingAnchor,uiInterval} from "./utils/atlas";
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
@@ -353,6 +354,13 @@ export default function App() {
   const scheduledPlayTimersRef = useRef<number[]>([]);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const nativeRecordingSessionIdRef = useRef<string | null>(null);
+  const nativeVideoRecorderRef = useRef<MediaRecorder | null>(null);
+  const nativeVideoChunksRef = useRef<Blob[]>([]);
+  const nativeVideoStreamRef = useRef<MediaStream | null>(null);
+  const nativeVideoMimeRef = useRef<string>('video/webm');
+  const nativeVideoStartPerfRef = useRef<number>(0);
+  const nativeAudioStartPerfRef = useRef<number>(0);
+  const nativeVideoStopPromiseRef = useRef<Promise<Blob | null> | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordDownbeatAudioRef = useRef<number>(0);
   const pendingPcmBufferRef = useRef<AudioBuffer | null>(null);
@@ -808,6 +816,20 @@ export default function App() {
 
     void syncNativeMonitorChannels(nativeSlots);
 
+    if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+      for (const t of activeTracks) {
+        void unifiedEngineClient
+          .configureTrack({
+            trackId: t.id,
+            muted: Boolean(t.mix.muted),
+            solo: Boolean(t.mix.solo),
+            gain: faderToGain(t.mix.volume),
+            pan: t.mix.pan,
+          })
+          .catch(() => {});
+      }
+    }
+
     if (nativeDuplexActive) {
       // BUG-012: Native ASIO/WASAPI full-duplex owns monitoring; NEVER engage WebAudio ScriptProcessorNode
       studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
@@ -1166,6 +1188,98 @@ export default function App() {
     [handleAssignDspToTrack, handleAssignVstToTrack, handleCreateInstrumentTrackWithVsti]
   );
 
+  const getUnifiedSampleRate = useCallback(() => {
+    const tele = nativeMasterClock.getSnapshot();
+    return tele && tele.sampleRate > 0 ? tele.sampleRate : (hardware.settings.sampleRatePreferred ?? 48000);
+  }, [hardware.settings.sampleRatePreferred]);
+
+  /**
+   * ATLAS 4.1.1: Stage all active audio clips (recordings, imported WAV/MP3, video audio,
+   * stems, trimmed/moved clipRegions) and track mix controls into the native C++ unified engine.
+   * AudioBuffers are uploaded once and cached in WeakMap for instant subsequent Play/Seek.
+   */
+  const syncSessionToUnifiedEngine = useCallback(
+    async (tracksToSync: TrackState[], excludeTrackId: number | null) => {
+      const sr = getUnifiedSampleRate();
+      const candidates = tracksToSync.filter((t) => t.id !== excludeTrackId);
+
+      // Sync tempo, metronome, and loop range to native C++ master clock
+      const bpm = metronomeRef.current.bpm || 120;
+      const sigNum = Number(String(metronomeRef.current.timeSignature || '4/4').split('/')[0]) || 4;
+      await unifiedEngineClient.setTempo(bpm, sigNum, 4).catch(() => {});
+      await unifiedEngineClient
+        .setMetronome(Boolean(metronomeRef.current.enabled), Math.max(0.05, Math.min(1, metronomeRef.current.volume ?? 0.35)))
+        .catch(() => {});
+      const dur = totalDurationRef.current;
+      const lr = loopRangeRef.current;
+      const loopOn = Boolean(loopEnabledRef.current || lr.enabled);
+      const loopStartSec = lr.enabled && lr.endSec > lr.startSec + 0.2 ? Math.max(0, lr.startSec) : 0;
+      const loopEndSec = lr.enabled && lr.endSec > lr.startSec + 0.2 ? Math.min(dur, lr.endSec) : dur;
+      await unifiedEngineClient
+        .setLoop(loopOn && loopEndSec > loopStartSec + 0.1, Math.round(loopStartSec * sr), Math.round(loopEndSec * sr))
+        .catch(() => {});
+
+      await Promise.all(
+        candidates.map(async (t) => {
+          const isInst = Boolean(t.mix.vstiInstrument);
+          const gain = faderToGain(t.mix.volume);
+          // Partial configure_track: NEVER touches monitorEnabled, recArmed, or hardware chL/chR!
+          await unifiedEngineClient
+            .configureTrack({
+              trackId: t.id,
+              kind: isInst ? 'instrument' : 'audio',
+              muted: Boolean(t.mix.muted),
+              solo: Boolean(t.mix.solo),
+              gain,
+              pan: t.mix.pan,
+            })
+            .catch(() => {});
+
+          if (!isInst && t.audioBuffer) {
+            const clipKey = `t${t.id}-${t.recordedAtMs ?? 0}-${t.audioBuffer.length}-${Math.round(t.audioBuffer.sampleRate)}`;
+            const wavPath = await unifiedEngineClient.ensureAudioBufferStaged(clipKey, t.audioBuffer);
+            const baseStartSec = (t.startSec ?? 0) + (t.mix.syncOffsetMs || 0) / 1000;
+            const regions = t.clipRegions && t.clipRegions.length > 0 ? t.clipRegions : null;
+            if (regions) {
+              for (let ri = 0; ri < regions.length; ri++) {
+                const reg = regions[ri];
+                const regStart = Math.max(0, baseStartSec + regionStart(reg));
+                const trimSec = Math.max(0, (t.trimStartSec ?? 0) + reg.start);
+                const lenSec = Math.max(0.01, reg.end - reg.start);
+                await unifiedEngineClient.loadAudioClip({
+                  trackId: t.id,
+                  clipId: `${clipKey}-r${ri}`,
+                  wavPath,
+                  startSample: Math.round(regStart * sr),
+                  trimStartSample: Math.round(trimSec * sr),
+                  lengthSamples: Math.round(lenSec * sr),
+                  gain: 1.0,
+                  clearExisting: ri === 0,
+                });
+              }
+            } else {
+              const startSec = Math.max(0, baseStartSec);
+              const trimSec = Math.max(0, (t.trimStartSec ?? 0) + (baseStartSec < 0 ? -baseStartSec : 0));
+              await unifiedEngineClient.loadAudioClip({
+                trackId: t.id,
+                clipId: clipKey,
+                wavPath,
+                startSample: Math.round(startSec * sr),
+                trimStartSample: Math.round(trimSec * sr),
+                lengthSamples: 0,
+                gain: 1.0,
+                clearExisting: true,
+              });
+            }
+          } else if (!isInst) {
+            await unifiedEngineClient.clearAudioClips(t.id).catch(() => {});
+          }
+        })
+      );
+    },
+    [getUnifiedSampleRate]
+  );
+
   const scheduleAllTrackAudio = useCallback(
     (
       fromTimeSec: number,
@@ -1174,6 +1288,7 @@ export default function App() {
     ) => {
       const candidates = activeTracksRef.current.filter((t) => t.id !== excludeTrackId);
       // Fire realtime blockwise VSTi MIDI clip playback immediately (zero offline prerender wait!)
+      // In ATLAS 4.1.1 unified mode, server/signal-live-engine pushes notes & controls directly to C++ set_clip_midi.
       void midiLiveService.startRealtimeMidiPlayback(candidates, fromTimeSec).then((res) => {
         const hasOtherAudio = candidates.some((t) => Boolean(t.audioBuffer || t.videoUrl));
         if (res.failedTracks.length > 0) {
@@ -1186,6 +1301,11 @@ export default function App() {
           setBannerNotice(`Transporte MIDI activo · Asigna un instrumento VSTi en Mezcla para escuchar: ${preview}${extra}.`);
         }
       });
+
+      // When native C++ unified engine owns the audio device, NEVER run parallel WebAudio track buffers!
+      if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+        return;
+      }
 
       const audioOnlySignalTracks = candidates.filter((t) => Boolean(t.audioBuffer) && (t.mix.vstInserts?.length || t.mix.dspChain?.length));
       const signalGraphTrackIds = new Set<number>();
@@ -1237,7 +1357,7 @@ export default function App() {
         if (!el) return;
         if(hasMovedClips(track))return; // moved segments use the shared timeline clock below
 
-        if (!track.audioBuffer) {
+        if (!track.audioBuffer && !studioAudioEngine.isNativeUnifiedEngineActive()) {
           studioAudioEngine.attachVideoElement(track.id, el);
           const audible = computeEffectiveAudible(idx, current);
           studioAudioEngine.updateTrackMix(track.id, track.mix, audible);
@@ -1274,6 +1394,11 @@ export default function App() {
     studioAudioEngine.stopMetronome();
     studioAudioEngine.stopAllTrackBuffers();
     studioAudioEngine.cancelPcmCapture();
+    if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+      void unifiedEngineClient.transportStop().catch(() => {});
+      void unifiedEngineClient.transportSeek(0).catch(() => {});
+      midiLiveService.stopRealtimeMidiPlayback();
+    }
     setMetroBeat(0);
     setCountInState(EMPTY_COUNT_IN);
 
@@ -1283,6 +1408,13 @@ export default function App() {
       }
       try {
         mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    if (nativeVideoRecorderRef.current && nativeVideoRecorderRef.current.state !== 'inactive') {
+      try {
+        nativeVideoRecorderRef.current.stop();
       } catch {
         // Ignore
       }
@@ -1309,7 +1441,7 @@ export default function App() {
     setForceLiveTrackId(null);
   }, [clearScheduledTimers, pauseAllVideos]);
 
-  // Playback progress loop driven by the exact AudioContext master clock (supports Loop A–B & 40ms video drift correction)
+  // Playback progress loop driven by the active Master Clock (native C++ sample clock when unified, AudioContext in WebAudio mode)
   const startPlaybackLoop = useCallback(
     (fromSec: number, anchorAudioTime: number) => {
       playbackStartAudioRef.current = anchorAudioTime;
@@ -1319,10 +1451,14 @@ export default function App() {
 
       const tick = () => {
         if (statusRef.current !== 'playing') return;
-        const elapsed =
-          playbackBaseOffsetRef.current +
-          Math.max(0, studioAudioEngine.getAudioCurrentTime() - playbackStartAudioRef.current);
-        const visualElapsed=playbackBaseOffsetRef.current+Math.max(0,studioAudioEngine.getAudibleAudioTime()-playbackStartAudioRef.current);
+        const nativeActive = studioAudioEngine.isNativeUnifiedEngineActive();
+        const elapsed = nativeActive
+          ? nativeMasterClock.getInterpolatedProjectTimeSec()
+          : playbackBaseOffsetRef.current +
+            Math.max(0, studioAudioEngine.getAudioCurrentTime() - playbackStartAudioRef.current);
+        const visualElapsed = nativeActive
+          ? elapsed
+          : playbackBaseOffsetRef.current + Math.max(0, studioAudioEngine.getAudibleAudioTime() - playbackStartAudioRef.current);
         const dur = totalDurationRef.current;
         const lr = loopRangeRef.current;
         const activeLoopEnd =
@@ -1332,6 +1468,14 @@ export default function App() {
 
         if (activeLoopEnd > 0 && (loopEnabledRef.current||lr.enabled?elapsed:visualElapsed) >= activeLoopEnd) {
           if (loopEnabledRef.current || lr.enabled) {
+            if (nativeActive) {
+              // C++ engine wraps loop natively; re-cue videos on wrap
+              cueVideosForPlayback(activeLoopStart, null);
+              lastDriftFixMsRef.current.clear();
+              setCurrentTimeSec(activeLoopStart);
+              playbackRafRef.current = requestAnimationFrame(tick);
+              return;
+            }
             clearScheduledTimers();
             studioAudioEngine.stopAllTrackBuffers();
             studioAudioEngine.stopMetronome();
@@ -1369,7 +1513,7 @@ export default function App() {
           lastVisual=nowPerfMs;
           activeTracksRef.current.forEach(track=>{
             const el=videoElementsRef.current.get(track.id);
-            if(hasMovedClips(track)){if(!audioOnlyPreviewRef.current&&studioAudioEngine.getAudibleAudioTime()>=playbackStartAudioRef.current)syncMovedVideo(track,visualElapsed);return;}if(!el||el.paused||el.seeking||el.readyState<2||!track.audioBuffer)return;
+            if(hasMovedClips(track)){if(!audioOnlyPreviewRef.current&&(nativeActive||studioAudioEngine.getAudibleAudioTime()>=playbackStartAudioRef.current))syncMovedVideo(track,visualElapsed);return;}if(!el||el.paused||el.seeking||el.readyState<2||!track.audioBuffer)return;
             const plan=visualPlan(visualElapsed,track);const target=plan.shouldPlay&&plan.delayBeforePlaySec===0?Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec):null;
             const drift=target===null?0:target-el.currentTime;
             try{
@@ -1407,6 +1551,19 @@ export default function App() {
       setCurrentTimeSec(clamped);
       playbackBaseOffsetRef.current = clamped;
 
+      if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+        const sr = getUnifiedSampleRate();
+        void unifiedEngineClient.transportSeek(Math.round(clamped * sr)).catch(() => {});
+        cueVideosForPlayback(clamped, null);
+        if (statusRef.current === 'playing') {
+          launchTrackVisuals(clamped, studioAudioEngine.getAudioCurrentTime(), null);
+        } else if (statusRef.current === 'stopped' && clamped > 0.01) {
+          setStatus('paused');
+          statusRef.current = 'paused';
+        }
+        return;
+      }
+
       if (statusRef.current === 'playing') {
         clearScheduledTimers();
         studioAudioEngine.stopAllTrackBuffers();
@@ -1438,6 +1595,7 @@ export default function App() {
     [
       clearScheduledTimers,
       cueVideosForPlayback,
+      getUnifiedSampleRate,
       hasAnyTakes,
       launchTrackVisuals,
       pauseAllVideos,
@@ -1484,6 +1642,10 @@ export default function App() {
       clearScheduledTimers();
       studioAudioEngine.stopAllTrackBuffers();
       studioAudioEngine.stopMetronome();
+      if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+        void unifiedEngineClient.transportStop().catch(() => {});
+        midiLiveService.stopRealtimeMidiPlayback();
+      }
       setMetroBeat(0);
       pauseAllVideos();
       playbackBaseOffsetRef.current = currentTimeSec;
@@ -1500,6 +1662,29 @@ export default function App() {
         : 0;
     if (loopRange.enabled && (startFrom < loopRange.startSec || startFrom >= loopRange.endSec - 0.05)) {
       startFrom = loopRange.startSec;
+    }
+
+    // ATLAS 4.1.1: Native Unified C++ Engine playback path (SINGLE audio engine, ZERO WebAudio output!)
+    if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+      clearScheduledTimers();
+      studioAudioEngine.stopAllTrackBuffers();
+      studioAudioEngine.stopMetronome();
+      cueVideosForPlayback(startFrom, null);
+      try {
+        await syncSessionToUnifiedEngine(activeTracksRef.current, null);
+        const sr = getUnifiedSampleRate();
+        // Push MIDI clips to C++ engine via signal-live-engine (no_vsti_stream fixed!)
+        scheduleAllTrackAudio(startFrom, 0, null);
+        await unifiedEngineClient.transportSeek(Math.round(startFrom * sr));
+        await unifiedEngineClient.transportPlay();
+        statusRef.current = 'playing';
+        setStatus('playing');
+        launchTrackVisuals(startFrom, studioAudioEngine.getAudioCurrentTime(), null);
+        startPlaybackLoop(startFrom, studioAudioEngine.getAudioCurrentTime());
+      } catch (err) {
+        setBannerNotice(`Error iniciando reproducción nativa: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
     }
 
     await studioAudioEngine.ensureContextAsync();
@@ -1530,12 +1715,14 @@ export default function App() {
     clearScheduledTimers,
     cueVideosForPlayback,
     currentTimeSec,
+    getUnifiedSampleRate,
     hasAnyTakes,
     launchTrackVisuals,
     pauseAllVideos,
     scheduleAllTrackAudio,
     startPlaybackLoop,
     status,
+    syncSessionToUnifiedEngine,
     totalDurationSec,
     loopRange,
     syncMetronomeToGuide,hardware.settings.audioOutputDeviceId,
@@ -1565,12 +1752,35 @@ export default function App() {
       return;
     }
 
-    // Native SIGNAL CORE (ASIO / WASAPI / Multichannel) stop & per-channel WAV commit
+    // Native SIGNAL CORE (ASIO / WASAPI / Multichannel) coordinated audiovisual stop & commit
     if (nativeRecordingSessionIdRef.current) {
       const sessionId = nativeRecordingSessionIdRef.current;
       nativeRecordingSessionIdRef.current = null;
+      if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+        void unifiedEngineClient.transportStop().catch(() => {});
+        midiLiveService.stopRealtimeMidiPlayback();
+      }
       try {
-        const stopped = await stopNativeRecording(sessionId);
+        // Coordinated stop: stop video MediaRecorder and native C++ PCM capture simultaneously
+        const vidRec = nativeVideoRecorderRef.current;
+        const vidStopPromise = nativeVideoStopPromiseRef.current;
+        nativeVideoRecorderRef.current = null;
+        nativeVideoStopPromiseRef.current = null;
+        if (vidRec && vidRec.state !== 'inactive') {
+          try { vidRec.stop(); } catch { /* ignore */ }
+        }
+
+        const [stopped, capturedVideoBlob] = await Promise.all([
+          stopNativeRecording(sessionId),
+          vidStopPromise ? vidStopPromise.catch(() => null) : Promise.resolve(null),
+        ]);
+
+        // Release any dedicated video-only stream opened solely for this ASIO/WASAPI take
+        if (nativeVideoStreamRef.current && nativeVideoStreamRef.current !== hardware.liveStream) {
+          nativeVideoStreamRef.current.getTracks().forEach((tr) => tr.stop());
+        }
+        nativeVideoStreamRef.current = null;
+
         const channels = stopped.result?.files ?? [];
         const recordedAt = Date.now();
         const startOffsetSec = recordFromRef.current;
@@ -1597,6 +1807,12 @@ export default function App() {
         }
 
         const latencyCompSec = Math.max(0, (hardware.settings.recordingLatencyCompMs ?? 0) / 1000);
+        const avDeltaSec =
+          nativeVideoStartPerfRef.current > 0 && nativeAudioStartPerfRef.current > 0
+            ? Math.max(0, Math.min(2, (nativeAudioStartPerfRef.current - nativeVideoStartPerfRef.current) / 1000))
+            : 0;
+        const hasValidVideo = Boolean(capturedVideoBlob && capturedVideoBlob.size > 256);
+        const realVideoUrl = hasValidVideo && capturedVideoBlob ? URL.createObjectURL(capturedVideoBlob) : null;
         const targetTrackId = recordingTrackIdRef.current;
 
         if (decodedEntries.length > 0) {
@@ -1607,28 +1823,32 @@ export default function App() {
             let assignedToTarget = false;
 
             for (const entry of decodedEntries) {
-              const url = URL.createObjectURL(entry.blob);
               const trimOffset = Math.min(latencyCompSec, Math.max(0, entry.durationSec - 0.05));
-              // Non-destructive rule: if a single armed target track is empty, populate it;
-              // NEVER destructively overwrite an unrelated track just because it shares leftChannel!
+              // Non-destructive rule: assign primary channel to the armed camera slot (even on re-record of that slot)
               const targetIdx =
                 !assignedToTarget && targetTrackId != null
-                  ? next.findIndex((t) => t.id === targetTrackId && !t.blob && !t.audioBuffer)
+                  ? next.findIndex((t) => t.id === targetTrackId)
                   : -1;
 
               if (targetIdx >= 0) {
                 assignedToTarget = true;
                 const prevTrack = next[targetIdx];
+                if (realVideoUrl && prevTrack.videoUrl) {
+                  try { URL.revokeObjectURL(prevTrack.videoUrl); } catch { /* ignore */ }
+                }
                 next[targetIdx] = {
                   ...prevTrack,
-                  blob: entry.blob,
-                  videoUrl: prevTrack.videoUrl || url,
+                  // NEVER put a WAV blob URL into videoUrl! Only real WebM video goes into videoUrl.
+                  blob: hasValidVideo && capturedVideoBlob ? capturedVideoBlob : entry.blob,
+                  videoUrl: realVideoUrl ?? null,
+                  audioOnly: !hasValidVideo,
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
-                  trimStartSec: trimOffset,
+                  trimStartSec: hasValidVideo ? Math.max(0, avDeltaSec + trimOffset) : trimOffset,
                   startSec: startOffsetSec,
                   recordedAtMs: recordedAt,
                   source: 'recorded',
+                  clipRegions: undefined,
                   inputRoute: prevTrack.inputRoute ?? {
                     deviceId: hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native',
                     leftChannel: entry.channel,
@@ -1637,6 +1857,7 @@ export default function App() {
                   },
                 };
               } else {
+                const wavUrl = URL.createObjectURL(entry.blob);
                 maxId += 1;
                 const takeNum = next.filter((t) => t.source === 'recorded').length + 1;
                 next.push({
@@ -1647,7 +1868,7 @@ export default function App() {
                   fitMode: 'cover',
                   zoom: 1,
                   blob: entry.blob,
-                  videoUrl: url,
+                  videoUrl: wavUrl,
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
                   trimStartSec: trimOffset,
@@ -1668,9 +1889,12 @@ export default function App() {
             return next;
           });
           setBannerNotice(
-            `Captura nativa finalizada (${decodedEntries.length} canal(es) · ${decodedEntries[0].durationSec.toFixed(2)} s · comp ${(latencyCompSec * 1000).toFixed(1)} ms).`
+            hasValidVideo
+              ? `Toma audiovisual nativa completada (${decodedEntries.length} canal(es) PCM + video WebM · ${decodedEntries[0].durationSec.toFixed(2)} s · ΔAV ${(avDeltaSec * 1000).toFixed(0)} ms).`
+              : `Captura nativa de audio finalizada sin video (${decodedEntries.length} canal(es) · ${decodedEntries[0].durationSec.toFixed(2)} s · comp ${(latencyCompSec * 1000).toFixed(1)} ms).`
           );
         } else {
+          if (realVideoUrl) URL.revokeObjectURL(realVideoUrl);
           setBannerNotice('Captura nativa detenida sin muestras grabadas.');
         }
       } catch (e) {
@@ -1989,7 +2213,9 @@ export default function App() {
         setArmedTrackId(targetId);
       }
 
-      // Native SIGNAL CORE (ASIO / WASAPI Shared / WASAPI Exclusive / QA Synthetic) multichannel capture path
+      // ATLAS 4.1.1: Native SIGNAL CORE (ASIO / WASAPI Shared / WASAPI Exclusive) Audiovisual Recording Coordinator
+      // Camera capture is independent of the audio driver (video-only getUserMedia, NEVER opens browser mic!)
+      // and synchronized to the single C++ master clock.
       const nativeBackend = hardware.settings.audioDriverBackend;
       if (nativeBackend && nativeBackend !== 'webaudio') {
         recordingTrackIdRef.current = targetId;
@@ -2014,10 +2240,73 @@ export default function App() {
         const bufferFrames = hardware.settings.bufferSizeSamples ?? 128;
         const format = hardware.settings.nativeFormat ?? 'float32';
 
+        // Stage 1-3: Prepare independent video-only camera stream (NEVER opens browser microphone -> zero ASIO conflict!)
+        let videoStream: MediaStream | null = null;
+        let videoRecorder: MediaRecorder | null = null;
+        let videoReady = false;
+        let cameraNotice = '';
+        try {
+          const existingVideoTracks = hardware.liveStream?.getVideoTracks().filter((tr) => tr.readyState === 'live') ?? [];
+          if (existingVideoTracks.length > 0) {
+            videoStream = new MediaStream(existingVideoTracks);
+          } else if (navigator.mediaDevices?.getUserMedia) {
+            const vidConstraints: MediaTrackConstraints = hardware.settings.videoDeviceId
+              ? { deviceId: { exact: hardware.settings.videoDeviceId } }
+              : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+            videoStream = await navigator.mediaDevices.getUserMedia({ video: vidConstraints, audio: false });
+          }
+          if (videoStream && videoStream.getVideoTracks().some((tr) => tr.readyState === 'live')) {
+            nativeVideoStreamRef.current = videoStream;
+            const { mimeType } = pickSupportedVideoMimeType('webm_vp8');
+            nativeVideoMimeRef.current = mimeType || 'video/webm';
+            const probeRec = (() => {
+              try {
+                return new MediaRecorder(videoStream, { mimeType, videoBitsPerSecond: 3_500_000 });
+              } catch {
+                return new MediaRecorder(videoStream);
+              }
+            })();
+            await warmRecorder(probeRec);
+            videoRecorder = (() => {
+              try {
+                return new MediaRecorder(videoStream, { mimeType, videoBitsPerSecond: 3_500_000 });
+              } catch {
+                return new MediaRecorder(videoStream);
+              }
+            })();
+            nativeVideoChunksRef.current = [];
+            videoRecorder.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) nativeVideoChunksRef.current.push(ev.data);
+            };
+            nativeVideoStopPromiseRef.current = new Promise<Blob | null>((resolve) => {
+              videoRecorder!.onstop = () => {
+                const chunks = nativeVideoChunksRef.current;
+                nativeVideoChunksRef.current = [];
+                if (!chunks.length) { resolve(null); return; }
+                resolve(new Blob(chunks, { type: videoRecorder!.mimeType || nativeVideoMimeRef.current || 'video/webm' }));
+              };
+              videoRecorder!.onerror = () => resolve(null);
+            });
+            nativeVideoRecorderRef.current = videoRecorder;
+            videoReady = true;
+          }
+        } catch (camErr) {
+          cameraNotice = ` (Cámara no disponible: ${camErr instanceof Error ? camErr.message : String(camErr)} · grabando solo audio PCM)`;
+          nativeVideoRecorderRef.current = null;
+          nativeVideoStopPromiseRef.current = null;
+        }
+
+        // Stage 4: Pre-stage backing tracks & MIDI clips into unified C++ engine for zero-latency overdubbing
+        if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+          await syncSessionToUnifiedEngine(activeTracksRef.current, targetId).catch(() => {});
+        }
+        cueVideosForPlayback(recordFromRef.current, targetId);
+        setForceLiveTrackId(targetId);
+
         statusRef.current = 'counting_in';
         setStatus('counting_in');
         setBannerNotice(
-          `Preparando captura nativa ${nativeBackend.toUpperCase()} (${armedChannels.length} canales @ ${sampleRate} Hz)…`
+          `Preparando captura ${videoReady ? 'audiovisual' : 'de audio'} nativa ${nativeBackend.toUpperCase()} (${armedChannels.length} ch @ ${sampleRate} Hz)${cameraNotice}…`
         );
 
         await studioAudioEngine
@@ -2025,7 +2314,7 @@ export default function App() {
             preRollLeadSec: 0.15,
             projectPositionSec: recordFromRef.current,
             beatGrid: referenceBeatGridRef.current,
-            continueMetronomeAfter: metronomeRef.current.enabled,
+            continueMetronomeAfter: metronomeRef.current.enabled && !studioAudioEngine.isNativeUnifiedEngineActive(),
             onVisualTick: (ci) => {
               setCountInState(ci);
               setMetroBeat(ci.currentBeat);
@@ -2044,6 +2333,14 @@ export default function App() {
                     | 'asio'
                     | 'synthetic';
                   const hwArmZeroBased = armedChannels.map((ch) => Math.max(0, Math.round(ch) - 1));
+                  nativeVideoStartPerfRef.current = 0;
+                  nativeAudioStartPerfRef.current = 0;
+
+                  // Stage 6: Start video MediaRecorder & native PCM recording in coordination
+                  if (videoRecorder && videoRecorder.state === 'inactive') {
+                    nativeVideoStartPerfRef.current = performance.now();
+                    try { videoRecorder.start(1000); } catch { /* audio capture continues */ }
+                  }
                   const res = await startNativeRecording({
                     backend: apiBackend,
                     device: hardware.settings.nativeAudioDeviceId || undefined,
@@ -2053,8 +2350,12 @@ export default function App() {
                     format,
                     realtime: true,
                   });
+                  nativeAudioStartPerfRef.current = performance.now();
                   if (statusRef.current !== 'counting_in') {
                     // User cancelled right as recording started: stop without overwriting prior takes
+                    if (videoRecorder && videoRecorder.state !== 'inactive') {
+                      try { videoRecorder.stop(); } catch { /* ignore */ }
+                    }
                     await stopNativeRecording(res.sessionId).catch(() => {});
                     return;
                   }
@@ -2065,11 +2366,16 @@ export default function App() {
                   setStatus('recording');
                   setCountInState(EMPTY_COUNT_IN);
                   setBannerNotice(
-                    `Grabando ${nativeBackend.toUpperCase()} · Canales [${armedChannels.join(', ')}] · ${sampleRate} Hz`
+                    `Grabando ${videoReady ? 'Audio + Video' : 'Audio'} (${nativeBackend.toUpperCase()}) · Canales [${armedChannels.join(', ')}] · ${sampleRate} Hz`
                   );
-                  scheduleAllTrackAudio(recordFromRef.current, actualStart, null);
-                  launchTrackVisuals(recordFromRef.current, actualStart, null);
-                  if (metronomeRef.current.enabled) {
+
+                  // Start overdub backing tracks + MIDI clips + visuals
+                  scheduleAllTrackAudio(recordFromRef.current, actualStart, targetId);
+                  if (studioAudioEngine.isNativeUnifiedEngineActive()) {
+                    const sr = getUnifiedSampleRate();
+                    await unifiedEngineClient.transportSeek(Math.round(recordFromRef.current * sr)).catch(() => {});
+                    await unifiedEngineClient.transportPlay().catch(() => {});
+                  } else if (metronomeRef.current.enabled) {
                     studioAudioEngine.startMetronome(
                       (beat) => setMetroBeat(beat),
                       0.02,
@@ -2078,14 +2384,36 @@ export default function App() {
                       referenceBeatGridRef.current
                     );
                   }
+                  launchTrackVisuals(recordFromRef.current, actualStart, targetId);
+
+                  // Auto-stop duration support (reference / fixed / 10-min safety guard)
+                  const existingOtherTakes = activeTracksRef.current.filter(
+                    (t) => t.id !== targetId && Boolean(t.videoUrl || t.audioBuffer) && t.durationSec > 0
+                  );
+                  let autoStopSec = 0;
+                  if (durationMode === 'reference' && existingOtherTakes.length > 0) {
+                    autoStopSec = trackEnd(masterGuide(existingOtherTakes) ?? existingOtherTakes.find((t) => t.audioOnly) ?? chooseTempoTrack(existingOtherTakes) ?? existingOtherTakes[0]) - recordFromRef.current;
+                  } else if (durationMode === 'fixed' && fixedDurationSec > 0) {
+                    autoStopSec = fixedDurationSec;
+                  }
+                  if (autoStopSec <= 0) autoStopSec = 600;
+                  recordMaxTimerRef.current = window.setTimeout(() => {
+                    void stopRecordingTake();
+                  }, Math.round(autoStopSec * 1000));
+
                   const recTick = () => {
                     if (statusRef.current !== 'recording') return;
-                    const elapsed = Math.max(0, studioAudioEngine.getAudioCurrentTime() - actualStart);
+                    const elapsed = studioAudioEngine.isNativeUnifiedEngineActive()
+                      ? Math.max(0, nativeMasterClock.getInterpolatedProjectTimeSec() - recordFromRef.current)
+                      : Math.max(0, studioAudioEngine.getAudioCurrentTime() - actualStart);
                     setCurrentTimeSec(recordFromRef.current + elapsed);
                     playbackRafRef.current = requestAnimationFrame(recTick);
                   };
                   playbackRafRef.current = requestAnimationFrame(recTick);
                 } catch (e) {
+                  if (videoRecorder && videoRecorder.state !== 'inactive') {
+                    try { videoRecorder.stop(); } catch { /* ignore */ }
+                  }
                   setBannerNotice(
                     `Fallo al abrir captura nativa (${nativeBackend.toUpperCase()}): ${
                       e instanceof Error ? e.message : String(e)
@@ -2097,6 +2425,9 @@ export default function App() {
             },
           })
           .catch((error) => {
+            if (videoRecorder && videoRecorder.state !== 'inactive') {
+              try { videoRecorder.stop(); } catch { /* ignore */ }
+            }
             setBannerNotice(`No se pudo iniciar el conteo: ${error instanceof Error ? error.message : String(error)}`);
             stopAll();
           });

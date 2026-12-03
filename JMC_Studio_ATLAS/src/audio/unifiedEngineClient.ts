@@ -18,6 +18,10 @@ export interface UnifiedVstDiag {
 export interface UnifiedTrackTelemetry {
   trackId: number;
   outputBusId: string;
+  preFxPeakL?: number;
+  preFxPeakR?: number;
+  postFxPeakL?: number;
+  postFxPeakR?: number;
   prePeakL: number;
   prePeakR: number;
   peakL: number;
@@ -25,6 +29,10 @@ export interface UnifiedTrackTelemetry {
   rms: number;
   latencySamples: number;
   pdcDelaySamples: number;
+  clipCount?: number;
+  insertCount?: number;
+  clipSamplesRead?: number;
+  midiEventsDelivered?: number;
   recArmed: boolean;
   monitorEnabled: boolean;
   muted: boolean;
@@ -95,6 +103,50 @@ async function postJson<T>(url: string, body: Record<string, unknown>): Promise<
   return (await res.json()) as T;
 }
 
+/**
+ * Encode an AudioBuffer to IEEE Float32 stereo/mono WAV in memory for zero-loss transfer
+ * to the native C++ unified engine (`wav_clip_loader.h` supports format 3, 32-bit float).
+ */
+export function encodeAudioBufferToFloat32Wav(buffer: AudioBuffer): ArrayBuffer {
+  const numCh = Math.min(2, Math.max(1, buffer.numberOfChannels));
+  const length = buffer.length;
+  const sampleRate = Math.round(buffer.sampleRate || 48000);
+  const dataBytes = length * numCh * 4;
+  const ab = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(ab);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 3, true); // IEEE Float
+  view.setUint16(22, numCh, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * numCh * 4, true);
+  view.setUint16(32, numCh * 4, true);
+  view.setUint16(34, 32, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  const out = new Float32Array(ab, 44, length * numCh);
+  const ch0 = buffer.getChannelData(0);
+  if (numCh === 1) {
+    out.set(ch0);
+  } else {
+    const ch1 = buffer.getChannelData(1);
+    for (let i = 0; i < length; i++) {
+      out[i * 2] = ch0[i];
+      out[i * 2 + 1] = ch1[i];
+    }
+  }
+  return ab;
+}
+
+const uploadedWavPathCache = new WeakMap<AudioBuffer, Promise<string>>();
+
 export const unifiedEngineClient = {
   async listDevices() {
     const res = await fetch('/api/audio/unified/devices', { headers: H });
@@ -122,14 +174,59 @@ export const unifiedEngineClient = {
   unloadPlugin(opts: { trackId: number; isInstrument: boolean; slot?: number }) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'unload_plugin', ...opts });
   },
+  setInsertBypass(opts: { trackId: number; slot?: number; bypassed: boolean }) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_insert_bypass', ...opts });
+  },
   openEditor(opts: { trackId: number; isInstrument: boolean; slot?: number; title?: string }) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'open_editor', ...opts });
   },
   closeEditor(opts: { trackId: number; isInstrument: boolean; slot?: number }) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'close_editor', ...opts });
   },
-  sendMidi(opts: { trackId: number; kind: 'noteOn' | 'noteOff' | 'cc' | 'pitchBend'; channel?: number; data1: number; value: number }) {
+  sendMidi(opts: { trackId: number; kind: 'noteOn' | 'noteOff' | 'cc' | 'pitchBend' | 'aftertouch'; channel?: number; data1: number; value: number }) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'send_midi', ...opts });
+  },
+  loadAudioClip(opts: {
+    trackId: number;
+    clipId: string;
+    wavPath: string;
+    startSample: number;
+    trimStartSample?: number;
+    lengthSamples?: number;
+    gain?: number;
+    clearExisting?: boolean;
+  }) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'load_audio_clip', ...opts });
+  },
+  clearAudioClips(trackId: number) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'clear_audio_clips', trackId });
+  },
+  setClipMidi(opts: {
+    trackId: number;
+    notes: Array<{ startSample: number; endSample: number; channel: number; pitch: number; velocity: number }>;
+    controls?: Array<{ samplePos: number; kind: string; channel: number; data1: number; value: number }>;
+  }) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_clip_midi', ...opts });
+  },
+  async ensureAudioBufferStaged(clipKey: string, audioBuffer: AudioBuffer): Promise<string> {
+    const cached = uploadedWavPathCache.get(audioBuffer);
+    if (cached) return cached;
+    const uploadPromise = (async () => {
+      const wavAb = encodeAudioBufferToFloat32Wav(audioBuffer);
+      const res = await fetch(`/api/audio/unified/clip-upload?clipKey=${encodeURIComponent(clipKey)}`, {
+        method: 'POST',
+        headers: { ...H, 'Content-Type': 'audio/wav' },
+        body: wavAb,
+      });
+      const data = (await res.json()) as { ok?: boolean; wavPath?: string; error?: string };
+      if (!res.ok || !data?.ok || !data.wavPath) {
+        uploadedWavPathCache.delete(audioBuffer);
+        throw new Error(data?.error || 'No se pudo transferir clip WAV al motor nativo.');
+      }
+      return data.wavPath;
+    })();
+    uploadedWavPathCache.set(audioBuffer, uploadPromise);
+    return uploadPromise;
   },
   transportPlay() {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'transport_play' });
@@ -142,5 +239,14 @@ export const unifiedEngineClient = {
   },
   setLoop(enabled: boolean, startSample: number, endSample: number) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_loop', enabled, startSample, endSample });
+  },
+  setTempo(tempo: number, sigNum = 4, sigDen = 4) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_tempo', tempo, sigNum, sigDen });
+  },
+  setMetronome(enabled: boolean, gain = 0.35) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_metronome', enabled, gain });
+  },
+  setMaster(gain: number, muted = false) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_master', gain, muted });
   },
 };

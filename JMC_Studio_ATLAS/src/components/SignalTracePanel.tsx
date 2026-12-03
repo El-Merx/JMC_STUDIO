@@ -272,34 +272,73 @@ export function SignalTracePanel() {
         </div>
       </div>
 
-      {/* ATLAS 4.0 Unified C++ Engine Telemetry (Honest Physical vs Synthetic) */}
-      <div className="px-2.5 py-2 rounded border border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-2 flex-wrap font-mono text-[11px]">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
-            unifiedRunning && unifiedTel?.isPhysical
-              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-              : unifiedRunning
-              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-              : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
-          }`}>
-            {unifiedRunning && unifiedTel?.isPhysical
-              ? `HARDWARE FÍSICO · ${(unifiedTel.effectiveBackend || 'ASIO').toUpperCase()}`
-              : unifiedRunning
-              ? `NO FÍSICO · ${(unifiedTel?.effectiveBackend || 'SYNTHETIC').toUpperCase()}`
-              : 'MOTOR UNIFICADO C++ EN ESPERA'}
-          </span>
+      {/* ATLAS 4.1.1 Unified C++ Engine Telemetry (Honest Physical vs Synthetic + Per-Track Signal Trace) */}
+      <div className="px-2.5 py-2 rounded border border-zinc-800 bg-zinc-900/90 space-y-1.5 font-mono text-[11px]">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
+              unifiedRunning && unifiedTel?.isPhysical
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                : unifiedRunning
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+            }`}>
+              {unifiedRunning && unifiedTel?.isPhysical
+                ? `HARDWARE FÍSICO · ${(unifiedTel.effectiveBackend || 'ASIO').toUpperCase()}`
+                : unifiedRunning
+                ? `NO FÍSICO · ${(unifiedTel?.effectiveBackend || 'SYNTHETIC').toUpperCase()}`
+                : 'MOTOR UNIFICADO C++ EN ESPERA'}
+            </span>
+            {unifiedRunning && unifiedTel && (
+              <span className="text-zinc-300">
+                {unifiedTel.driverName || unifiedTel.effectiveBackend} · {unifiedTel.sampleRate} Hz / {unifiedTel.blockSize} smp
+                · {unifiedTel.playing ? 'PLAY' : 'STOP'}{unifiedTel.recording ? '+REC' : ''}
+                · Master:{dbLabel(Math.max(unifiedTel.masterPeakL, unifiedTel.masterPeakR))}
+                · CB:{unifiedTel.callbacksProcessed}
+              </span>
+            )}
+          </div>
           {unifiedRunning && unifiedTel && (
-            <span className="text-zinc-300">
-              {unifiedTel.driverName || unifiedTel.effectiveBackend} · {unifiedTel.sampleRate} Hz / {unifiedTel.blockSize} smp
-              · DevClk:{unifiedTel.deviceSamplePos} · ProjClk:{unifiedTel.projectSamplePos} · Ep:{unifiedTel.clockEpoch}
+            <span className="text-zinc-400">
+              p99:{unifiedTel.p99BlockMs.toFixed(2)}ms · XRuns:{unifiedTel.xruns} · Overruns:{unifiedTel.overruns}
+              · Pistas:{unifiedTel.tracks?.length ?? 0} · Buses:{unifiedTel.buses?.length ?? 0} · MIDI:{unifiedTel.midiPortsOpen}
             </span>
           )}
         </div>
-        {unifiedRunning && unifiedTel && (
-          <span className="text-zinc-400">
-            p99:{unifiedTel.p99BlockMs.toFixed(2)}ms · XRuns:{unifiedTel.xruns} · Overruns:{unifiedTel.overruns}
-            · Pistas:{unifiedTel.tracks?.length ?? 0} · Buses:{unifiedTel.buses?.length ?? 0} · MIDI:{unifiedTel.midiPortsOpen}
-          </span>
+        {unifiedRunning && unifiedTel && unifiedTel.tracks && unifiedTel.tracks.length > 0 && (
+          <div className="space-y-1 pt-1 border-t border-zinc-800/80 max-h-32 overflow-y-auto">
+            {unifiedTel.tracks.map((ut) => {
+              const preFx = Math.max(ut.preFxPeakL ?? ut.prePeakL, ut.preFxPeakR ?? ut.prePeakR);
+              const postFx = Math.max(ut.postFxPeakL ?? ut.prePeakL, ut.postFxPeakR ?? ut.prePeakR);
+              const postFader = Math.max(ut.peakL, ut.peakR);
+              const dropStage = ut.invalidInput
+                ? 'ENTRADA FÍSICA INVÁLIDA'
+                : ut.muted
+                ? 'MUTEADO'
+                : preFx > 0.0005 && postFx <= 0.0001 && (ut.insertCount ?? 0) > 0
+                ? 'SEÑAL PERDIDA EN FX INSERT'
+                : postFx > 0.0005 && postFader <= 0.0001
+                ? 'FADER/SOLO EN 0'
+                : unifiedTel.playing && (ut.clipCount ?? 0) > 0 && (ut.clipSamplesRead ?? 0) === 0
+                ? 'CLIP FUERA DE RANGO O SIN LEER'
+                : postFader > 0.0005
+                ? 'SEÑAL OK → MASTER'
+                : 'EN REPOSO';
+              return (
+                <div key={ut.trackId} className="flex items-center justify-between gap-2 text-[10px] text-zinc-300 flex-wrap">
+                  <span>
+                    Tr#{ut.trackId} · Mon:{ut.monitorEnabled ? 'ON' : 'OFF'} · Rec:{ut.recArmed ? 'ARM' : '-'} · Clips:{ut.clipCount ?? 0} ({ut.clipSamplesRead ?? 0} smp) · FX:{ut.insertCount ?? 0} · MIDI:{ut.midiEventsDelivered ?? 0}
+                  </span>
+                  <span className="text-zinc-400">
+                    PreFX:{dbLabel(preFx)} → PostFX:{dbLabel(postFx)} → Out:{dbLabel(postFader)}
+                  </span>
+                  <span className={postFader > 0.0005 ? 'text-emerald-400' : dropStage.includes('PERDIDA') || dropStage.includes('INVÁLIDA') ? 'text-red-400' : 'text-zinc-500'}>
+                    {dropStage}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
 
