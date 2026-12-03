@@ -102,6 +102,7 @@ test('rehearsal count-in is optional and keeps variable grid timing', () => {
   const ticks = planRehearsalCountIn('countdown_321', 2.1, 120, '4/4', grid);
   assert.deepEqual(ticks.map(tick => tick.beat), [3, 2, 1]);
   assert.deepEqual(ticks.map(tick => Number(tick.beforeStartSec.toFixed(2))), [1.6, 1.1, 0.6]);
+  assert.equal(planRehearsalCountIn('1_bar', 1.5, 120, '4/4', grid).length, 3);
   const twoBars = planRehearsalCountIn('2_bars', 3.9, 120, '4/4', grid);
   assert.equal(twoBars.length, 7);
   assert.deepEqual(twoBars.map(tick => Number(tick.beforeStartSec.toFixed(2))), [3.9, 3.4, 2.9, 2.4, 1.8, 1.2, 0.6]);
