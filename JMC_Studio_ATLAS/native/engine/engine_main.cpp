@@ -778,7 +778,13 @@ int main(int argc, char** argv) {
             bool preserveRaw = jBool(msg, "preserveRaw", false);
             std::string outDir = jStr(msg, "outDir", ".");
             std::string err;
-            bool ok = graph.startRecordingAt(targetPos, outDir, err, targetDevPos, preserveRaw);
+            const double vstiTrackId = jNum(msg, "vstiTrackId", -2);
+            if (!(vstiTrackId >= -2 && vstiTrackId <= INT32_MAX && std::floor(vstiTrackId) == vstiTrackId)) {
+                ack(false, "\"error\":\"Identificador VSTi invalido.\"");
+                continue;
+            }
+            bool ok = graph.startRecordingAt(targetPos, outDir, err, targetDevPos, preserveRaw,
+                                             static_cast<int32_t>(vstiTrackId));
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "stop_recording") {
             std::vector<RecordedMidiEvent> midiEvents;

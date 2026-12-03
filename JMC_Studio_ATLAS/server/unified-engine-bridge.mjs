@@ -236,6 +236,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN, ext
         cmd: 'start_recording_at',
         targetSamplePos,
         outDir,
+        ...(opts.vstiTrackId !== undefined ? { vstiTrackId: opts.vstiTrackId } : {}),
         ...(Number.isFinite(Number(opts?.targetDeviceSamplePos)) ? { targetDeviceSamplePos: Number(opts.targetDeviceSamplePos) } : {}),
         ...(typeof opts?.preserveRaw === 'boolean' ? { preserveRaw: opts.preserveRaw } : {}),
       }),

@@ -46,7 +46,7 @@ import {
 } from './utils/workspaceLayout';
 import type { ParsedNativeMidiFile } from './utils/midiNative';
 import { editGrid, importAudio, wavBlob } from './utils/reference';
-import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav } from './utils/signalCoreClient';
+import { startNativeRecording, stopNativeRecording, fetchNativeChannelWav, decodeNativeVstiTake, discardNativeRecording } from './utils/signalCoreClient';
 import {
   configureAudioDevice,
   getAudioDeviceStatus,
@@ -355,7 +355,7 @@ export default function App() {
   const playbackBaseOffsetRef = useRef<number>(0);
   const scheduledPlayTimersRef = useRef<number[]>([]);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const nativeRecordingSessionIdRef = useRef<string | null>(null);
+  const nativeRecordingSessionRef = useRef<{ id: string; captureVsti: boolean } | null>(null);
   const nativeVideoRecorderRef = useRef<MediaRecorder | null>(null);
   const nativeVideoChunksRef = useRef<Blob[]>([]);
   const nativeVideoStreamRef = useRef<MediaStream | null>(null);
@@ -1857,9 +1857,9 @@ export default function App() {
     }
 
     // Native SIGNAL CORE (ASIO / WASAPI / Multichannel) coordinated audiovisual stop & commit
-    if (nativeRecordingSessionIdRef.current) {
-      const sessionId = nativeRecordingSessionIdRef.current;
-      nativeRecordingSessionIdRef.current = null;
+    if (nativeRecordingSessionRef.current) {
+      const { id: sessionId, captureVsti } = nativeRecordingSessionRef.current;
+      nativeRecordingSessionRef.current = null;
       if (studioAudioEngine.isNativeUnifiedEngineActive()) {
         void unifiedEngineClient.transportStop().catch(() => {});
         midiLiveService.stopRealtimeMidiPlayback();
@@ -1898,7 +1898,9 @@ export default function App() {
         for (const ch of channels) {
           const wavAb = await fetchNativeChannelWav(sessionId, ch.channel);
           const wavBlobObj = new Blob([wavAb], { type: 'audio/wav' });
-          const audioBuffer = await studioAudioEngine.decodeAudioBlob(wavBlobObj);
+          const audioBuffer = captureVsti
+            ? decodeNativeVstiTake(wavAb)
+            : await studioAudioEngine.decodeAudioBlob(wavBlobObj);
           if (!audioBuffer) {
             throw new Error(`No se pudo decodificar el canal nativo In ${ch.channel + 1}.`);
           }
@@ -1910,7 +1912,7 @@ export default function App() {
           });
         }
 
-        const latencyCompSec = Math.max(0, (hardware.settings.recordingLatencyCompMs ?? 0) / 1000);
+        const latencyCompSec = captureVsti ? 0 : Math.max(0, (hardware.settings.recordingLatencyCompMs ?? 0) / 1000);
         const avDeltaSec =
           nativeVideoStartPerfRef.current > 0 && nativeAudioStartPerfRef.current > 0
             ? Math.max(0, Math.min(2, (nativeAudioStartPerfRef.current - nativeVideoStartPerfRef.current) / 1000))
@@ -1946,6 +1948,7 @@ export default function App() {
                   blob: hasValidVideo && capturedVideoBlob ? capturedVideoBlob : entry.blob,
                   videoUrl: realVideoUrl ?? null,
                   audioOnly: !hasValidVideo,
+                  nativeVstiWav: captureVsti ? entry.blob : undefined,
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
                   trimStartSec: hasValidVideo ? Math.max(0, avDeltaSec + trimOffset) : trimOffset,
@@ -1953,7 +1956,7 @@ export default function App() {
                   recordedAtMs: recordedAt,
                   source: 'recorded',
                   clipRegions: undefined,
-                  inputRoute: prevTrack.inputRoute ?? {
+                  inputRoute: captureVsti ? prevTrack.inputRoute : prevTrack.inputRoute ?? {
                     deviceId: hardware.settings.nativeAudioDeviceId || hardware.settings.audioDriverBackend || 'native',
                     leftChannel: entry.channel,
                     rightChannel: entry.channel,
@@ -1992,10 +1995,11 @@ export default function App() {
             }
             return next;
           });
+          const channelsLabel = captureVsti ? 'PCM VSTi estéreo' : `${decodedEntries.length} canal(es) PCM`;
           setBannerNotice(
             hasValidVideo
-              ? `Toma audiovisual nativa completada (${decodedEntries.length} canal(es) PCM + video WebM · ${decodedEntries[0].durationSec.toFixed(2)} s · ΔAV ${(avDeltaSec * 1000).toFixed(0)} ms).`
-              : `Captura nativa de audio finalizada sin video (${decodedEntries.length} canal(es) · ${decodedEntries[0].durationSec.toFixed(2)} s · comp ${(latencyCompSec * 1000).toFixed(1)} ms).`
+              ? `Toma audiovisual nativa completada (${channelsLabel} + video WebM · ${decodedEntries[0].durationSec.toFixed(2)} s · ΔAV ${(avDeltaSec * 1000).toFixed(0)} ms).`
+              : `Captura nativa de audio finalizada sin video (${channelsLabel} · ${decodedEntries[0].durationSec.toFixed(2)} s · comp ${(latencyCompSec * 1000).toFixed(1)} ms).`
           );
         } else {
           if (realVideoUrl) URL.revokeObjectURL(realVideoUrl);
@@ -2006,6 +2010,13 @@ export default function App() {
           `Error finalizando captura nativa SIGNAL CORE: ${e instanceof Error ? e.message : String(e)}`
         );
       } finally {
+        if (captureVsti) {
+          if (nativeVideoStreamRef.current && nativeVideoStreamRef.current !== hardware.liveStream) {
+            nativeVideoStreamRef.current.getTracks().forEach((track) => track.stop());
+          }
+          nativeVideoStreamRef.current = null;
+          void discardNativeRecording(sessionId).catch(() => {});
+        }
         stopRecordingInFlightRef.current = false;
         stopAll();
       }
@@ -2230,6 +2241,7 @@ export default function App() {
                 blob,
                 videoUrl: newUrl,
                 audioBuffer: finalAudioBuffer,
+                nativeVstiWav: undefined,
                 durationSec: musicalDuration,
                 trimStartSec: videoTrim,
                 mix:{...t.mix,videoAdvanceMs:0},
@@ -2322,6 +2334,13 @@ export default function App() {
       // and synchronized to the single C++ master clock.
       const nativeBackend = hardware.settings.audioDriverBackend;
       if (nativeBackend && nativeBackend !== 'webaudio') {
+        const vstiTrackId = recordAudioSource === 'physical'
+          ? undefined
+          : recordAudioSource === 'master_vsti' ? -1 : Number(recordAudioSource.slice(5));
+        if (vstiTrackId !== undefined && !studioAudioEngine.isNativeUnifiedEngineActive()) {
+          setBannerNotice('La captura digital VSTi requiere una sesión activa del motor unificado.');
+          return;
+        }
         recordingTrackIdRef.current = targetId;
         const targetTrackObj = activeTracksRef.current.find((t) => t.id === targetId);
         const savedSlotRoute = readRoute(targetId);
@@ -2414,7 +2433,7 @@ export default function App() {
         statusRef.current = 'counting_in';
         setStatus('counting_in');
         setBannerNotice(
-          `Preparando captura ${videoReady ? 'audiovisual' : 'de audio'} nativa ${nativeBackend.toUpperCase()} (${armedChannels.length} ch @ ${sampleRate} Hz)${cameraNotice}…`
+          `Preparando captura ${videoReady ? 'audiovisual' : 'de audio'} nativa ${nativeBackend.toUpperCase()} (${vstiTrackId === undefined ? `${armedChannels.length} ch @ ${sampleRate} Hz` : 'VSTi estéreo Pre-FX'})${cameraNotice}…`
         );
 
         await studioAudioEngine
@@ -2452,7 +2471,8 @@ export default function App() {
                   const res = await startNativeRecording({
                     backend: apiBackend,
                     device: hardware.settings.nativeAudioDeviceId || undefined,
-                    arm: hwArmZeroBased,
+                    arm: vstiTrackId === undefined ? hwArmZeroBased : [],
+                    vstiTrackId,
                     sampleRate,
                     block: bufferFrames,
                     format,
@@ -2465,16 +2485,21 @@ export default function App() {
                       try { videoRecorder.stop(); } catch { /* ignore */ }
                     }
                     await stopNativeRecording(res.sessionId).catch(() => {});
+                    if (vstiTrackId !== undefined) {
+                      await discardNativeRecording(res.sessionId).catch(() => {});
+                      if (videoStream && videoStream !== hardware.liveStream) videoStream.getTracks().forEach((track) => track.stop());
+                      if (nativeVideoStreamRef.current === videoStream) nativeVideoStreamRef.current = null;
+                    }
                     return;
                   }
-                  nativeRecordingSessionIdRef.current = res.sessionId;
+                  nativeRecordingSessionRef.current = { id: res.sessionId, captureVsti: vstiTrackId !== undefined };
                   const actualStart = studioAudioEngine.getAudioCurrentTime();
                   recordDownbeatAudioRef.current = Math.max(downbeatAudioTime, actualStart);
                   statusRef.current = 'recording';
                   setStatus('recording');
                   setCountInState(EMPTY_COUNT_IN);
                   setBannerNotice(
-                    `Grabando ${videoReady ? 'Audio + Video' : 'Audio'} (${nativeBackend.toUpperCase()}) · Canales [${armedChannels.join(', ')}] · ${sampleRate} Hz`
+                    `Grabando ${videoReady ? 'Audio + Video' : 'Audio'} (${nativeBackend.toUpperCase()}) · ${vstiTrackId === undefined ? `Canales [${armedChannels.join(', ')}] · ${sampleRate}` : `VSTi estéreo Pre-FX · ${res.sampleRate}`} Hz`
                   );
 
                   // Start overdub backing tracks + MIDI clips + visuals
@@ -2521,6 +2546,12 @@ export default function App() {
                 } catch (e) {
                   if (videoRecorder && videoRecorder.state !== 'inactive') {
                     try { videoRecorder.stop(); } catch { /* ignore */ }
+                  }
+                  if (vstiTrackId !== undefined && nativeVideoStreamRef.current) {
+                    if (nativeVideoStreamRef.current !== hardware.liveStream) {
+                      nativeVideoStreamRef.current.getTracks().forEach((track) => track.stop());
+                    }
+                    nativeVideoStreamRef.current = null;
                   }
                   setBannerNotice(
                     `Fallo al abrir captura nativa (${nativeBackend.toUpperCase()}): ${
@@ -2619,7 +2650,7 @@ export default function App() {
       }finally{preparingRecordingRef.current=false;}
     },
     [
-      currentTimeSec,totalDurationSec,armedTrackId,durationMode,
+      currentTimeSec,totalDurationSec,armedTrackId,durationMode,recordAudioSource,
       cueVideosForPlayback,
       enterRecordingDownbeat,
       handleCountInPreRoll,
@@ -2683,6 +2714,7 @@ export default function App() {
             fitMode: 'cover',
             visualFx: undefined,
             source: 'empty',
+            nativeVstiWav: undefined,
             startSec:0,audioOnly:false,referenceInfo:undefined, clipRegions:undefined,
             recordedAtMs: null,
             mix: cleanMix,
@@ -2719,6 +2751,7 @@ export default function App() {
             blob: file,
             videoUrl: url,
             audioBuffer: decodedBuffer,
+            nativeVstiWav: undefined,
             durationSec: finalDur,
             trimStartSec: 0,
             source: 'uploaded',
@@ -3058,7 +3091,9 @@ export default function App() {
             let videoUrl: string | null = null;
             let audioBuffer: AudioBuffer | null = null;
             if (st.blob) {
-              audioBuffer = st.pcm ? restorePcm(st.pcm,studioAudioEngine.ensureContext()) : await studioAudioEngine.decodeAudioBlob(st.blob);
+              audioBuffer = st.nativeVstiWav
+                ? decodeNativeVstiTake(await st.nativeVstiWav.arrayBuffer())
+                : st.pcm ? restorePcm(st.pcm,studioAudioEngine.ensureContext()) : await studioAudioEngine.decodeAudioBlob(st.blob);
               videoUrl = URL.createObjectURL(st.blob);pendingUrls.push(videoUrl);
             }
             return {
@@ -3070,6 +3105,7 @@ export default function App() {
               zoom: st.zoom ?? 1,
               fitMode: st.fitMode ?? 'cover',
               blob: st.blob,
+              nativeVstiWav: st.nativeVstiWav,
               videoUrl,
               audioBuffer,
               durationSec: audioBuffer?.duration ?? st.durationSec,

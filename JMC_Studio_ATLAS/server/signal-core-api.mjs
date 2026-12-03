@@ -67,14 +67,26 @@ export function signalCoreApi({ deviceManager = null } = {}) {
           ? body.backend
           : 'synthetic';
         const sampleRate = [44100, 48000, 88200, 96000].includes(Number(body.sampleRate)) ? Number(body.sampleRate) : 48000;
-        const format = body.format === 'pcm24' ? 'pcm24' : 'float32';
-        const arm = Array.isArray(body.arm)
+        const vstiTrackId = body.vstiTrackId;
+        const captureVsti = vstiTrackId !== undefined;
+        if (captureVsti && (!Number.isInteger(vstiTrackId) || vstiTrackId < -1 || vstiTrackId > 0x7fffffff)) {
+          return sendJson(res, 400, { ok: false, message: 'Identificador de fuente VSTi inválido.' });
+        }
+        if (captureVsti && !deviceManager?.active()) {
+          return sendJson(res, 409, { ok: false, message: 'La captura digital VSTi requiere una sesión activa del motor unificado.' });
+        }
+        const format = !captureVsti && body.format === 'pcm24' ? 'pcm24' : 'float32';
+        const arm = captureVsti ? [] : Array.isArray(body.arm)
           ? body.arm.map(Number).filter((c) => Number.isInteger(c) && c >= 0 && c < 32)
           : [0, 1];
-        if (!arm.length) return sendJson(res, 400, { ok: false, message: 'Debes armar al menos un canal.' });
+        if (!captureVsti && !arm.length) return sendJson(res, 400, { ok: false, message: 'Debes armar al menos un canal.' });
 
         const id = `rec-${randomUUID().slice(0, 12)}`;
         const dir = await mkdtemp(path.join(os.tmpdir(), 'jmc-sig-rec-'));
+        if (activeRecordingId) {
+          await rm(dir, { recursive: true, force: true });
+          return sendJson(res, 409, { ok: false, message: 'Ya existe una sesión de grabación nativa activa.' });
+        }
         const sess = {
           id,
           dir,
@@ -95,12 +107,13 @@ export function signalCoreApi({ deviceManager = null } = {}) {
         // BUG-008: SINGLE-OWNER DEVICE OWNERSHIP!
         // If AtlasDeviceManager already owns an open native full-duplex session (ASIO/WASAPI/synthetic),
         // record INSIDE that live session — ZERO second process, ZERO ASIO reopen, ZERO monitor drop!
-        if (deviceManager && deviceManager.active()) {
+        if (captureVsti || (deviceManager && deviceManager.active())) {
           const dRec = await deviceManager.startDuplexRecording({
             arm,
             outDir: dir,
             prefix: 'take',
             format,
+            vstiTrackId,
           });
           if (!dRec.ok) {
             await cleanupSession(sess);
@@ -115,6 +128,7 @@ export function signalCoreApi({ deviceManager = null } = {}) {
           sess.arm = dRec.arm || arm;
           sess.state = 'recording';
           sess.startedInfo = dRec;
+          sess.vstiTrackId = vstiTrackId;
           return sendJson(res, 201, {
             ok: true,
             sessionId: id,
@@ -229,6 +243,17 @@ export function signalCoreApi({ deviceManager = null } = {}) {
               finalRes = await sess.handle.stop();
             }
           }
+          if (sess.vstiTrackId !== undefined && finalRes?.ok) {
+            const file = finalRes.files?.[0];
+            const wavSize = file?.path ? (await stat(file.path).catch(() => null))?.size : 0;
+            if (finalRes.files?.length !== 1 || file.trackId !== sess.vstiTrackId ||
+                file.channels !== 2 || file.frames === 0 || finalRes.overrunFrames > 0 ||
+                wavSize !== 44 + file.frames * 8) {
+              finalRes = { ok: false, error: 'La captura PCM estéreo VSTi no se completó correctamente.' };
+            } else {
+              finalRes = { ...finalRes, files: [{ ...file, channel: 0 }], vstiTrackId: sess.vstiTrackId };
+            }
+          }
           sess.result = finalRes;
           sess.state = finalRes?.ok ? 'done' : 'error';
           if (activeRecordingId === id) activeRecordingId = null;
@@ -238,6 +263,7 @@ export function signalCoreApi({ deviceManager = null } = {}) {
             viaDuplex: sess.viaDuplex,
             state: sess.state,
             result: finalRes,
+            ...(!finalRes?.ok && finalRes?.error ? { error: finalRes.error } : {}),
           });
         }
         if (action === 'channel' && req.method === 'GET') {

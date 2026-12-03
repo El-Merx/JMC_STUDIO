@@ -292,6 +292,7 @@ export interface TrackState {
   zoom: number;         // 1.0, 1.25, 1.5
   blob: Blob | null;
   videoUrl: string | null;
+  nativeVstiWav?: Blob;
   /** Sample-accurate decoded Web Audio buffer for 0ms-drift overdub & playback */
   audioBuffer: AudioBuffer | null;
   durationSec: number;

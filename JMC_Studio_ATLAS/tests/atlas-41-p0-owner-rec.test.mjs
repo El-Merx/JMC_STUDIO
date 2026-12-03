@@ -17,6 +17,7 @@ import http from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { createAtlasDeviceManager } from '../server/atlas-device-manager.mjs';
 import { signalCoreApi } from '../server/signal-core-api.mjs';
@@ -148,6 +149,115 @@ test('P0-INTEGRATION: Unified owner opens device, monitors In 1, and records/sto
   } finally {
     await httpSrv.close();
     await liveEngine.shutdown();
+    await deviceManager.close();
+    await rm(tmpCfg, { recursive: true, force: true });
+  }
+});
+
+test('Native VSTi takes capture selected Pre-FX stereo PCM on the existing device clock', async () => {
+  const tmpCfg = await mkdtemp(path.join(os.tmpdir(), 'atlas-vsti-rec-'));
+  const deviceManager = createAtlasDeviceManager({ configDir: tmpCfg });
+  const signalApi = signalCoreApi({ deviceManager });
+  const { baseUrl, close } = await startTestHttpServer(deviceManager, signalApi);
+  const bridge = deviceManager.getUnifiedBridge();
+  const activeIds = new Set();
+  const post = (route, body) => apiReq(baseUrl, 'POST', route, body);
+  const sampleRate = 44100;
+  const synth = new URL('../native/vst3/bundles/JMC_Reference_PolySynth.vst3', import.meta.url);
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  try {
+    const unavailable = await post('/api/signal/record/start', { vstiTrackId: 11, arm: [] });
+    assert.equal(unavailable.status, 409);
+
+    const configured = await post('/api/audio/device/configure', {
+      backend: 'synthetic', engine: 'unified', sampleRate, bufferSize: 128,
+    });
+    assert.equal(configured.status, 200, JSON.stringify(configured.json));
+    assert.ok((await bridge.setMetronome(true, 0.8)).ok);
+    assert.ok((await bridge.setSyntheticSignal({ channel: 0, freqHz: 997, amplitude: 0.7, loopbackWire: false })).ok);
+    assert.ok((await bridge.configureTrack({
+      trackId: 1, kind: 'audio', inputEnabled: true, chL: 0, monitorEnabled: true, recArmed: true,
+    })).ok);
+    assert.ok((await bridge.setClipImpulse({
+      trackId: 1, startSample: 0, lengthSamples: sampleRate, impulseAt: 400, amplitude: 0.9,
+    })).ok);
+    for (const trackId of [11, 12]) {
+      assert.ok((await bridge.configureTrack({ trackId, kind: 'instrument', monitorEnabled: true, gain: 0 })).ok);
+      const loaded = await bridge.loadPlugin({ trackId, isInstrument: true, classIndex: 0, path: fileURLToPath(synth) });
+      assert.ok(loaded.ok, loaded.error);
+    }
+    const missing = await post('/api/signal/record/start', { vstiTrackId: 99, arm: [] });
+    assert.equal(missing.status, 409);
+    assert.match(missing.json.message, /VSTi/);
+
+    async function take(vstiTrackId, durationMs) {
+      const clockEpoch = (await bridge.getStatus()).clockEpoch;
+      const start = await post('/api/signal/record/start', { backend: 'synthetic', arm: [0], vstiTrackId });
+      assert.equal(start.status, 201, JSON.stringify(start.json));
+      const { sessionId, ownerPid, sessionEpoch } = start.json;
+      activeIds.add(sessionId);
+      assert.equal(start.json.sampleRate, sampleRate);
+      assert.equal(ownerPid, configured.json.status.ownerPid);
+      assert.equal(sessionEpoch, configured.json.status.sessionEpoch);
+      await wait(durationMs);
+      const stop = await post(`/api/signal/record/${sessionId}/stop`);
+      assert.equal(stop.status, 200, JSON.stringify(stop.json));
+      const { files: [file], vstiTrackId: selected } = stop.json.result;
+      assert.equal(selected, vstiTrackId);
+      assert.equal(file.trackId, vstiTrackId);
+      assert.equal(file.channels, 2);
+      assert.equal(file.projectStartSample, start.json.startedInfo.armSamplePos);
+      assert.equal(file.clockEpoch, clockEpoch);
+      assert.ok(file.firstDeviceSamplePos >= 0);
+      assert.equal(file.lastDeviceSamplePos - file.firstDeviceSamplePos + 1, file.frames);
+      const { status, buf } = await apiReq(baseUrl, 'GET', `/api/signal/record/${sessionId}/channel/0`);
+      assert.equal(status, 200);
+      assert.equal(buf.toString('ascii', 0, 4), 'RIFF');
+      assert.equal(buf.readUInt16LE(20), 3);
+      assert.equal(buf.readUInt16LE(22), 2);
+      assert.equal(buf.readUInt32LE(24), sampleRate);
+      assert.equal(buf.length, 44 + file.frames * 8);
+      assert.equal((await apiReq(baseUrl, 'DELETE', `/api/signal/record/${sessionId}`)).status, 200);
+      activeIds.delete(sessionId);
+      return buf.subarray(44);
+    }
+
+    const silence = await take(-1, 65);
+    assert.ok(silence.every((byte) => byte === 0), 'Physical input, backing impulse and click must stay out of VSTi PCM');
+    for (const [trackId, note] of [[11, 69], [12, 74]]) {
+      assert.ok((await bridge.sendMidi({ trackId, kind: 'noteOn', channel: 0, data1: note, value: 0.8 })).ok);
+    }
+    const a = await take(11, 280);
+    const b = await take(12, 280);
+    const master = await take(-1, 280);
+    const secondFrequency = 440 * 2 ** (5 / 12);
+    function tone(pcm, hz, channel) {
+      const frames = 8820; // 200 ms
+      assert.ok(pcm.length >= frames * 8);
+      const start = pcm.length - frames * 8;
+      let cosine = 0;
+      let sine = 0;
+      for (let i = 0; i < frames; i++) {
+        const window = (1 - Math.cos(2 * Math.PI * i / frames)) / 2;
+        const sample = window * pcm.readFloatLE(start + i * 8 + channel * 4);
+        const phase = 2 * Math.PI * hz * i / sampleRate;
+        cosine += sample * Math.cos(phase);
+        sine += sample * Math.sin(phase);
+      }
+      return 4 * Math.hypot(cosine, sine) / frames;
+    }
+    for (const channel of [0, 1]) {
+      const fundamentalA = tone(a, 440, channel);
+      const fundamentalB = tone(b, secondFrequency, channel);
+      assert.ok(fundamentalA > 0.05 && fundamentalB > 0.05, 'Each VSTi remains audible in capture at zero track fader');
+      assert.ok(tone(a, secondFrequency, channel) < 0.002 && tone(b, 440, channel) < 0.002);
+      assert.ok(Math.abs(tone(master, 440, channel) - fundamentalA) < 0.002);
+      assert.ok(Math.abs(tone(master, secondFrequency, channel) - fundamentalB) < 0.002);
+      assert.ok(tone(master, 997, channel) < 0.002);
+    }
+  } finally {
+    for (const id of activeIds) await apiReq(baseUrl, 'DELETE', `/api/signal/record/${id}`);
+    await close();
     await deviceManager.close();
     await rm(tmpCfg, { recursive: true, force: true });
   }

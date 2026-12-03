@@ -17,6 +17,7 @@ export interface SavedTrackRecord {
   visualFx?: import('./visualFx').VisualFx;
   clipRegions?: import('./clipEditing').ClipRegion[];
   pcm?: import('./recovery').PcmSnapshot;
+  nativeVstiWav?: Blob;
   recordedAtMs?: number | null;
   referenceInfo?: import('../utils/reference').ReferenceInfo;
   automationLanes?: import('../types/studio').AutomationLane[];
@@ -216,7 +217,7 @@ export async function saveProjectToDb(record: SavedProjectRecord): Promise<void>
   if (typeof fetch === 'function') {
     const mirror = {
       ...record,
-      tracks: (record.tracks ?? []).map(({ blob: _b, pcm: _p, ...rest }) => rest),
+      tracks: (record.tracks ?? []).map(({ blob: _b, pcm: _p, nativeVstiWav: _vstiWav, ...rest }) => rest),
     };
     try {
       const { saveSqliteProject } = await import('./storageClient');

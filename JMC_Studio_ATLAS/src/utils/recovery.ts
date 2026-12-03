@@ -31,13 +31,13 @@ export function snapshotTrack(
   maxPcmBytes: number = MAX_RECOVERY_PCM_BYTES
 ): SavedTrackRecord {
   let pcm: PcmSnapshot | undefined;
-  if (t.source === 'recorded' && t.audioBuffer && !t.pagedPcmSessionId) {
+  if (t.source === 'recorded' && t.audioBuffer && !t.pagedPcmSessionId && !t.nativeVstiWav) {
     const thisBytes = estimateAudioBufferPcmBytes(t.audioBuffer);
     let includedPriorBytes = 0;
     if (Array.isArray(allTracks) && typeof index === 'number' && index > 0) {
       for (let i = 0; i < index && i < allTracks.length; i++) {
         const prev = allTracks[i];
-        if (prev && prev.source === 'recorded' && prev.audioBuffer && !prev.pagedPcmSessionId) {
+        if (prev && prev.source === 'recorded' && prev.audioBuffer && !prev.pagedPcmSessionId && !prev.nativeVstiWav) {
           const prevBytes = estimateAudioBufferPcmBytes(prev.audioBuffer);
           if (prevBytes > 0 && includedPriorBytes + prevBytes <= maxPcmBytes) {
             includedPriorBytes += prevBytes;
@@ -59,6 +59,7 @@ export function snapshotTrack(
     zoom: t.zoom ?? 1,
     fitMode: t.fitMode ?? 'cover',
     blob: t.blob,
+    nativeVstiWav: t.blob ? t.nativeVstiWav : undefined,
     durationSec: t.durationSec,
     trimStartSec: t.trimStartSec,
     source: t.source,

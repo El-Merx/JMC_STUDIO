@@ -39,6 +39,8 @@ void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockS
     maxBlockSize_.store(bs, std::memory_order_release);
     masterBufL_.assign(static_cast<size_t>(bs), 0.0f);
     masterBufR_.assign(static_cast<size_t>(bs), 0.0f);
+    vstiRecordL_.resize(static_cast<size_t>(bs));
+    vstiRecordR_.resize(static_cast<size_t>(bs));
     for (auto& t : tracks_) {
         t->scratchLiveL.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchLiveR.assign(static_cast<size_t>(bs), 0.0f);
@@ -884,7 +886,13 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos,
                                         const std::string& outDir,
                                         std::string& errOut,
                                         int64_t targetDeviceSamplePos,
-                                        bool preserveRaw) {
+                                        bool preserveRaw,
+                                        int32_t vstiTrackId) {
+    if (vstiTrackId >= -1 &&
+        (recording_.load(std::memory_order_acquire) || recordingScheduled_.load(std::memory_order_acquire))) {
+        errOut = "Ya existe una grabacion activa.";
+        return false;
+    }
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
 
@@ -893,7 +901,27 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos,
     const int32_t compSamples = compensatedLatencySamples_.load(std::memory_order_acquire);
     const int64_t startPos = std::max<int64_t>(0, targetSamplePos);
     const uint64_t epoch = clockEpoch_.load(std::memory_order_acquire);
-    {
+    if (vstiTrackId >= -1) {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        const bool hasSource = std::any_of(tracks_.begin(), tracks_.end(), [vstiTrackId](const auto& t) {
+            return t->kind == TrackKind::Instrument && t->instrument && t->instrument->isLoaded() &&
+                   (vstiTrackId == -1 || t->trackId == vstiTrackId);
+        });
+        if (!hasSource) {
+            errOut = "La fuente VSTi seleccionada no esta cargada en el motor unificado.";
+            return false;
+        }
+        vstiRecordRing_.reset();
+        TrackRecordingTarget target;
+        target.trackId = vstiTrackId;
+        target.filePath = (std::filesystem::path(outDir) / "vsti-dry.wav").string();
+        target.stereo = true;
+        target.projectStartSample = startPos;
+        target.clockEpoch = epoch;
+        target.nonDestructive = true;
+        target.ring = &vstiRecordRing_;
+        targets.push_back(std::move(target));
+    } else {
         std::lock_guard<std::mutex> lk(graphMtx_);
         for (auto& t : tracks_) {
             if (!t->recArmed.load(std::memory_order_acquire)) continue;
@@ -933,6 +961,7 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos,
         }
     }
 
+    recordingVstiTrackId_.store(vstiTrackId, std::memory_order_release);
     recStartSamplePos_.store(startPos, std::memory_order_release);
     const int64_t currentDevPos = deviceSamplePos_.load(std::memory_order_acquire);
     if (targetDeviceSamplePos > currentDevPos) {
@@ -961,6 +990,10 @@ std::vector<FinishedRecordingInfo> AudioGraphEngine::stopRecording(std::vector<R
         while (recordedMidiQueue_.pop(ev)) {
             outMidiEvents->push_back(ev);
         }
+    }
+    if (recordingVstiTrackId_.load(std::memory_order_acquire) >= -1) {
+        // Let the current producer finish before the writer drains its last block.
+        while (rtCallbackActive_.load(std::memory_order_acquire)) std::this_thread::yield();
     }
     auto files = diskWriter_.stopAndFinalize();
     const int64_t firstDev = recFirstDeviceSamplePos_.load(std::memory_order_acquire);
@@ -1011,8 +1044,14 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     const int32_t sigNum = timeSigNum_.load(std::memory_order_relaxed);
     const int32_t sigDen = timeSigDen_.load(std::memory_order_relaxed);
     const bool isPlaying = playing_.load(std::memory_order_relaxed) || isOffline;
-    const bool isRec = !isOffline && recording_.load(std::memory_order_relaxed);
+    const bool isRec = !isOffline && recording_.load(std::memory_order_acquire);
     const int64_t recStart = recStartSamplePos_.load(std::memory_order_relaxed);
+    const int32_t vstiTrackId = recordingVstiTrackId_.load(std::memory_order_acquire);
+    const bool captureVsti = isRec && vstiTrackId >= -1;
+    if (captureVsti) {
+        std::fill_n(vstiRecordL_.data(), numFrames, 0.0f);
+        std::fill_n(vstiRecordR_.data(), numFrames, 0.0f);
+    }
 
     std::memset(outMasterL, 0, sizeof(float) * static_cast<size_t>(numFrames));
     std::memset(outMasterR, 0, sizeof(float) * static_cast<size_t>(numFrames));
@@ -1079,7 +1118,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 }
 
                 // DRY PRE-INSERT RECORDING TAP TO LOCK-FREE SPSC RING
-                if (isRec && armed && blockEnd > recStart) {
+                if (isRec && vstiTrackId == -2 && armed && blockEnd > recStart) {
                     const int32_t projOff = blockStart < recStart ? static_cast<int32_t>(recStart - blockStart) : 0;
                     const int32_t offset = std::max(projOff, scheduledRecIntraOffset);
                     const int32_t count = numFrames - offset;
@@ -1201,6 +1240,12 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             if (t->instrument && t->instrument->isLoaded()) {
                 const int32_t busIdx = t->vstOutputBusIndex.load(std::memory_order_relaxed);
                 t->instrument->processBlock(nullptr, nullptr, chL, chR, numFrames, tr, busIdx);
+                if (captureVsti && (vstiTrackId == -1 || t->trackId == vstiTrackId)) {
+                    for (int32_t i = 0; i < numFrames; ++i) {
+                        vstiRecordL_[i] += chL[i];
+                        vstiRecordR_[i] += chR[i];
+                    }
+                }
             }
         }
 
@@ -1452,6 +1497,18 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     lbArmed_.store(false, std::memory_order_release);
                 }
             }
+        }
+    }
+
+    if (captureVsti) {
+        const int32_t offset = scheduledRecIntraOffset;
+        const size_t pushed = vstiRecordRing_.push(vstiRecordL_.data() + offset, vstiRecordR_.data() + offset,
+                                                  static_cast<size_t>(numFrames - offset));
+        if (pushed > 0) {
+            const int64_t firstSample = devPos + offset;
+            int64_t expected = -1;
+            recFirstDeviceSamplePos_.compare_exchange_strong(expected, firstSample, std::memory_order_acq_rel);
+            recLastDeviceSamplePos_.store(firstSample + static_cast<int64_t>(pushed) - 1, std::memory_order_release);
         }
     }
 

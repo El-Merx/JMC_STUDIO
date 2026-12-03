@@ -2,6 +2,17 @@
  * Frontend HTTP client for JMC SIGNAL CORE (WASAPI / ASIO / Synthetic multichannel recording).
  */
 
+import { decodeWavToStereoFloat32 } from '../audio/vstGraphBridge';
+
+export function decodeNativeVstiTake(wav: ArrayBuffer): AudioBuffer {
+  const { sampleRate, left, right } = decodeWavToStereoFloat32(wav);
+  if (!left.length) throw new Error('La toma VSTi no contiene muestras PCM.');
+  const pcm = new AudioBuffer({ sampleRate, numberOfChannels: 2, length: left.length });
+  pcm.getChannelData(0).set(left);
+  pcm.getChannelData(1).set(right);
+  return pcm;
+}
+
 export interface NativeAudioDevice {
   backend: string;
   id?: string;
@@ -26,6 +37,7 @@ export interface SignalRecordResult {
   ok: boolean;
   backend: string;
   sampleRate: number;
+  vstiTrackId?: number;
   capturedFrames: number;
   writtenFrames: number;
   overrunFrames: number;
@@ -49,6 +61,7 @@ export function startNativeRecording(opts: {
   backend: 'synthetic' | 'wasapi-shared' | 'wasapi-exclusive' | 'asio';
   device?: string;
   arm: number[];
+  vstiTrackId?: number;
   sampleRate?: number;
   block?: number;
   format?: 'float32' | 'pcm24';

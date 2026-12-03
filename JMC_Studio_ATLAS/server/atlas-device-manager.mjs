@@ -961,7 +961,11 @@ export function createAtlasDeviceManager(opts = {}) {
    * ATLAS 4.1 P0 / BUG-008: Single-owner recording inside the ALREADY OPEN session (unified OR legacy)!
    * Never spawns a second process, never reopens ASIO, never changes PID/epoch, never drops live monitoring.
    */
-  async function startDuplexRecording({ arm = [0], outDir, prefix = 'take', format = 'float32' } = {}) {
+  async function startDuplexRecording({ arm = [0], outDir, prefix = 'take', format = 'float32', vstiTrackId } = {}) {
+    const captureVsti = vstiTrackId !== undefined;
+    if (captureVsti && deviceSession.owner !== 'unified') {
+      return { ok: false, error: 'La captura digital VSTi requiere una sesión activa del motor unificado.' };
+    }
     if (deviceSession.owner === 'unified') {
       syncUnifiedTelemetryIntoSession();
       if (!deviceSession.processReady || !deviceSession.driverOpened) {
@@ -971,10 +975,10 @@ export function createAtlasDeviceManager(opts = {}) {
         return { ok: false, error: 'Ya existe una grabación activa en el motor unificado.' };
       }
       const maxIn = Math.max(1, Number(activeInfo.inputChannels) || 32);
-      const cleanArm = (Array.isArray(arm) ? arm : [0])
+      const cleanArm = captureVsti ? [] : (Array.isArray(arm) ? arm : [0])
         .map(Number)
         .filter((c) => Number.isInteger(c) && c >= 0 && c < maxIn);
-      if (cleanArm.length === 0) {
+      if (!captureVsti && cleanArm.length === 0) {
         return { ok: false, error: 'Ningún canal físico válido armado para grabación.' };
       }
       try {
@@ -1013,6 +1017,7 @@ export function createAtlasDeviceManager(opts = {}) {
         const targetSamplePos = Number(tele?.absSamplePos || 0);
         const recAck = await unifiedBridge.startRecordingAt(targetSamplePos, String(outDir), {
           preserveRaw: true,
+          vstiTrackId,
         });
         if (!recAck?.ok) {
           return { ok: false, error: recAck?.error || 'Error iniciando grabación en motor unificado.' };
@@ -1038,7 +1043,7 @@ export function createAtlasDeviceManager(opts = {}) {
           sampleRate: activeInfo.effectiveSampleRate,
           effectiveBuffer: activeInfo.effectiveBuffer,
           arm: cleanArm,
-          format: format === 'pcm24' ? 'pcm24' : 'float32',
+          format: !captureVsti && format === 'pcm24' ? 'pcm24' : 'float32',
           sessionId: deviceSession.sessionEpoch,
           clockEpoch: tele?.clockEpoch ?? deviceSession.sessionEpoch,
           armSamplePos: targetSamplePos,
