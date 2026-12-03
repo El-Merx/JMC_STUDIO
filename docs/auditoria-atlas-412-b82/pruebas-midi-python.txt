@@ -1,0 +1,112 @@
+
+midi-meter.test.py
+MIDI tipo 1: 2 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+MIDI tipo 1: 2 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+MIDI tipo 1: 2 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+.MIDI tipo 1: 2 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+.MIDI tipo 1: 2 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+.MIDI tipo 1: 2 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+.
+----------------------------------------------------------------------
+Ran 4 tests in 0.001s
+
+OK
+
+midi-large.test.py
+MIDI tipo 1: 4 pistas físicas, 3 rutas pista/puerto/canal con notas, 3 pistas musicales para render.
+MIDI: 3 pistas · 0.0 min · stereo · memoria estimada 0.01 GiB
+Render MIDI 1/3: Pista 2
+Render MIDI 2/3: Pista 3
+Render MIDI 3/3: Pista 4
+Preparando WAV 1/3
+Preparando WAV 2/3
+Preparando WAV 3/3
+..MIDI tipo 1: 4 pistas físicas, 3 rutas pista/puerto/canal con notas, 3 pistas musicales para render.
+MIDI: 3 pistas · 0.0 min · compact-mono · memoria estimada 0.00 GiB
+Render MIDI 1/3: Pista 2
+Render MIDI 2/3: Pista 3
+Render MIDI 3/3: Pista 4
+Preparando WAV 1/3
+Preparando WAV 2/3
+Preparando WAV 3/3
+.MIDI tipo 1: 4 pistas físicas, 2 rutas pista/puerto/canal con notas, 2 pistas musicales para render.
+.MIDI tipo 1: 6 pistas físicas, 24 rutas pista/puerto/canal con notas, 5 pistas musicales para render.
+.MIDI tipo 1: 37 pistas físicas, 36 rutas pista/puerto/canal con notas, 36 pistas musicales para render.
+.MIDI tipo 1: 66 pistas físicas, 65 rutas pista/puerto/canal con notas, 65 pistas musicales para render.
+.MIDI tipo 1: 65 pistas físicas, 64 rutas pista/puerto/canal con notas, 64 pistas musicales para render.
+.MIDI tipo 1: 3 pistas físicas, 1 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+MIDI tipo 1: 3 pistas físicas, 2 rutas pista/puerto/canal con notas, 1 pistas musicales para render.
+.MIDI tipo 0: 1 pistas físicas, 3 rutas pista/puerto/canal con notas, 3 pistas musicales para render.
+.
+----------------------------------------------------------------------
+Ran 10 tests in 0.091s
+
+OK
+
+midi-logical-integration.py
+MIDI tipo 1: 6 pistas físicas, 24 rutas pista/puerto/canal con notas, 5 pistas musicales para render.
+MIDI: 5 pistas · 3.6 min · stereo · memoria estimada 0.68 GiB
+Render MIDI 1/5: Pipe
+Render MIDI 2/5: Will
+Render MIDI 3/5: Sebastian
+Render MIDI 4/5: Daniel
+Render MIDI 5/5: Santy
+Preparando WAV 1/5
+Preparando WAV 2/5
+Preparando WAV 3/5
+Preparando WAV 4/5
+Preparando WAV 5/5
+PASS: 5 stereo tracks + 1 stereo guide; 217.5 s; 0.681096687912941 GiB estimated; 219.5379867553711 MiB WAVs
+
+midi-compact-integration.py
+MIDI tipo 1: 25 pistas físicas, 24 rutas pista/puerto/canal con notas, 24 pistas musicales para render.
+MIDI: 24 pistas · 3.6 min · compact-mono · memoria estimada 1.48 GiB
+Render MIDI 1/24: Pista 2
+Render MIDI 2/24: Pista 3
+Render MIDI 3/24: Pista 4
+Render MIDI 4/24: Pista 5
+Render MIDI 5/24: Pista 6
+Render MIDI 6/24: Pista 7
+Render MIDI 7/24: Pista 8
+Render MIDI 8/24: Pista 9
+Render MIDI 9/24: Pista 10
+Render MIDI 10/24: Pista 11
+Render MIDI 11/24: Pista 12
+Render MIDI 12/24: Pista 13
+Render MIDI 13/24: Pista 14
+Render MIDI 14/24: Pista 15
+Render MIDI 15/24: Pista 16
+Render MIDI 16/24: Pista 17
+Render MIDI 17/24: Pista 18
+Render MIDI 18/24: Pista 19
+Render MIDI 19/24: Pista 20
+Render MIDI 20/24: Pista 21
+Render MIDI 21/24: Pista 22
+Render MIDI 22/24: Pista 23
+Render MIDI 23/24: Pista 24
+Render MIDI 24/24: Pista 25
+Preparando WAV 1/24
+Preparando WAV 2/24
+Preparando WAV 3/24
+Preparando WAV 4/24
+Preparando WAV 5/24
+Preparando WAV 6/24
+Preparando WAV 7/24
+Preparando WAV 8/24
+Preparando WAV 9/24
+Preparando WAV 10/24
+Preparando WAV 11/24
+Preparando WAV 12/24
+Preparando WAV 13/24
+Preparando WAV 14/24
+Preparando WAV 15/24
+Preparando WAV 16/24
+Preparando WAV 17/24
+Preparando WAV 18/24
+Preparando WAV 19/24
+Preparando WAV 20/24
+Preparando WAV 21/24
+Preparando WAV 22/24
+Preparando WAV 23/24
+Preparando WAV 24/24
+PASS: 24 mono + 1 stereo guide; 217.4 s; 1.47503100335598 GiB estimated; 475.4474449157715 MiB WAVs

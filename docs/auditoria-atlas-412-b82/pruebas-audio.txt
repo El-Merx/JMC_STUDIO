@@ -1,0 +1,32 @@
+✔ four taps yield 120 BPM; stale and duplicate taps are rejected (2.23293ms)
+✔ meter map follows 3/4 to 4/4 and tempo change; muted drum guide remains eligible (1.223552ms)
+✔ two scissor cuts and removal silence exactly the selected middle segment without moving samples or losing original (7.094968ms)
+✔ prepared PCM session plan retains MIDI/stem mix, offset, clips and solo on the same timeline for preview and render (2.840475ms)
+✔ audible clock uses output timestamp only when plausible and falls back to measured output latency (0.220843ms)
+✔ export ETA uses actual video frame throughput, not audio percent; WAV countdown and time formatting (0.273151ms)
+✔ moving a split segment preserves source samples and other clips; undo restores original (5.892828ms)
+✔ A/V VSTi take saves PCM separately from video and reopens with stereo samples and timeline offsets (7.455931ms)
+✔ Phase 3 INTEGRATION: Scheduled future targetDeviceSamplePos + non-destructive preserveRaw manifest (zero sample trimming) (430.606823ms)
+✔ ATLAS 4.1.1: Track 0 (Vocal/MANTRA path) FX insert + bypass + PreFX/PostFX Signal Trace + WAV playback (MON OFF) + MIDI clip playback (no no_vsti_stream) (211.535932ms)
+✔ ATLAS 4.1.1: Professional VST3 classification (Instrument vs Fx) via jmc-vst3-scanner (6.844045ms)
+✔ P0-1: nativeMasterClock primes cleanly on Play/Seek/Stop and interpolates audibleSamplePos smoothly (1.695031ms)
+✔ P0-2: App.tsx removes conflicting 100ms hard-seek syncVideoElementToMasterClock loop (0.581265ms)
+✔ P0-3: Driver switch is explicitly blocked during active recording in atlas-device-manager.mjs (28.86565ms)
+✔ P0-4 & P1-1 & P1-2: Real C++ jmc-audio-engine supports 44.1->48kHz WAV resampling, Historia Negra 3/4->4/4 set_metronome_grid, and instant set_metronome(false) (302.008071ms)
+✔ P1-3: Camera preview in ASIO/WASAPI mode uses video-only getUserMedia without opening Chromium audio (0.851772ms)
+✔ P2-1: Piano Roll collective transposition preserves intervals, timing, velocity, channel, and [0..127] range (1.07691ms)
+✔ P2-2: ChannelInsertRack supports double-click reopen on both loaded VSTi and VST3 inserts (0.261363ms)
+✔ CORE LOCK: process-ready and stale telemetry cannot claim WebAudio output; persisted WASAPI is not silently normalized to WebAudio (0.158529ms)
+✔ CORE LOCK: overlapping engine startup shares one PID and desktop mode does not claim hardware MIDI (460.601097ms)
+✔ Fase 3: Node RT mixing is completely bypassed when unifiedEngineActive is enabled (1.525636ms)
+✔ Fase 3: Strict UMC1820 Mono Isolation (In 2 ch 1 injected -> Track 1 Mono In 1 ch 0 peak === 0.0) (215.115424ms)
+✔ Fase 3: Real VSTi + VST3 Insert + automatic PDC + Offline WAV bounce (Float32 & PCM24) (16.467092ms)
+✔ Fase 3: Loopback calibration + synchronized Overdub SPSC capture with < 1 ms residual alignment (394.968769ms)
+ℹ tests 24
+ℹ suites 0
+ℹ pass 24
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3710.601421

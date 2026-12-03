@@ -1,0 +1,23 @@
+✔ Golden Signal start/mid/end impulse alignment across 8 layers with DSP + bounded memory (257.11418ms)
+✔ local server status, host, CSRF, malformed URL and authenticated shutdown (518.151269ms)
+✔ native intro starts before engine, opens main after 1.2s (8.513607ms)
+✔ slow loading is not cut off or given another 1.2s delay (2.547592ms)
+✔ load failure closes splash and reports error (14.370306ms)
+✔ home startup defaults, preserves explicit recording preference (14.434688ms)
+✔ versioned icon has seven sizes (0.550538ms)
+✔ WAL + FULL sync + foreign keys are active (19.933153ms)
+✔ built-in templates seeded and instantiable (21.677849ms)
+✔ save / version / restore / duplicate / delete project (19.941125ms)
+✔ media dedup by SHA-256, integrity detects missing, relink fixes it (19.250668ms)
+✔ .jmcp portable bundle round-trips into a second library (52.076459ms)
+✔ zip parser rejects path traversal and zip bombs (0.941837ms)
+✔ PCM codecs round-trip (1.299925ms)
+✔ 60-minute segmented PCM stream: bounded writes, range read, peaks (1977.895999ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2428.609231

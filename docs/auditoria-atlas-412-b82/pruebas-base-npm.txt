@@ -1,0 +1,382 @@
+
+> jmc-studio-atlas@4.1.2 test
+> node scripts/build-native-cpp.mjs --if-missing && node --import tsx --test src/utils/studioLogic.test.ts src/utils/atlas.test.ts src/utils/production.test.ts src/utils/audioPrecision.test.ts src/utils/sessionPlayback.test.ts src/utils/sequentialVideo.test.ts src/utils/nativeVideo.test.ts src/utils/goldenTransport.test.ts tests/velocity-fx-parity.test.mjs tests/signal-dsp-routing.test.mjs tests/long-session-memory.test.mjs tests/smart-engine.test.mjs tests/atlas-321-acceptance.test.mjs tests/signal-stability-351.test.mjs tests/field-fixes-353.test.mjs tests/unified-workflow-354.test.mjs tests/unified-core-reconstruction.test.mjs tests/unified-core-recovery.test.mjs tests/audio-arch-3543-certification.test.mjs tests/phase4-frontend-unification.test.mjs tests/atlas-412-unification.test.mjs && node --test tests/server-security.test.cjs tests/atlas-reliability.test.cjs tests/atlas-production.test.cjs tests/atlas-audio-precision.test.cjs tests/native-render.test.mjs && node --test tests/startup.test.cjs && node --test tests/system-center.test.mjs && node --test tests/golden-signal.test.mjs experiments/velocity.test.mjs && node --test tests/storage-engine.test.mjs tests/vst3-host.test.mjs tests/signal-core.test.mjs tests/vst-catalog-100.test.mjs tests/vst3-gui-lifecycle.test.mjs tests/signal-live-322.test.mjs && node --test tests/e2e-full-integration.test.mjs tests/midi-native-324.test.mjs tests/signal-realtime-rt.test.mjs tests/workspace-layout-340.test.mjs && node --experimental-strip-types --test tests/midi-revolution-hn.test.mjs && node --test tests/phase1-stabilization.test.mjs tests/phase2-vst3-unified.test.mjs tests/phase3-unified-engine.test.mjs tests/atlas-40-unified-core.test.mjs tests/atlas-41-p0-owner-rec.test.mjs tests/atlas-41-p2-vst3-midi.test.mjs tests/atlas-41-p3-transport-capture.test.mjs tests/atlas-41-p4-catalog-ui.test.mjs tests/atlas-41-p6-certify-tool.test.mjs tests/atlas-411-unified-integration.test.mjs && node --test tests/phase5-certification-suite.test.mjs
+
+✔ late camera never shifts audible count-in anchor (1.545624ms)
+✔ cached SVG path exact and invalidates amplitude and offset (0.559143ms)
+✔ project decode sequential with order and no overlapping decodes (9.413379ms)
+✔ project decode stops on failure (0.444164ms)
+✔ visual frequency does not depend on audio settings (0.245561ms)
+✔ project summary excludes all binary data and counts only recorded camera takes (0.61841ms)
+✔ listing reads only projects_meta, never project media (33.864536ms)
+✔ warmup confirms start and stop without retaining data (0.572612ms)
+✔ warmup timeout stops encoder and rejects before count-in (5.713194ms)
+✔ warmup error cleans up (0.705798ms)
+✔ legacy unversioned and current schema readable, future schema rejected (0.311208ms)
+✔ hardware profiles preserve multichannel and nominal gain by default, support explicit alternatives (1.678069ms)
+✔ automation schedules only changed targets, even while a ramp is unfinished (0.696865ms)
+✔ transport envelope does not shift anchor or end, including very short buffers (0.417334ms)
+✔ internal gap remains silence with original frame count and smooth stereo edges (0.913604ms)
+✔ four taps yield 120 BPM; stale and duplicate taps are rejected (1.687323ms)
+✔ meter map follows 3/4 to 4/4 and tempo change; muted drum guide remains eligible (0.710275ms)
+✔ native source clock preserves project start, sync, trim and video advance (1.336536ms)
+✔ native decode dimensions preserve aspect and do not enlarge source; zoom requests more pixels (0.877711ms)
+✔ native float WAV keeps stereo PCM samples without normalizing or quantizing (0.613583ms)
+✔ native render maps moved segments to ordered output frames and original source times (0.577389ms)
+✔ VELOCITY uses production geometry for all seven templates and orientations, including logo and interval (2.319022ms)
+✔ VELOCITY falls back for missing frames, edits, effects, labels and decorations (0.535238ms)
+✔ frame clock has no accumulated drift at 24, 30 and 60 FPS (0.792085ms)
+✔ MP4 writer rejects missing codec configuration and non-monotonic video samples (0.581095ms)
+✔ MP4 sample tables and media boxes are present (1.990048ms)
+✔ WebM rejects invalid Opus header and includes duration, clusters and cues (1.324539ms)
+✔ scissor splits clip metadata without moving musical time and removal leaves a gap (0.84935ms)
+✔ VP8 live WebM handles unknown-size segment and adjacent clusters with exact timestamps (2.459748ms)
+✔ unsupported video lacing and truncated input reject instead of silently dropping frames (0.971889ms)
+✔ sequential decoder uses last frame at or before each requested timestamp, closes frames and rejects backwards seek (1.918002ms)
+✔ two scissor cuts and removal silence exactly the selected middle segment without moving samples or losing original (13.559628ms)
+✔ prepared PCM session plan retains MIDI/stem mix, offset, clips and solo on the same timeline for preview and render (6.684088ms)
+✔ audible clock uses output timestamp only when plausible and falls back to measured output latency (0.250589ms)
+✔ export ETA uses actual video frame throughput, not audio percent; WAV countdown and time formatting (0.464003ms)
+✔ moving a split segment preserves source samples and other clips; undo restores original (6.146112ms)
+✔ A/V VSTi take saves PCM separately from video and reopens with stereo samples and timeline offsets (16.804752ms)
+✔ getGridRects covers all 7 templates in both 16:9 and 9:16 without overlap or overflow (1.316277ms)
+✔ computeCoverCrop crops wide source for portrait target without distortion (0.218111ms)
+✔ faderToGain follows studio unity at 80 and silence at 0 (0.14945ms)
+✔ computeEffectiveAudible implements solo-in-place and mute correctly (0.179575ms)
+✔ computePlaybackStartOffset aligns negative and positive ms latency offsets (0.172974ms)
+✔ computeMetronomeTimings returns exact intervals and accents for 4/4, 3/4, and 6/8 (0.193234ms)
+✔ generateImpulseResponseSamples creates finite decaying stereo IR buffers for all room sizes (36.330268ms)
+✔ formatting helpers and project duration computation behave deterministically (0.383274ms)
+✔ computePlaybackStartOffset and computeRecordedTrimStartSec preserve pre-roll alignment (0.2037ms)
+✔ export quality presets compute monotonic bitrates, resolutions, and file sizes (1.123323ms)
+✔ stitchAndTrimPcmChunks aligns Beat 1 to sample 0 with exact pre-roll trim and late-start pad (0.734861ms)
+✔ detectPulseLatencyMs accurately detects loopback burst delay and rejects quiet noise (3.368525ms)
+✔ computeWaveformPeaks, mixTrackWaveforms, and normalizeLoopRange behave accurately (0.513195ms)
+✔ computeCoverCrop applies centered zoom crop accurately (0.093017ms)
+✔ computeVideoDriftCorrection ignores drift <= 40ms and corrects drift > 40ms with syncOffsetMs (0.163391ms)
+✔ analyzeReferenceTempo detects the guide BPM and returns a beat grid for overdub click-follow (11.413591ms)
+✔ analyzeReferenceTempo resolves common half-time autocorrelation locks (19.493518ms)
+✔ analyzeReferenceTempo follows gradual tempo changes instead of freezing one BPM (5.01005ms)
+✔ new and reset mixes default to mono with pan centered (0.094318ms)
+✔ composition layouts cover all recorded tracks with nonoverlapping in-bounds tiles (5.299626ms)
+✔ export aspect independent from studio and original layout retains slots (0.19076ms)
+✔ overdub at a timeline cursor uses the same clip start in playback, export and video drift (0.087398ms)
+✔ old stems leave all camera slots free and remain available at every grid size (0.920735ms)
+✔ a muted drum guide remains tempo master; manual and MIDI grids override it (0.337867ms)
+✔ reference import preserves recorded camera data and does not consume camera slots (4.129205ms)
+✔ export: only captured interval even with long guide (0.416312ms)
+✔ export: trimmed takes, silent gaps and offsets (0.215357ms)
+✔ video-only advance preserves PCM plan and range (0.211061ms)
+✔ A/V alignment recovers a known positive recorder pre-roll without moving PCM (24.129332ms)
+✔ A/V match refuses silence and ambiguous signals (6.959693ms)
+✔ signed measured image trim preserves musical interval (0.166896ms)
+✔ count-in shares the phase of a manually selected cursor and the beat map (0.126636ms)
+✔ export omits empty camera slots and deleted regions, preserves audio guides, and shares requested order across layouts (0.851142ms)
+✔ reordering focused composition swaps the visible tiles including the featured performer (0.396193ms)
+✔ A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI (no WAV), and DSP/Routing warnings (678.854119ms)
+✔ A06: O(blockSize) streaming 60-minute multi-track render never allocates totalFrames buffers (1530.426047ms)
+✔ P0-1: nativeMasterClock primes cleanly on Play/Seek/Stop and interpolates audibleSamplePos smoothly (2.780801ms)
+✔ P0-2: App.tsx removes conflicting 100ms hard-seek syncVideoElementToMasterClock loop (0.682914ms)
+✔ P0-3: Driver switch is explicitly blocked during active recording in atlas-device-manager.mjs (31.793904ms)
+✔ P0-4 & P1-1 & P1-2: Real C++ jmc-audio-engine supports 44.1->48kHz WAV resampling, Historia Negra 3/4->4/4 set_metronome_grid, and instant set_metronome(false) (315.074919ms)
+✔ P1-3: Camera preview in ASIO/WASAPI mode uses video-only getUserMedia without opening Chromium audio (0.91789ms)
+✔ P2-1: Piano Roll collective transposition preserves intervals, timing, velocity, channel, and [0..127] range (1.015725ms)
+✔ P2-2: ChannelInsertRack supports double-click reopen on both loaded VSTi and VST3 inserts (0.345869ms)
+✔ CORE LOCK: process-ready and stale telemetry cannot claim WebAudio output; persisted WASAPI is not silently normalized to WebAudio (0.180756ms)
+✔ CORE LOCK: overlapping engine startup shares one PID and desktop mode does not claim hardware MIDI (460.030656ms)
+✔ Group A — BUG-018 Physical Input Isolation (Cases A, B, C, D, E with Goertzel DFT) (1282.649439ms)
+✔ Group B — VST3 Host Contract (0xFFFFFFFC State ACK, Multi-Point ParamQueue, vst3-lab.mjs) (146.933461ms)
+✔ Group C — 32-byte JMCK Hardware Clock + Multi-Track Simultaneous JMCI FX Taps (Section 30) (306.019357ms)
+✔ Group D — Structural Source Guards (BUG-018 Single Source of Truth, Non-Destructive REC, Mixed Playback) (1.461571ms)
+✔ F02.1: Variable-meter 3/4 bar 1 followed by 4/4 bars (Historia Negra shape) places downbeat accents at 0, 3, 7, 11 (never 0, 4, 8, 12) (1.5975ms)
+✔ F02.2: Control 4/4, 4/4->2/4->4/4, compound 6/8, simultaneous tempo+meter change, and offset/trim shift (0.311478ms)
+✔ F03 & F05: 3 simultaneous MIDI+VSTi tracks (Ch 1 Piano, Ch 2 Bass, Ch 10 Drums) render independently with solo/mute isolation and natural release tail after Note Off (43.326079ms)
+✔ Golden Signal start/mid/end impulse alignment across 8 layers with DSP + bounded memory (259.839514ms)
+✔ Fase 4: Studio One invariants — SELECT_TRACK/CAMERA & plugin load/editor NEVER mutate MON or REC (1.27122ms)
+✔ Fase 4: Single plugin catalog — AtlasBrowserDock, MixerPanel, SystemWorkspace, ReferencePanel all use usePluginCatalog (0.891011ms)
+✔ Fase 4: NativeMasterClock interpolates C++ absSamplePos and syncVideoElementToMasterClock enforces 40ms threshold (2.242448ms)
+✔ all 20 SIGNAL DSP processors exist, produce finite audio and genuinely alter signal (46.053166ms)
+✔ HPF attenuates 60 Hz while passing 4 kHz; Limiter caps ceiling with 64-sample look-ahead (3.932701ms)
+✔ BS.1770-4 LUFS, 4x True Peak, Phase Correlation and FFT Spectrum are accurate (29.130866ms)
+✔ SIGNAL ROUTING detects bus cycles and aligns parallel PDC paths to the exact sample (5.806522ms)
+✔ Sidechain ducking reduces target track when key track is loud (5.882474ms)
+✔ SIGNAL EDIT II: bidirectional trim, crossfade, gain/normalize, nudge, snap, automation, 100-step undo/redo (1.186886ms)
+✔ S01: Monotonic hrtime scheduler produces accurate cadence without setInterval truncation drift and reconfigures safely (323.365235ms)
+✔ S02: Pre-clip peak and clippedSamplesBeforeLimit are measured honestly before smooth soft limiting (14.696471ms)
+✔ S03: LiveVstOutputProcessor enforces JMCP framing, preroll watermark, crossfade recovery, and corrupt packet rejection (9.350635ms)
+✔ S04/S05/S06/S07: VST3 bus negotiation, real ProcessContext transport updates, and safe route replacement preserving active stream (75.206196ms)
+✔ S08/S10: Real vocal monitoring with ChannelFX works with transport STOPPED, writes dry WAV incrementally, applies -6 dB live, and mutes cleanly on OFF (9.880486ms)
+✔ S09: First-class multi-track MIDI session (0 WAVs, 0 camera takes) computes exact duration and renders audible VSTi audio (6.30139ms)
+✔ S11: Workspace layouts default to Inspector hidden across all modules and force inspector=false on startup load (0.571811ms)
+✔ ModelManager verifies SHA-256, rejects tampered models, and enforces GTX 1050 3 GB VRAM guard (2.327485ms)
+✔ SMART ENGINE analyzes Key, Chords and Structure from real harmonic WAV (144.3155ms)
+✔ SMART ENGINE Audio-to-MIDI (mono & poly) detects real pitches and writes valid .mid SMF (291.657026ms)
+✔ SMART ENGINE spectral denoiser reduces stationary noise floor measurably (127.19907ms)
+✔ MIDI Studio quantizes, transposes and exports valid Standard MIDI bytes (2.060481ms)
+✔ BUG-001: loadHardware persists all native ASIO/WASAPI/buffer/SR/output-pair settings across restarts (2.159007ms)
+✔ BUG-001 & BUG-002: AtlasDeviceManager opens 64-smp full-duplex, reconfigures safely, rejects invalid backend without silent fallback, and calibrates loopback accurately (227.174409ms)
+✔ BUG-003 Cases A-C: Mono mic on Ch 1 monitors equally in BOTH ears at Center, Hard-Left at -1, Hard-Right at +1 (934.029125ms)
+✔ BUG-003 Cases D-G: True Stereo separation, simultaneous true-mono WAV capture, strict Mute & Solo in C++17 duplex (1270.317564ms)
+✔ BUG-004: Virtual instruments sound immediately with transport stopped, honor monitor OFF/AUTO/ON, strict Mute, and simultaneous vocal monitor (20.166488ms)
+✔ BUG-005: VST3 stream supports 0xFFFFFFFC live state reload without process restart & implements IPlugInterfaceSupport + full ProcessContext (6.856136ms)
+✔ BUG-003/004/006: Electron autoplay switch, StudioAudioEngine mono preservation, worklet queue cap, and MixerPanel React Portal menu (0.620453ms)
+✔ BUG-008 & BUG-013: 5 consecutive REC/STOP cycles share single duplex session (0-based In 1 = ch 0) and close/disconnect invalidates bridge cleanly (753.574093ms)
+✔ BUG-016: Single Master Gain Authority — native duplex applies Master gain ONCE (unity pre-master from Node, zero double attenuation) (427.016135ms)
+✔ BUG-012 & BUG-017: Multi-channel monitor slots 0..3 + ASIO JMCI mic tap through ordered 2-insert VST3 FX chain with strict Mute (519.865121ms)
+✔ BUG-010, BUG-011, BUG-014: VSTi instanceId/stateBase64 hydration, coherent CC outputChannel remap, clip playback with MON OFF, and honest skipped reporting (25.196407ms)
+✔ BUG-015: Hardware ASIO JMCK clock drives signal-live-engine across 64/128/256/512 buffers with zero SPSC overruns and WS PCM gated (1004.888389ms)
+✔ BUG-009, BUG-015 WS Gate & Installer 3.5.4.3 structural contract verification (1.248517ms)
+✔ U01, U04, U05, U08: 4-track MIDI+VSTi atomic playback, non-destructive drumMap, isolated digital tap, VIENTOS group bus (no double-gain), and safe track/bus deletion (35.021692ms)
+✔ U10: Version 4.1.2 single source of truth & multi-theme splash coherence (no 3.1.0 stale text) (0.459166ms)
+✔ VELOCITY II validates 4K (3840x2160), 3600s and AMF (0.911742ms)
+✔ tileVisualFxFilters maps Visual FX parameters deterministically (1.896871ms)
+✔ Isolated VELOCITY decode->encode pipe produces verified CFR MP4 with Visual FX (450.389121ms)
+✔ FLAC export endpoint + VISION proxy/thumbnail generation (954.368225ms)
+✔ .cube 3D LUT parser and trilinear applier (0.763323ms)
+ℹ tests 131
+ℹ suites 0
+ℹ pass 131
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 6283.332793
+✔ capture pool recycles transferred buffers for 100 batches without lost frames (14.345004ms)
+✔ exhausted capture pool reports dropped frames and maintains clock after recycling (7.996959ms)
+✔ master pool fails explicitly on exhaustion and reports no success (80.805778ms)
+✔ master transfer recycle preserves exact samples and counts overs (93.644294ms)
+✔ gate bypass preserves stereo bit-for-bit and enabled gate opens and releases smoothly (44.957685ms)
+✔ meter is silent and measures all sample peaks, overs and invalid values (29.231074ms)
+✔ master capture trims to exact integer sample frames, preserves stereo and batch ordering (18.632822ms)
+✔ master capture explicitly rejects discontinuities instead of shifting sample clock (1.447039ms)
+✔ master capture ends without waiting for batch to fill (1.047511ms)
+✔ PCM batching preserves 2048 stereo frames, mono duplication, gaps and flush ordering (6.468676ms)
+✔ PCM dispose stops processing and discards uncommitted samples (0.838984ms)
+✔ temporary cleanup preserves live, recent, unknown and model directories (31.191068ms)
+✔ native rejects invalid dimensions, engine, time and frame count (1.122021ms)
+✔ native reader reassembles short chunks exactly and rejects truncated data (3.111408ms)
+✔ native verifies actual frame count, dimensions, FPS and audio duration (0.303857ms)
+native synthetic 320x240 / 30fps / 2s / 2 sources: 743 ms {
+  frames: 60,
+  fps: 30,
+  duration: 2,
+  videoDuration: 2,
+  audioDuration: 2,
+  videoRate: 754008,
+  audioRate: 190690,
+  encoder: 'cpu'
+}
+✔ FFmpeg integration: two sequential sources, exact CFR MP4, stereo audio, cancellation and cleanup (1497.82702ms)
+✔ NVENC API mismatch is explicit and retains QSV fallback (1.522235ms)
+✔ NVENC alternate requires successful encoding before selection (0.352649ms)
+✔ persistent trace retains stdout, full stderr, command and real exit code (2.087511ms)
+✔ VELOCITY resolves server-owned source IDs, ignoring client paths and offsets (0.813968ms)
+✔ VELOCITY API: direct CPU MP4, malformed request rejection, download and cleanup (992.652091ms)
+✔ local server status, host, CSRF, malformed URL and authenticated shutdown (283.939107ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2743.664586
+✔ native intro starts before engine, opens main after 1.2s (11.225194ms)
+✔ slow loading is not cut off or given another 1.2s delay (1.996457ms)
+✔ load failure closes splash and reports error (2.087601ms)
+✔ home startup defaults, preserves explicit recording preference (2.730997ms)
+✔ versioned icon has seven sizes (0.193344ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 69.102419
+✔ reject malformed or incompatible native data; preserve unavailable counters (1.178754ms)
+✔ native executable yields real counters on supported platform (7.066215ms)
+✔ AMF configuration accepted; unsupported engine rejected (0.294694ms)
+✔ encoder probe actually runs H.264 encodes; CPU works and AMF falls back when unavailable (1512.822626ms)
+✔ System Center HTTP rejects unauthorized and foreign-origin requests; returns native report (184.666979ms)
+✔ DSP native process changes real samples; rejects invalid parameters and malformed WAV (6.712635ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1840.059701
+velocity isolated CPU 320 240 1 0.149
+velocity isolated CPU 320 240 2 0.166
+velocity isolated CPU 320 240 3 0.287
+velocity isolated CPU 320 240 4 0.172
+velocity isolated CPU 320 240 5 0.202
+velocity isolated CPU 320 240 6 0.203
+velocity isolated CPU 320 240 8 0.224
+velocity isolated CPU 240 320 1 0.106
+velocity isolated CPU 240 320 2 0.128
+velocity isolated CPU 240 320 3 0.255
+velocity isolated CPU 240 320 4 0.145
+velocity isolated CPU 240 320 5 0.178
+velocity isolated CPU 240 320 6 0.187
+velocity isolated CPU 240 320 8 0.255
+✔ all 14 grid/orientation cases compose a real CPU MP4 with exact frames and stereo audio (3957.520439ms)
+✔ reject malformed or overlapping geometry and preserve exact single process args (2.18212ms)
+✔ golden detector rejects silence, asymmetry and shifted clicks (32.860092ms)
+golden AV peak error ms [ -0.2500000000000193, -0.24999999999985278 ]
+golden AV peak error ms [ -0.2500000000000193, -0.24999999999985278 ]
+✔ actual FFmpeg encoder and isolated fast graph preserve AV marks and stereo RMS (892.379846ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4039.509111
+✔ engine binary present and reports version / backends (10.195539ms)
+✔ devices: synthetic interface is explicitly flagged as non-physical (2.984491ms)
+✔ 18-channel capture (UMC1820-shaped): every channel lands in its own file, bit-identical timing, zero overruns (114.739914ms)
+✔ arming a subset records only those channels (e.g. inputs 1,2,9 and 18) (29.665193ms)
+✔ PCM24 files are valid and quantisation error < 2^-23 (30.971465ms)
+✔ disk stall with a tiny ring reports overruns honestly instead of hiding data loss (1515.415316ms)
+✔ disk stall with the default 2 s ring is absorbed with zero loss (1514.854826ms)
+✔ stop command ends an open-ended realtime take cleanly and finalises WAV headers (715.338838ms)
+✔ out-of-range armed channel and unknown backend produce clean errors (6.24639ms)
+✔ LIVE-03: Persistent realtime VST3 monitor changes gain live (-6.02 dB) while recording untouched DRY RAW WAV (33.998809ms)
+✔ LIVE-04: Two simultaneous MIDI controllers route independently to two persistent VSTi streams with zero cross-bleed, hotplug Panic, and clip recording (11.876061ms)
+✔ LIVE-05: Storage Manager rejects unsafe paths, migrates with SHA-256 verification preserving source, and cleans only regenerable cache (5.548393ms)
+✔ WAL + FULL sync + foreign keys are active (19.076355ms)
+✔ built-in templates seeded and instantiable (31.950185ms)
+✔ save / version / restore / duplicate / delete project (25.640863ms)
+✔ media dedup by SHA-256, integrity detects missing, relink fixes it (25.744035ms)
+✔ .jmcp portable bundle round-trips into a second library (53.009823ms)
+✔ zip parser rejects path traversal and zip bombs (0.857482ms)
+✔ PCM codecs round-trip (1.046369ms)
+✔ 60-minute segmented PCM stream: bounded writes, range read, peaks (1953.990157ms)
+✔ LIVE-02: 100+ mixed candidates scan isolates bad modules, classifies x86/VST2/invalid, caches incrementally, and persists across restart (49.860455ms)
+✔ FIX-09: Supervised VST3 GUI handshake, single-window focus, GUI->audio -6.02 dB sync, dual-instance isolation, and zero orphans (215.196199ms)
+✔ LIVE-04 IMidiMapping: PolySynth responds to CC11 Expression and CC64 Sustain via real VST3 host stream (9.052758ms)
+✔ host binary and bundled reference plugins are built (7.178811ms)
+✔ scan discovers FX, instrument and fault plugins (classes, vendor, categories) (12.227079ms)
+✔ info exposes parameters, buses and PDC latency (8.787798ms)
+✔ PDC: impulse emerges delayed by the reported latency and is realigned when compensated (13.34965ms)
+✔ parameter automation is real DSP: -6.02 dB gain halves the amplitude; bypass restores unity (21.90734ms)
+✔ state save/restore reproduces the same sound (11.274427ms)
+✔ VSTi: MIDI note renders a 440 Hz tone exactly at the scheduled sample and releases (9.912594ms)
+✔ polyphony: a triad is louder than one note and contains three pitches (19.165396ms)
+✔ crash isolation: null-write inside the plugin kills only the child; Node keeps running (5.869515ms)
+✔ crash isolation: abort() and hangs are contained (watchdog + hard kill) (1010.882378ms)
+✔ NaN output from a misbehaving plugin is counted and sanitized, never written as NaN (4.630723ms)
+✔ missing / invalid plugin reports a clean error instead of crashing (3.136494ms)
+✔ live stream: blocks round-trip, latency reported, events + params applied; crash faults the session only (11.796325ms)
+ℹ tests 36
+ℹ suites 0
+ℹ pass 36
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4002.935931
+✔ E2E Full Integration against live studio.mjs: VST3/VSTi lifecycle + allowlist, SIGNAL CORE multichannel recording, SQLite 3.0.1 migration & .jmcp (811.669394ms)
+✔ D01 & Section 33: Electron main.cjs permits WebMIDI strictly on local origin while midiLiveService enforces sysex:false, hardening stays intact, and version 4.1.2 is coherent (1.37998ms)
+✔ MIDI-01/MIDI-02/MIDI-07: 3-track SMF with CC11/CC64/PitchBend + 3/4->4/4 + tempo change parses & round-trips without WAV (6.632918ms)
+✔ MIDI-05/MIDI-06/MIDI-08: Signal Live MIDI clip sequencer handles CC chase on seek, loop wrap, and Stop/Panic with 0 stuck notes (2.765769ms)
+✔ RT-01/RT-02/RT-12: Continuous realtime PCM output sink via WebSocket delivers non-zero audio with transport STOPPED, enforces origin security, and isolates multi-device MIDI (137.703439ms)
+✔ 3.5.0 WorkspaceLayoutManager defines 7 workspaces with clean defaults and prevents duplicate inspectors (1.450514ms)
+✔ 3.5.0 CSS enforces Precision Shell grid, exact 36/52/56/184/28px metrics, and horizontal atlas-shell-body (1.949849ms)
+✔ 3.5.0 Design System tokens define all 15 mandatory Precision Workspace hex colors (0.411705ms)
+✔ 3.5.0 SIGNAL CONSOLE enforces 96px standard, 76px compact, 116px Master, 4-stage Smart Session, and 10-section System Center (1.289447ms)
+✔ 3.5.0 closed docks return null (0px reserved) and bottom dock uses adaptive clamp height (0.493796ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3148.472778
+✔ HN-02/HN-03/HN-04: Structural 6-track / 24-lane / PPQ 15360 / 3/4->4/4 fixture yields 6 musical tracks (NOT 24!) and preserves all lanes, velocity=1, CC=1 (6.199351ms)
+✔ HN-07: Lossless canonical SMF export round-trips PPQ 15360, 6 tracks, 3/4->4/4, notes, velocity=1, CC=1, and PitchBend (5.995967ms)
+✔ HN-09/HN-10: Format 0 multi-channel split, running status, SMPTE rejection, truncated SMF rejection, and explicit note limit without silent truncation (1.157412ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 164.397993
+✔ [CI_INTEGRATION] ATLAS 4.0: Separated clocks, Group Buses (cycle check + zero double-sum), WAV clip, invalid input, and honest physical backend error (174.234154ms)
+✔ [CI_INTEGRATION] ATLAS 4.0: Clean shutdown in studio.mjs (no premature 300ms exit) and Diagnostico_ATLAS.cmd exists (0.564942ms)
+✔ P0-INTEGRATION: Unified owner opens device, monitors In 1, and records/stops/fetches WAV on the SAME PID & epoch (zero legacy proc mismatch) (615.689095ms)
+✔ Native VSTi takes capture selected Pre-FX stereo PCM on the existing device clock (996.93075ms)
+✔ Phase 2 INTEGRATION: VSTi + Live MIDI + FX Insert run inside single jmc-audio-engine PID with real audio peak (zero legacy stream/gui spawns) (307.188803ms)
+✔ Phase 3 INTEGRATION: Scheduled future targetDeviceSamplePos + non-destructive preserveRaw manifest (zero sample trimming) (417.34453ms)
+✔ Phase 4 CATALOG: Deep folders (>6), symlinks with loop guard, CLAP/DLL classification, and CSV/JSON inventory report (26.972477ms)
+✔ Phase 4 UI: MixerPanel has ZERO duplicate PluginBrowserDrawer mount (single JMC Browser in AtlasBrowserDock) (5.410084ms)
+✔ Phase 6 CERTIFY TOOL: --backend asio on Linux returns BLOCKED (exit 2) without synthetic fallback and writes --report JSON (52.247707ms)
+✔ Phase 6 CERTIFY TOOL: --backend synthetic explicit self-test writes PASS JSON report with physicalValidated=false (1667.200941ms)
+✔ ATLAS 4.1.1: Track 0 (Vocal/MANTRA path) FX insert + bypass + PreFX/PostFX Signal Trace + WAV playback (MON OFF) + MIDI clip playback (no no_vsti_stream) (203.137352ms)
+✔ ATLAS 4.1.1: Professional VST3 classification (Instrument vs Fx) via jmc-vst3-scanner (7.152732ms)
+✔ Fase 1: zero fs.writeSync in signal-live-engine.mjs audio loop and strict routeBudgetMs (1.49541ms)
+✔ Fase 1: signal-live-ws.mjs uses per-track inFlightTracks Set (0.308524ms)
+✔ Fase 1: atlas-device-manager.mjs resets loopback before pulse and restores full inputTapsList (0.456912ms)
+✔ Fase 1: cleanAtlasJobs removes expired flac-XXXXXX directories from dead owners (9.166566ms)
+✔ Fase 1: storage-engine.mjs sanitizes Content-Disposition filename (0.519755ms)
+✔ Fase 1: desktop/main.cjs uses 1200ms splash and awaits shutdown() up to 2500ms on before-quit (0.166184ms)
+✔ Fase 1: version.json is synchronized across package.json, desktop/package.json and runtime (0.327913ms)
+✔ Fase 2: Steinberg VST3 SDK 3.8+ MIT license attribution exists (0.900135ms)
+✔ Fase 2: jmc-vst3-scanner scans real VST3 bundles out-of-process and emits canonical JSON (4.305945ms)
+✔ Fase 2 Gate: Vst3UnifiedInstance produces real signal (RMS > -40 dBFS) with editor open & closed on ONE instance + real state hydration (4.435476ms)
+✔ Fase 3: Node RT mixing is completely bypassed when unifiedEngineActive is enabled (1.532654ms)
+✔ Fase 3: Strict UMC1820 Mono Isolation (In 2 ch 1 injected -> Track 1 Mono In 1 ch 0 peak === 0.0) (212.277884ms)
+✔ Fase 3: Real VSTi + VST3 Insert + automatic PDC + Offline WAV bounce (Float32 & PCM24) (17.973589ms)
+✔ Fase 3: Loopback calibration + synchronized Overdub SPSC capture with < 1 ms residual alignment (393.773292ms)
+ℹ tests 26
+ℹ suites 0
+ℹ pass 26
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5114.228984
+✔ T-01: Real VST3 Signal + Editor HWND lifecycle on ONE unified instance (RMS > -40 dBFS open & closed) (6.05295ms)
+✔ T-02: Strict UMC1820 Mono Isolation (Track 1 Mono In 1 ch 0 MON ON, signal on In 2 ch 1 -> peak === 0.0) (160.286294ms)
+✔ T-03: Loopback Overdub / Clap Precision via Cross-Correlation (< 1.0 ms / <= 48 samples @ 48 kHz) (423.534129ms)
+✖ T-04: Realtime Stress (10s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz) (10031.022484ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 3
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 11889.217074
+
+✖ failing tests:
+
+test at tests/phase5-certification-suite.test.mjs:211:1
+✖ T-04: Realtime Stress (10s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz) (10031.022484ms)
+  AssertionError [ERR_ASSERTION]: T-04 FAIL: Expected xruns === 0, got 12
+
+  12 !== 0
+
+      at TestContext.<anonymous> (file:///workspace/JMC_STUDIO/JMC_Studio_ATLAS/tests/phase5-certification-suite.test.mjs:262:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 12,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+npm notice
+npm notice New major version of npm available! 11.19.1 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice
