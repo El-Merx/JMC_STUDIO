@@ -496,6 +496,7 @@ int main(int argc, char** argv) {
             os << "]";
             ack(true, os.str());
         } else if (cmd == "open_device") {
+            graph.setDiagnosticTestTone(false);
             PhysicalDriverConfig cfg;
             cfg.backend = jStr(msg, "backend", "synthetic");
             cfg.inputDeviceId = jStr(msg, "inputDeviceId", jStr(msg, "deviceId", ""));
@@ -525,6 +526,7 @@ int main(int argc, char** argv) {
                 ack(false, "\"error\":\"" + jsonEsc(err) + "\"");
             }
         } else if (cmd == "close_device") {
+            graph.setDiagnosticTestTone(false);
             driver.stop();
             ack(true);
         } else if (cmd == "configure_track") {

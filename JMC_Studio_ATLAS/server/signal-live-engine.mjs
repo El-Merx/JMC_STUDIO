@@ -1825,7 +1825,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   async function setDiagnosticControls({ testTone, diagnosticSynth } = {}) {
     const unifiedBridge = getUnifiedBridge();
     if (typeof testTone === 'boolean') {
-      if (unifiedEngineActive && unifiedBridge) {
+      if (unifiedEngineActive) {
+        if (!unifiedBridge) throw new Error('Salida nativa desconectada.');
         const result = await unifiedBridge.setDiagnosticTestTone(testTone);
         if (!result?.ok) throw new Error(result?.error || 'El motor unificado rechazo el tono de prueba.');
       }
@@ -2617,8 +2618,12 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   function panic(trackId = null) {
     let cleared = 0;
     diagVoices.clear();
-    testToneActive = false;
     const unifiedBridge = getUnifiedBridge();
+    if (testToneActive && unifiedBridge) {
+      void setDiagnosticControls({ testTone: false }).catch(error => { lastEngineError = String(error); });
+    } else {
+      testToneActive = false;
+    }
     for (const route of midiRoutes.values()) {
       if (trackId != null && String(route.trackId) !== String(trackId)) continue;
       const numericTid = parseNumTrackId(route.trackId);
@@ -2672,6 +2677,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     setNativeOutputActive,
     isNativeOutputActive,
     setUnifiedEngineActive(flag) {
+      if (unifiedEngineActive !== Boolean(flag)) testToneActive = false;
       unifiedEngineActive = Boolean(flag);
       if (unifiedEngineActive) stopRealtimeOutput();
       return { ok: true, unifiedEngineActive };
