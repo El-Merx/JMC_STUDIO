@@ -6,8 +6,8 @@ El HTML aprobado se conserva byte por byte con SHA-256 `e50545e3482361feec561513
 
 ## Resultados en Linux
 
-- TypeScript, Vite y compilación C++ nativa completados. La suite Node final pasó **253/253** sin omisiones, incluido un nuevo caso de persistencia de rutas VST desactivadas y retiro del catálogo que conserva el archivo físico. Los resultados de captura con UMC1820 se obtuvieron con un dispositivo sintético que reproduce su configuración de canales.
-- Chromium verificó 1366×768 a escala 1, 1093×614 a 1,25 y 911×512 a 1,5. La prueba con WebM de 7 segundos y tono de 440 Hz comprobó que el video sigue avanzando y conserva su elemento DOM al alternar Lienzo → Mezcla → Lienzo. También comprobó selección independiente del armado, acople de una sola consola, edición Audio/A/V/Video, inserción, reordenación y retiro de efectos del Rack, identidad de la instancia VSTi de referencia y creación y deshacer de notas MIDI. [Registro](evidencia/chromium-linux.txt)
+- TypeScript, Vite y compilación C++ nativa completados. La suite Node de la primera publicación pasó **253/253** sin omisiones, incluido un nuevo caso de persistencia de rutas VST desactivadas y retiro del catálogo que conserva el archivo físico. Los resultados de captura con UMC1820 se obtuvieron con un dispositivo sintético que reproduce su configuración de canales.
+- Chromium verificó 1366×768 a escala 1, 1093×614 a 1,25 y 911×512 a 1,5. La prueba con WebM de 7 segundos y tono de 440 Hz comprobó que el video sigue avanzando y conserva su elemento DOM al alternar Lienzo → Mezcla → Lienzo. También comprobó selección independiente del armado, acople de una sola consola, edición Audio/A/V/Video, inserción, reordenación y retiro de efectos del Rack, identidad de la instancia VSTi de referencia creación y deshacer de notas MIDI, y SIGNAL TRACE desde Mezcla con una sola consola. [Registro](evidencia/chromium-linux.txt)
 - El flujo de consulta de mezcla desde Lienzo pasa de dos cambios de espacio para entrar y volver a cero. El espacio permanece en Lienzo al acoplar y plegar la consola. Las dos pulsaciones siguen siendo necesarias con el panel inicialmente cerrado. Otros recorridos carecen aún de una comparativa de clics.
 
 ## T-04 y rendimiento
@@ -20,13 +20,23 @@ Misma prueba de diez segundos, 48 kHz, 128 muestras, ocho canales de captura, do
 | Estabilización, corrida aislada | 0 | Sin cifra registrada | Aprobada |
 | Canvas, primera suite que llegó a T-04 | 7 | Sin cifra registrada | 252/253 |
 | Canvas, corrida aislada con diagnóstico | 0 | 0,082 ms | Aprobada |
-| Canvas, suite final | 0 | 0,599 ms | 253/253 |
+| Canvas, suite de primera publicación | 0 | 0,599 ms | 253/253 |
+| Canvas, repetición de alcance ampliado | 6 | 1,049 ms | 252/253 |
 
-En la corrida aislada, el grupo de control de CPU registró cero periodos de limitación. En la suite final registró cinco periodos y unos 269 ms acumulados para todo el contenedor. Esa medición carece de resolución por callback y no atribuye cada XRun a la cuota de CPU. La rama conserva el código nativo de la estabilización. La variación observada impide atribuir una mejora de tiempo real al rediseño. [Mediciones previas de tres VSTi y un FX con codificación concurrente](../auditoria-atlas-412-b82/RESULTADOS.md) · [T-04 aislada](evidencia/t04-aislada-linux.txt) · [Suite final](evidencia/suite-linux.txt)
+En la corrida aislada, el grupo de control de CPU registró cero periodos de limitación. En la suite que pasó registró cinco periodos y unos 269 ms acumulados para todo el contenedor. Esa medición carece de resolución por callback y no atribuye cada XRun a la cuota de CPU. En la suite que registró seis XRuns hubo cuatro periodos y unos 167 ms. Otra corrida se detuvo antes de T-04 por la autocertificación sintética de Fase 6. Ejecutada aisladamente, esa autocertificación pasó a 256 muestras con cero XRuns y p99 de 0,100 ms. La rama conserva el código nativo de la estabilización. La variación observada impide atribuir una mejora de tiempo real al rediseño. [Mediciones previas de tres VSTi y un FX con codificación concurrente](../auditoria-atlas-412-b82/RESULTADOS.md) · [T-04 aislada](evidencia/t04-aislada-linux.txt) · [Suite que pasó](evidencia/suite-linux.txt) · [Suite con XRuns](evidencia/suite-linux-con-xruns.txt)
+
+La sonda de tres PolySynth con 25.000 notas por pista y un ChannelFX de referencia se repitió tres veces por condición a 128 muestras. Hubo 64 muestras de PDC en todas las corridas y 120 cuadros en cada codificación concurrente.
+
+| Condición | p99 mediano en estabilización / Canvas | Ticks CPU medianos del motor | XRuns totales |
+|---|---:|---:|---:|
+| Audio | 0,112 / 0,132 ms | 10 / 9 | 4 / 0 |
+| Audio y codificación 720p30 | 0,087 / 0,082 ms | 8 / 9 | 1 / 1 |
+
+Las cifras están dentro de la variación de las corridas de un mismo motor. [Sonda y comparativa de estabilización](../auditoria-atlas-412-b82/RESULTADOS.md) · [Datos de Canvas](evidencia/tres-vsti-fx-linux.json)
 
 ## Verificación pendiente
 
-- La prueba de Windows desde código fuente usa Electron y el motor MSVC. El push de Canvas activa esa validación. El instalador queda reservado para una ejecución explícita de CI después de validar el mismo código.
+- La primera CI Windows completó compilación MSVC, Node y Python. Falló el recorrido de Electron desde código fuente. Los endpoints de descarga del log y del artefacto respondieron HTTP 403. La segunda corrida añade el diagnóstico como anotación del job. [Primera ejecución Windows](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47255553643)
 - Faltan la prueba física de MANTRA, ASIO/WASAPI, UMC1820 y cámara, la latencia de extremo a extremo y ampliar la comprobación de identidad de VSTi a presets, bypass y GUI nativa.
 - Las cadenas de bus y Máster se configuran para el render de mezcla existente. Falta conectarlas a la monitorización nativa en directo y conservar orden mixto DSP/VST3 entre grupos.
 - Falta completar y verificar el recorrido único de abrir, cargar plugins, grabar, reemplazar, editar, mezclar, guardar, reabrir y exportar en Windows. El acceso al Rack desde Edición A/V conserva el canal seleccionado.
