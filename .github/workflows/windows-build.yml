@@ -1,6 +1,11 @@
 name: ATLAS 4.1.2 Windows x64 MSVC Unified Engineering
 on:
   workflow_dispatch:
+    inputs:
+      package_installer:
+        description: Generate the Canvas V5 installer after verification
+        type: boolean
+        default: false
   push:
     branches: [main, 'engineering/**', 'refactor/**']
   pull_request:
@@ -134,7 +139,15 @@ jobs:
         run: |
           node --import tsx experiments/benchmark.mjs ../ci-evidence/benchmark-smoke --smoke 2>&1 | Tee-Object -FilePath ../ci-evidence/benchmark-smoke.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Canvas V5 Electron integration from source
+        if: (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5'
+        shell: pwsh
+        run: |
+          $appDir = Join-Path $env:GITHUB_WORKSPACE 'JMC_Studio_ATLAS\desktop'
+          node JMC_Studio_ATLAS/tests/electron-ui-e2e.mjs --electron $env:JMC_BENCH_ELECTRON --app $appDir --evidence ci-evidence 2>&1 | Tee-Object -FilePath ci-evidence/canvas-source-e2e.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Assemble and verify precompiled payload (ATLAS 4.1.2)
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
         shell: pwsh
         run: |
           node release/generate-sbom.mjs 2>&1 | Tee-Object -FilePath ci-evidence/sbom.log
@@ -150,11 +163,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
       - name: Deployment smoke on clean CI runner and update/rollback fixture
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
         shell: pwsh
         run: |
           ./release/smoke-deploy.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
       - name: Real Electron UI E2E against installed 4.1.2 Setup.exe (A08)
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
         shell: pwsh
         run: |
           $target = Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
@@ -164,6 +179,7 @@ jobs:
           node JMC_Studio_ATLAS/tests/electron-ui-e2e.mjs --electron $electronExe --app $appDir --evidence ci-evidence 2>&1 | Tee-Object -FilePath ci-evidence/electron-ui-e2e.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Real Interactive GUI Setup test (NO --silent) with screenshots
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
         shell: pwsh
         run: |
           $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -189,7 +205,7 @@ jobs:
           path: ci-evidence/
           if-no-files-found: warn
       - name: Upload Windows x64 ATLAS 4.1.2 Unified Installer
-        if: success()
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
         uses: actions/upload-artifact@v4
         with:
           name: atlas-4.1.2-setup-${{ github.run_id }}

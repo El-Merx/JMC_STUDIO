@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const base = process.env.JMC_CANVAS_URL ?? 'http://127.0.0.1:13011';
+const debug = process.env.JMC_CANVAS_CDP ?? 'http://127.0.0.1:13119';
+const page = await fetch(`${debug}/json/new?about:blank`, {method: 'PUT'}).then(response => response.json());
+assert.ok(page, 'A disposable Chromium CDP tab is required');
+const socket = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => {
+  socket.addEventListener('open', resolve, { once: true });
+  socket.addEventListener('error', reject, { once: true });
+});
+const pending = new Map();
+const errors = [];
+let sequence = 0;
+socket.addEventListener('message', ({data}) => {
+  const message = JSON.parse(data);
+  if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails);
+  const request = pending.get(message.id);
+  if (!request) return;
+  pending.delete(message.id);
+  if (message.error) request.reject(new Error(message.error.message));
+  else request.resolve(message.result);
+});
+function send(method, params = {}) {
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    pending.set(id, {resolve, reject});
+    socket.send(JSON.stringify({id, method, params}));
+  });
+}
+async function evaluate(expression) {
+  const reply = await send('Runtime.evaluate', {expression, awaitPromise: true, returnByValue: true, userGesture: true});
+  assert.equal(reply.exceptionDetails, undefined, JSON.stringify(reply.exceptionDetails));
+  return reply.result.value;
+}
+async function wait(expression, description) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const value = await evaluate(expression);
+    if (value) return value;
+    await delay(60);
+  }
+  assert.fail(description);
+}
+const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+const view = async name => {
+  await click(`[data-testid="nav-ws-${name}"]`);
+  await wait(`document.querySelector('.canvas-v5')?.dataset.workspace === '${name}'`, name);
+};
+const edit = async name => {
+  await evaluate(`[...document.querySelectorAll('.reset-view-switch button')].find(button => button.textContent === '${name}').click()`);
+};
+try {
+  await send('Runtime.enable');
+  await send('Storage.clearDataForOrigin', {origin: new URL(base).origin, storageTypes: 'all'});
+  await send('Page.navigate', {url: base});
+  await wait('document.querySelector(".canvas-v5") !== null', 'React did not mount');
+  for (const [width, height, deviceScaleFactor] of [[1366,768,1],[1093,614,1.25],[911,512,1.5]]) {
+    await send('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor,mobile:false});
+    const geometry = await wait(`(() => {
+      const rect = selector => document.querySelector(selector)?.getBoundingClientRect();
+      const top=rect('.canvas-header'), rail=rect('.canvas-rail'), deck=rect('.canvas-transport'), main=rect('.atlas-shell-body');
+      if (!top||!rail||!deck||!main||innerWidth!==${width}) return null;
+      const control = [...document.querySelectorAll('.canvas-transport button')].find(node => node.getAttribute('aria-label')?.startsWith('Reproducir'));
+      const r = control?.getBoundingClientRect();
+      return {top:top.top, rail:rail.right, main:main.left, floor:main.bottom, transport:deck.top,
+              bottom: deck.bottom, play: r ? r.width > 18 && r.right <= innerWidth : false, width:main.width};
+    })()`, `layout at ${width}`);
+    assert.ok(geometry.rail <= geometry.main + 1 && geometry.floor <= geometry.transport + 2, JSON.stringify(geometry));
+    assert.ok(geometry.top >= 0 && geometry.bottom <= height && geometry.play && geometry.width > 600, JSON.stringify(geometry));
+    console.log('Canvas geometry',width,height,deviceScaleFactor,geometry);
+  }
+  await send('Emulation.setDeviceMetricsOverride', {width:1366,height:768,deviceScaleFactor:1,mobile:false});
+  await view('record');
+  await wait('document.querySelector(`[aria-label="Inspector de toma"]`) !== null', 'Capture inspector missing');
+  const armed = await evaluate('document.querySelector(`[data-armed="true"]`)?.dataset.testid');
+  await click('[data-testid="video-tile-1"] .canvas-select-take');
+  assert.equal(await evaluate('document.querySelector(`[data-armed="true"]`)?.dataset.testid'), armed);
+  assert.equal(await evaluate('document.querySelector(`[aria-label="Cámara seleccionada"]`).value'), '1');
+  assert.equal(await evaluate('document.querySelectorAll(".flagship-rec-dock").length'), 0);
+  await click('[data-testid="canvas-toggle-mixer"]');
+  await wait('document.querySelectorAll(`.canvas-mixer-dock [data-testid="signal-console"]`).length === 1', 'Canvas mixer did not dock');
+  assert.equal(await evaluate('document.querySelector(".canvas-v5").dataset.workspace'), 'record');
+  await click('[data-testid="canvas-toggle-mixer"]');
+  await evaluate('void (window.__canvasStage = document.querySelector(`[data-testid="multitrack-stage"]`))');
+  if (process.env.JMC_CANVAS_FIXTURE) {
+    const {root} = await send('DOM.getDocument');
+    const {nodeId} = await send('DOM.querySelector', {nodeId: root.nodeId, selector: '[data-testid="video-tile-0"] input[type=file]'});
+    assert.ok(nodeId);
+    await send('DOM.setFileInputFiles', {nodeId, files: [process.env.JMC_CANVAS_FIXTURE]});
+    await wait('Boolean(document.querySelector(`[data-testid="video-tile-0"][data-has-take="true"] video`))', 'Fixture video did not load');
+    await evaluate('void (window.__canvasVideo = document.querySelector(`[data-testid="video-tile-0"] video`))');
+    await click('.canvas-transport button[aria-label^="Reproducir"]');
+    const start = await wait('window.__canvasVideo.currentTime > 0.15 && window.__canvasVideo.currentTime', 'Fixture never started');
+    await view('mix');
+    await wait(`window.__canvasVideo.currentTime > ${start + .15}`, 'Media clock did not advance after leaving Canvas');
+    await view('record');
+    assert.equal(await evaluate('window.__canvasVideo === document.querySelector(`[data-testid="video-tile-0"] video`)'), true);
+    await click('.canvas-transport button[aria-label^="Detener"]');
+  }
+  await view('edit');
+  await edit('Audio');
+  await wait('Boolean(document.querySelector(".jmc-editor-workspace")) && document.querySelector(".jmc-stage").hidden', 'Audio-only edit');
+  await edit('A/V');
+  await wait('!document.querySelector(".jmc-stage").hidden && Boolean(document.querySelector(".jmc-editor-workspace"))', 'Linked A/V edit');
+  await edit('Video');
+  await wait('!document.querySelector(".jmc-stage").hidden && !document.querySelector(".jmc-editor-workspace")', 'Video-only edit');
+  assert.equal(await evaluate('window.__canvasStage === document.querySelector(`[data-testid="multitrack-stage"]`)'), true);
+  await view('mix');
+  await wait('document.querySelectorAll(`[data-testid="signal-console"]`).length === 1', 'Single mixer');
+  await click('[data-testid="mixer-add-instrument"]');
+  await view('rack');
+  await wait('document.querySelector(`[data-testid="signal-dsp-rack"]`) && !document.querySelector(".jmc-console-view")', 'Dedicated rack');
+  for (const option of [1, 2]) {
+    await evaluate(`(() => {
+      const field = document.querySelector('[data-testid="canvas-add-dsp"]');
+      field.selectedIndex = ${option};
+      field.dispatchEvent(new Event('change', {bubbles: true}));
+    })()`);
+    await wait(`document.querySelectorAll('.canvas-rack-only .flagship-dsp-device').length === ${option}`, 'DSP insert was not added');
+  }
+  const labels = () => evaluate('[...document.querySelectorAll(".canvas-rack-only .flagship-dsp-device header strong")].map(node => node.textContent)');
+  const chain = await labels();
+  assert.equal(chain.length, 2);
+  await click('.canvas-insert-actions button[aria-label$="a la derecha"]');
+  assert.deepEqual(await labels(), [...chain].reverse());
+  await view('mix');
+  await view('rack');
+  assert.deepEqual(await labels(), [...chain].reverse());
+  await view('piano');
+  await wait('document.querySelectorAll(`[data-testid="midi-piano-roll-modal"]`).length === 1', 'Dedicated Piano Roll');
+  await click('[data-testid="piano-roll-add-note"]');
+  await wait('document.querySelector(`[data-testid="midi-piano-roll-modal"] h2 + p`).textContent.includes("1 notas")', 'MIDI note was not added');
+  await click('[data-testid="toggle-atlas-inspector"]');
+  await wait('Boolean(document.querySelector(`[aria-label="Inspector de notas"] input`))', 'Note inspector did not expose selected note fields');
+  await click('[data-testid="piano-roll-undo"]');
+  await wait('document.querySelector(`[data-testid="midi-piano-roll-modal"] h2 + p`).textContent.includes("0 notas")', 'MIDI undo failed');
+  assert.deepEqual(errors, []);
+  console.log('Canvas navigation and mount continuity passed.');
+} finally {
+  socket.close();
+  await fetch(`${debug}/json/close/${page.id}`);
+}

@@ -182,7 +182,7 @@ try {
       const trr = transport.getBoundingClientRect();
       const sr = shell.getBoundingClientRect();
       const str = statusBar.getBoundingClientRect();
-      const navButtons = [...topNav.querySelectorAll('button')];
+      const navButtons = [...topNav.querySelectorAll('[data-testid^=nav-ws-]')];
       const navRect = topNav.getBoundingClientRect();
       const autoBtn = document.querySelector('[data-testid="metronome-auto-toggle"]');
       const autoRect = autoBtn ? autoBtn.getBoundingClientRect() : null;
@@ -203,7 +203,12 @@ try {
         navOverflowPx: Math.round(topNav.scrollWidth - topNav.clientWidth),
         clippedButtons,
         autoToggleVisible: Boolean(autoRect && autoRect.width > 30 && autoRect.height > 18),
-        hasPermanentSidebar: Boolean(document.querySelector('[data-testid="atlas-sidebar"]')),
+        hasPermanentSidebar: topNav.classList.contains('canvas-rail'),
+        railRight: Math.round(navRect.right),
+        transportTop: Math.round(trr.top),
+        titleTop: Math.round(tbr.top),
+        statusTop: Math.round(str.top),
+        transportBottom: Math.round(trr.bottom),
         statusBarH: Math.round(str.height),
         shellLeft: Math.round(sr.left),
         shellRight: Math.round(sr.right),
@@ -219,28 +224,30 @@ try {
     homeInfo.browserOpen ||
     homeInfo.inspectorOpen ||
     homeInfo.dockOpen ||
-    homeInfo.hasPermanentSidebar ||
-    homeInfo.topNavCount !== 7 ||
+    !homeInfo.hasPermanentSidebar ||
+    homeInfo.topNavCount !== 9 ||
     homeInfo.clippedButtons.length > 0 ||
     homeInfo.navOverflowPx > 2 ||
     !homeInfo.autoToggleVisible ||
     homeInfo.homeHeight < 280 ||
     homeInfo.titleBarH < 48 ||
-    homeInfo.titleBarH > 125 ||
-    Math.abs(homeInfo.statusBarH - 28) > 2 ||
-    homeInfo.shellLeft > 2
+    homeInfo.titleBarH > 50 ||
+    Math.abs(homeInfo.statusBarH - 24) > 2 ||
+    Math.abs(homeInfo.shellLeft - homeInfo.railRight) > 2 ||
+    Math.abs(homeInfo.statusTop - homeInfo.transportBottom) > 2 ||
+    homeInfo.transportTop < homeInfo.viewportH - 115 || homeInfo.titleTop !== 0
   ) {
     throw new Error('3.5.3 Flagship Glass Shell / F01 / F02 regression detected: ' + JSON.stringify(homeInfo));
   }
   recordStep('home_render_flagship_353', homeInfo);
   fs.writeFileSync(path.join(evidenceDir, 'e2e-353-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
-  // F01: Also verify 1024x600 compact desktop viewport keeps all 7 nav buttons unclipped & AUTO visible
+  // F01: Also verify 1024x600 compact desktop viewport keeps all 9 nav buttons unclipped & AUTO visible
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 600, deviceScaleFactor: 1, mobile: false });
   const compactNav = await waitUntil(cdp, `(() => {
     const nav = document.querySelector('[data-testid="atlas-top-nav"]');
-    const btns = [...(nav?.querySelectorAll('button') || [])];
-    if (btns.length !== 7) return null;
+    const btns = [...(nav?.querySelectorAll('[data-testid^=nav-ws-]') || [])];
+    if (btns.length !== 9) return null;
     const nr = nav.getBoundingClientRect();
     const clipped = btns.filter(b => { const r = b.getBoundingClientRect(); return r.right > window.innerWidth || r.right > nr.right + 1 || r.width < 20; }).map(b => b.textContent?.trim());
     const autoBtn = document.querySelector('[data-testid="metronome-auto-toggle"]');
@@ -290,11 +297,11 @@ try {
   await cdp.eval(`document.querySelector('[data-testid="status-toggle-trace"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-bottom-dock"]')`, 'Bottom dock closed cleanly (0px)');
 
-  // 1c. Verify Grabación (S11: recordInspector MUST start false!), Edición (clean + horizontal Browser/Inspector), Smart Session, Exportación, Sistema
+  // 1c. Verify Grabación (S11: capture inspector visible without a second input panel), Edición (clean + horizontal Browser/Inspector), Smart Session, Exportación, Sistema
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
   const recordGeo = await waitUntil(cdp, `(() => {
     const st = document.querySelector('.jmc-stage');
-    const dock = document.querySelector('[data-testid="record-input-dock"]');
+    const dock = document.querySelector('[aria-label="Inspector de toma"]');
     if (!st || !dock) return null;
     const r = st.getBoundingClientRect();
     const shell = document.querySelector('[data-record-inspector]');
@@ -302,11 +309,11 @@ try {
       width: Math.round(r.width),
       height: Math.round(r.height),
       inputDockVisible: true,
-      dupInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
+      dupInspector: document.querySelectorAll('[aria-label="Inspector de toma"]').length !== 1 || Boolean(document.querySelector('[data-testid="record-input-dock"]')),
       recordInspectorAttr: shell?.getAttribute('data-record-inspector'),
     };
   })()`, 'Grabación stage + input dock geometry');
-  if (recordGeo.width < 600 || recordGeo.height < 280 || recordGeo.dupInspector || recordGeo.recordInspectorAttr !== 'false') {
+  if (recordGeo.width < 600 || recordGeo.height < 280 || recordGeo.dupInspector || recordGeo.recordInspectorAttr !== 'true') {
     throw new Error('Grabación layout or S11 default inspector regression: ' + JSON.stringify(recordGeo));
   }
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
@@ -320,19 +327,19 @@ try {
   await waitUntil(cdp, `document.querySelector('.jmc-app')?.getAttribute('data-editor-mode') === 'video'`, 'Edición Video mode');
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-video.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
-  await cdp.eval(`([...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'Sincronización'))?.click(); true;`);
-  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="sync-summary-panel"]'))`, 'Edición Sync mode');
+  await cdp.eval(`([...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'A/V'))?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('.jmc-app')?.dataset.editorMode === 'sync'`, 'Edición A/V mode');
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-inspector"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="sync-summary-panel"]'))`, 'A/V inspector');
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-sync.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
-  await cdp.eval(`([...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'Audio'))?.click(); true;`);
-  await waitUntil(cdp, `document.querySelector('.jmc-app')?.getAttribute('data-editor-mode') === 'audio'`, 'Return to Edición Audio mode');
 
   // Open Browser + Inspector in Edición and prove mathematically they sit HORIZONTALLY side-by-side (never stacked vertically!)
-  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]')?.click(); document.querySelector('[data-testid="toggle-atlas-inspector"]')?.click(); true;`);
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]')?.click(); true;`);
   const editDockGeo = await waitUntil(cdp, `(() => {
     const b = document.querySelector('[data-testid="atlas-browser-dock"]');
     const m = document.querySelector('[data-testid="atlas-shell-main"]');
-    const i = document.querySelector('[data-testid="atlas-smart-inspector"]');
+    const i = document.querySelector('[data-testid="sync-summary-panel"]');
     if (!b || !m || !i) return null;
     const br = b.getBoundingClientRect();
     const mr = m.getBoundingClientRect();
@@ -354,7 +361,7 @@ try {
     throw new Error('Horizontal side-by-side dock invariant violated: ' + JSON.stringify(editDockGeo));
   }
   await cdp.eval(`document.querySelector('[data-testid="reset-atlas-layout"]')?.click(); true;`);
-  await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-browser-dock"]') && !document.querySelector('[data-testid="atlas-smart-inspector"]')`, 'Reset layout restores clean Edición');
+  await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-browser-dock"]') && !document.querySelector('[data-testid="sync-summary-panel"]')`, 'Reset layout restores clean Edición');
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-smart"]')?.click(); true;`);
   const smartStepsCount = await waitUntil(cdp, `document.querySelectorAll('[data-testid="smart-session-steps"] > div').length === 4 ? 4 : null`, 'Smart Session 4-stage header');
@@ -464,7 +471,7 @@ try {
 
   const tabAudit = await cdp.eval(`(() => {
     const nav = document.querySelector('nav.jmc-fx-nav');
-    const labels = [...(nav?.querySelectorAll('button') || [])].map(b => b.textContent?.trim() || '');
+    const labels = [...(nav?.querySelectorAll('[data-testid^=nav-ws-]') || [])].map(b => b.textContent?.trim() || '');
     const forbidden = ['Consola', 'Native FX', 'SIGNAL DSP', 'VST3 / VSTi'].filter(f => labels.includes(f));
     return { labels, forbidden };
   })()`);
@@ -512,6 +519,7 @@ try {
     return playBtn && !playBtn.disabled ? { playEnabled: true } : null;
   })()`, 'S09 Play button enabled for MIDI-only session');
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
+  await cdp.eval(`[...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'A/V')?.click(); true;`);
   const midiClipTimeline = await waitUntil(cdp, `(() => {
     const clip = document.querySelector('[data-testid^="timeline-midi-clip-"]');
     if (!clip) return null;

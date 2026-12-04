@@ -208,7 +208,7 @@ test('T-03: Loopback Overdub / Clap Precision via Cross-Correlation (< 1.0 ms / 
   }
 });
 
-test(`T-04: Realtime Stress (${T04_DURATION_SEC}s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz)`, async () => {
+test(`T-04: Realtime Stress (${T04_DURATION_SEC}s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz)`, async (t) => {
   const bridge = createUnifiedEngineBridge();
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-cert-t04-'));
   try {
@@ -256,6 +256,14 @@ test(`T-04: Realtime Stress (${T04_DURATION_SEC}s soak: 8 rec channels + 2 VSTi 
     assert.equal(stopRec.ok, true);
     assert.equal(stopRec.files.length, 8, 'All 8 armed audio channels must be recorded to WAV');
 
+    t.diagnostic(JSON.stringify({
+      sampleRate: 48000,
+      blockSize: 128,
+      xruns: st.xruns,
+      overruns: st.overruns,
+      p99BlockMs: st.p99BlockMs,
+      recordFrames: stopRec.files.map(file => file.framesWritten),
+    }));
     const periodMs = (128 / 48000) * 1000; // 2.6667 ms
     const maxAllowedP99Ms = periodMs * 0.7; // 1.8667 ms
 

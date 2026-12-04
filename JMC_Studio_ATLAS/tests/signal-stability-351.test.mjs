@@ -361,10 +361,10 @@ test('S09: First-class multi-track MIDI session (0 WAVs, 0 camera takes) compute
   }
 });
 
-test('S11: Workspace layouts default to Inspector hidden across all modules and force inspector=false on startup load', () => {
+test('S11: Canvas layouts open the take inspector by default and preserve compatible panel choices', () => {
   const defaults = createDefaultWorkspaceLayouts();
   for (const [ws, panel] of Object.entries(defaults)) {
-    assert.equal(panel.inspector, false, `Workspace "${ws}" must default inspector=false`);
+    assert.equal(panel.inspector, ws === 'record', `Unexpected inspector default in "${ws}"`);
   }
   // Simulate saved localStorage with inspector: true from an older session
   const store = new Map([[WORKSPACE_LAYOUT_STORAGE_KEY, JSON.stringify({ edit: { browser: true, inspector: true, dock: false } })]]);
@@ -377,7 +377,7 @@ test('S11: Workspace layouts default to Inspector hidden across all modules and 
   };
   try {
     const loaded = loadWorkspaceLayouts();
-    assert.equal(loaded.edit.inspector, false, 'Startup load MUST keep inspector closed even if previously persisted open');
+    assert.equal(loaded.edit.inspector, true, 'Edición must restore its persisted inspector');
     assert.equal(loaded.edit.browser, true, 'Non-inspector preferences like browser remain intact');
   } finally {
     globalThis.window = prevWindow;

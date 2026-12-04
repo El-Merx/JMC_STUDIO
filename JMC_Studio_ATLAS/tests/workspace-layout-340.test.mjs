@@ -5,11 +5,13 @@ import path from 'node:path';
 
 const APP_DIR = path.resolve(import.meta.dirname, '..');
 
-test('3.5.0 WorkspaceLayoutManager defines 7 workspaces with clean defaults and prevents duplicate inspectors', () => {
+test('Canvas layout defines dedicated Rack and Piano workspaces with contextual inspectors', () => {
   const src = fs.readFileSync(path.join(APP_DIR, 'src/utils/workspaceLayout.ts'), 'utf8');
   assert.match(src, /jmc\.atlas\.workspaceLayouts\.v351/);
-  assert.match(src, /record:\s*\{[\s\S]*?allowInspector:\s*false/);
-  assert.match(src, /mix:\s*\{[\s\S]*?allowBrowser:\s*true[\s\S]*?allowInspector:\s*false/);
+  assert.match(src, /record:\s*\{[^}]*inspector:\s*true/);
+  assert.match(src, /piano:\s*\{[\s\S]*?allowInspector:\s*true/);
+  assert.match(src, /rack:\s*\{[\s\S]*?allowDock:\s*false/);
+  assert.match(src, /mix:\s*\{[\s\S]*?allowBrowser:\s*true[\s\S]*?allowInspector:\s*true/);
   assert.match(src, /system:\s*\{[\s\S]*?defaults:\s*\{\s*browser:\s*false,\s*inspector:\s*false,\s*dock:\s*false\s*\}/);
   assert.match(src, /home:\s*\{[\s\S]*?defaults:\s*\{\s*browser:\s*false,\s*inspector:\s*false,\s*dock:\s*false\s*\}/);
 });
