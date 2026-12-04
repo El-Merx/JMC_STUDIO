@@ -386,7 +386,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const fs = opts.sampleRate || 48000;
   const totalFrames = Math.max(0, Math.floor(opts.totalFrames));
-  const buses = (opts.buses ?? []).map(bus => bus.inserts ? {
+  const buses = (opts.buses ?? []).map(bus => bus.inserts?.length ? {
     ...bus,
     dspChain: bus.inserts.flatMap(insert => insert.kind === 'dsp' ? [insert.dsp] : []),
     vstInserts: bus.inserts.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []),
@@ -396,6 +396,14 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   const masterGain = opts.masterVolume ?? 1;
   const compensate = opts.compensateMasterLatency !== false;
   const anySolo = opts.tracks.some((t) => t.solo);
+
+  const requireAvailableFx = (target: string, slots: readonly VstPluginSlot[] = []) => {
+    const missing = slots.find(v => v.enabled && !v.bypassed && !v.isInstrument && (v.dryWet ?? 100) > 0 && v.missingOnSystem);
+    if (missing) throw new Error(`No se puede renderizar "${target}": falta el efecto "${missing.pluginName}".`);
+  };
+  requireAvailableFx('Máster', masterVst);
+  for (const bus of buses) if (!bus.muted) requireAvailableFx(bus.name, bus.vstInserts);
+  for (const track of opts.tracks) if (!track.muted && (!anySolo || track.solo)) requireAvailableFx(track.name, track.vstSlots);
 
   const hasBusVst = buses.some((b) => !b.muted && activeFxVstSlots(b.vstInserts).length > 0);
   const hasMasterVst = activeFxVstSlots(masterVst).length > 0;

@@ -3,6 +3,8 @@
  *
  * Strictly control plane (JSON over HTTP -> stdin/stdout). ZERO PCM audio traverses JS/Node.
  */
+import type { ChannelMixSettings } from '../types/studio';
+
 const H = { 'x-jmc-studio': '1' };
 
 export interface UnifiedVstDiag {
@@ -168,6 +170,16 @@ export const unifiedEngineClient = {
   },
   configureTrack(cfg: Record<string, unknown>) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'configure_track', ...cfg });
+  },
+  configureTrackDsp(trackId: number, mix: ChannelMixSettings) {
+    const slots = mix.inserts?.flatMap(item => item.kind === 'dsp' ? [item.dsp] : []) ?? mix.dspChain ?? [];
+    const inserts = slots.filter(slot => slot.enabled).map(slot => ({
+      id: slot.id,
+      dspType: slot.type,
+      wet: (slot.dryWet ?? 100) / 100,
+      params: slot.params,
+    }));
+    return this.sendCommand('configure_track_dsp_rack', { trackId, inserts });
   },
   configureBus(cfg: Record<string, unknown>) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'configure_bus', ...cfg });

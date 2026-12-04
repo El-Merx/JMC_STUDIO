@@ -275,6 +275,7 @@ struct EngineTrack {
     std::unique_ptr<Vst3UnifiedInstance> instrument;
     std::vector<std::unique_ptr<Vst3UnifiedInstance>> inserts;
     std::vector<uint8_t> insertBypassed;
+    std::vector<BusVstInsert> dspRack;
     PdcDelayLine pdcDelay;
     std::atomic<int32_t> chainLatencySamples{0};
 
@@ -334,7 +335,7 @@ public:
     // Bus Plugins
     bool loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
     bool unloadBusInsert(const std::string& busId, int slotIndex);
-    bool configureBusVstRack(const std::string& busId, const std::vector<BusVstInsertSpec>& specs, std::string& errOut);
+    bool configureBusVstRack(const std::string& busId, const std::vector<BusVstInsertSpec>& specs, std::string& errOut, int32_t trackId = -1);
 
     BusVstInsert* findBusRackInsert(const std::string& busId, const std::string& instanceId);
     bool openPluginEditor(int32_t trackId, bool isInstrument, int slotIndex, const std::string& title, std::string& errOut);

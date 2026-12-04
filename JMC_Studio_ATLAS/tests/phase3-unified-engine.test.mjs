@@ -455,3 +455,43 @@ test('Capture ring: native contiguous copy preserves PCM, overrun count, wrap an
   const out = execFileSync(bin, ['--capture-ring-only'], { encoding: 'utf8', timeout: 30000 });
   assert.match(out, /CAPTURE_RING_PASS/);
 });
+
+test('Track DSP: reverb processes recorded clips with input monitor off', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-track-dsp-'));
+  try {
+    const ok = async command => {
+      const result = await command;
+      assert.equal(result.ok, true, result.error);
+    };
+    await bridge.start();
+    await ok(bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128 }));
+    await ok(bridge.configureTrack({ trackId: 1, kind: 'audio', monitorEnabled: false, gain: 1 }));
+    await ok(bridge.setClipImpulse({ trackId: 1, startSample: 0, lengthSamples: 4800, impulseAt: 1000, amplitude: 0.5 }));
+    const bounce = async name => {
+      const outPath = path.join(directory, name + '.wav');
+      await ok(bridge.renderOfflineWav({ outPath, startSec: 0, endSec: 0.1 }));
+      return readMonoFloat32Wav(outPath).samples;
+    };
+    const dry = await bounce('dry');
+    assert.ok(dry[1000] > 0.3);
+    assert.ok(dry.subarray(1004).every(sample => sample === 0));
+    const setReverb = (id, preDelayMs) => ok(bridge.sendCommand({
+      cmd: 'configure_track_dsp_rack', trackId: 1,
+      inserts: [{ id, dspType: 'reverb', wet: 1, params: { roomSize: 0.8, preDelayMs } }],
+    }));
+    await setReverb('verb', 0);
+    const wet = await bounce('wet');
+    assert.equal(wet[1000], 0);
+    const firstReflection = wet.findIndex(sample => Math.abs(sample) > 0.0001);
+    assert.ok(firstReflection > 1004);
+    await setReverb('verb-fresh', 20);
+    const predelay = await bounce('predelay');
+    assert.equal(predelay.findIndex(sample => Math.abs(sample) > 0.0001), firstReflection + 960);
+    await ok(bridge.sendCommand({ cmd: 'configure_track_dsp_rack', trackId: 1, inserts: [] }));
+    assert.deepEqual(await bounce('bypass'), dry);
+  } finally {
+    await bridge.stop();
+    await fsp.rm(directory, { recursive: true, force: true });
+  }
+});

@@ -225,7 +225,7 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
                 lat += std::max<int32_t>(0, ins->latencySamples());
             }
         }
-        lat += busPathLatency(t->outputBusId);
+        lat += rackLatency(t->dspRack) + busPathLatency(t->outputBusId);
         t->chainLatencySamples.store(lat, std::memory_order_release);
         if (lat > maxLat) maxLat = lat;
     }
@@ -632,14 +632,22 @@ bool AudioGraphEngine::unloadBusInsert(const std::string& busId, int slotIndex) 
 
 bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
                                           const std::vector<BusVstInsertSpec>& specs,
-                                          std::string& errOut) {
+                                          std::string& errOut, int32_t trackId) {
     if (std::count_if(specs.begin(), specs.end(), [](const auto& spec) { return spec.dspType.empty(); }) > 8) {
         errOut = "El Rack nativo admite hasta ocho efectos VST3 por destino.";
         return false;
     }
 
     std::vector<BusVstInsert>* current = &masterRack_;
-    if (busId != "master") {
+    if (trackId >= 0) {
+        std::lock_guard<std::mutex> lock(graphMtx_);
+        auto* track = findTrackLocked(trackId);
+        if (!track || specs.size() > 64 || std::any_of(specs.begin(), specs.end(), [](const auto& spec) { return spec.dspType.empty(); })) {
+            errOut = "Pista o Rack DSP inválido.";
+            return false;
+        }
+        current = &track->dspRack;
+    } else if (busId != "master") {
         std::lock_guard<std::mutex> lock(graphMtx_);
         auto* bus = findBusLocked(busId);
         if (!bus) {
@@ -1493,6 +1501,8 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
             }
         }
+
+        processBusRack(t->dspRack, chL, chR, numFrames, tr);
 
         // Post-FX / Pre-fader peak meter
         float prePkL = 0.0f;

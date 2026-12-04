@@ -237,7 +237,7 @@ export async function processVstChainViaHost(
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);
     // compensate = false: preserve exact plugin delay so offlineMixRenderer aligns parallel paths once
     const rendered = await renderVst3Audio(instanceId, wavBytes, sampleRate, false, signal);
-    if (rendered.bypassed) continue;
+    if (rendered.bypassed) throw new Error(`El anfitrión omitió el efecto activo "${slot.pluginName}" en ${scopeKey}.`);
 
     const decoded = decodeWavToStereoFloat32(rendered.wav);
     const lat = Math.max(0, Math.round(rendered.latencySamples || 0));

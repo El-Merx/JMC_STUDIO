@@ -20,3 +20,20 @@ export function visualPlan(time:number,t:TrackState){
  return {...plan,mediaTimeSec:Math.max(0,pos),delayBeforePlaySec:plan.delayBeforePlaySec+Math.max(0,-pos)};
 }
 export function captureVideoTrim(pcmAligned:boolean,compensationSec:number){return pcmAligned?Math.max(0,Math.min(.5,.02+compensationSec)):0;}
+
+const videoCalibrationKey = (deviceId: string) => `jmc.video-advance.${deviceId}`;
+
+export function readVideoDeviceAdvance(deviceId: string | undefined): number {
+  if (!deviceId) return 0;
+  try {
+    const value = Number(localStorage.getItem(videoCalibrationKey(deviceId)));
+    return Number.isFinite(value) ? Math.max(-1000, Math.min(1000, value)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveVideoDeviceAdvance(deviceId: string, advanceMs: number) {
+  if (!deviceId || !Number.isFinite(advanceMs)) throw new Error('Calibración de cámara inválida.');
+  localStorage.setItem(videoCalibrationKey(deviceId), String(Math.max(-1000, Math.min(1000, advanceMs))));
+}

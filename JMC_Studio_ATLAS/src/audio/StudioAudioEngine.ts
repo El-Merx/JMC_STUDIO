@@ -1056,21 +1056,15 @@ export class StudioAudioEngine {
     tracks: readonly import('../types/studio').TrackState[],
     master: MasterSettings | null = this.lastMasterSettings
   ): boolean {
-    if (
-      (master?.buses?.length ?? 0) > 0 ||
-      (master?.dspChain?.some((s) => s.enabled) ?? false) ||
-      (master?.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false)
-    ) {
-      return true;
-    }
+    const enabledRack = (mix: Pick<ChannelMixSettings, 'inserts' | 'dspChain' | 'vstInserts'>) =>
+      mix.inserts?.length
+        ? mix.inserts.some(item => item.kind === 'dsp' ? item.dsp.enabled : item.vst.enabled && !item.vst.bypassed)
+        : Boolean(mix.dspChain?.some(slot => slot.enabled) || mix.vstInserts?.some(slot => slot.enabled && !slot.bypassed));
+    if (master && (master.buses?.length || enabledRack(master))) return true;
     return tracks.some(
       (t) =>
-        (t.mix.dspChain?.some((s) => s.enabled) ?? false) ||
-        (t.mix.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false) ||
-        Boolean(t.midiClip?.notes?.length && (
-          (t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed) ||
-          t.mix.vstInserts?.some(v => v.isInstrument && v.enabled && !v.bypassed)
-        )) ||
+        enabledRack(t.mix) ||
+        Boolean(t.midiClip?.notes?.length && t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed) ||
         (t.mix.auxSends?.some((a) => a.enabled) ?? false) ||
         Boolean(t.mix.busId && t.mix.busId !== 'master') ||
         (t.clipRegions?.length ?? 0) > 0 ||
@@ -1083,64 +1077,30 @@ export class StudioAudioEngine {
    * or sessionPlaybackPlan offsets without allocating totalFrames per track.
    */
   private buildBlockwiseTrackReader(
-    track: import('../types/studio').TrackState,
     buffer: AudioBuffer | null,
     delayBeforePlaySec: number,
     mediaTimeSec: number,
-    rangeStart: number,
     sr: number
-  ): ((startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void) | undefined {
+  ): OfflineTrackSource['readBlock'] {
     if (!buffer) return undefined;
+    // sessionPlaybackPlan already applies the edits to the source buffer.
     const srcL = buffer.getChannelData(0);
     const srcR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : srcL;
-    const srcLen = srcL.length;
-    const regions = track.clipRegions;
-
-    if (regions && regions.length > 0) {
-      return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
-        outL.fill(0, 0, count);
-        outR.fill(0, 0, count);
-        const blkStartSec = rangeStart + startFrame / sr;
-        const blkEndSec = rangeStart + (startFrame + count) / sr;
-        for (const reg of regions) {
-          const regTlStart = reg.timelineStart ?? reg.start;
-          const regDur = Math.max(0, reg.end - reg.start);
-          const regEnd = regTlStart + regDur;
-          if (regDur <= 0 || regEnd <= blkStartSec || regTlStart >= blkEndSec) continue;
-          const gainLin = Math.pow(10, (reg.gainDb || 0) / 20);
-          for (let i = 0; i < count; i++) {
-            const tSec = rangeStart + (startFrame + i) / sr;
-            if (tSec < regTlStart || tSec >= regEnd) continue;
-            const localSec = tSec - regTlStart;
-            const srcIdx = Math.round((reg.start + localSec) * sr);
-            if (srcIdx < 0 || srcIdx >= srcLen) continue;
-            let env = gainLin;
-            if (reg.fadeIn > 0 && localSec < reg.fadeIn) {
-              env *= localSec / reg.fadeIn;
-            }
-            const rem = regDur - localSec;
-            if (reg.fadeOut > 0 && rem < reg.fadeOut) {
-              env *= Math.max(0, rem / reg.fadeOut);
-            }
-            outL[i] += srcL[srcIdx] * env;
-            outR[i] += srcR[srcIdx] * env;
-          }
-        }
-      };
-    }
-
     const dstOffset = Math.max(0, Math.round(delayBeforePlaySec * sr));
-    const srcOffset = Math.max(0, Math.round(mediaTimeSec * sr));
-    return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
+    const srcOffset = mediaTimeSec * buffer.sampleRate;
+    const rateRatio = buffer.sampleRate / sr;
+    return (startFrame, count, outL, outR) => {
       for (let i = 0; i < count; i++) {
-        const tlFrame = startFrame + i;
-        if (tlFrame < dstOffset) {
-          outL[i] = 0;
-          outR[i] = 0;
+        const frame = startFrame + i - dstOffset;
+        const pos = srcOffset + frame * rateRatio;
+        const index = Math.floor(pos);
+        if (frame < 0 || index >= srcL.length || index < 0) {
+          outL[i] = outR[i] = 0;
         } else {
-          const idx = srcOffset + (tlFrame - dstOffset);
-          outL[i] = idx >= 0 && idx < srcLen ? srcL[idx] : 0;
-          outR[i] = idx >= 0 && idx < srcLen ? srcR[idx] : 0;
+          const next = Math.min(index + 1, srcL.length - 1);
+          const fraction = pos - index;
+          outL[i] = srcL[index] + fraction * (srcL[next] - srcL[index]);
+          outR[i] = srcR[index] + fraction * (srcR[next] - srcR[index]);
         }
       }
     };
@@ -1190,21 +1150,21 @@ export class StudioAudioEngine {
     const offlineSources: OfflineTrackSource[] = [];
 
     for (const { track, buffer, plan, audible } of planned) {
+      const inserts = track.mix.inserts?.length ? track.mix.inserts : undefined;
+      const vstSlots = inserts?.flatMap(item => item.kind === 'vst3' ? [item.vst] : []) ?? track.mix.vstInserts ?? [];
       const hasVstiMidi = Boolean(
         track.midiClip?.notes?.length &&
           (track.mix.vstiInstrument ||
-            track.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed))
+            vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed))
       );
-      const hasAudio = Boolean(buffer && (plan?.shouldPlay || (track.clipRegions?.length ?? 0) > 0));
+      const hasAudio = Boolean(buffer && plan?.shouldPlay);
       if (!hasAudio && !hasVstiMidi) continue;
 
       const reader = hasAudio
         ? this.buildBlockwiseTrackReader(
-            track,
             buffer,
             plan?.delayBeforePlaySec ?? 0,
             plan?.mediaTimeSec ?? 0,
-            rangeStart,
             sr
           )
         : undefined;
@@ -1218,8 +1178,8 @@ export class StudioAudioEngine {
         pan: track.mix.pan,
         outputBusId: track.mix.busId || 'master',
         auxSends: track.mix.auxSends ?? [],
-        dspSlots: track.mix.dspChain ?? [],
-        vstSlots: track.mix.vstInserts ?? [],
+        dspSlots: inserts?.flatMap(item => item.kind === 'dsp' ? [item.dsp] : []) ?? track.mix.dspChain ?? [],
+        vstSlots,
         sidechainSourceTrackId: track.mix.sidechainSourceTrackId ?? null,
         readBlock: reader,
         legacyEq:
@@ -1248,7 +1208,7 @@ export class StudioAudioEngine {
       buses,
       masterDsp,
       masterVst,
-      masterInserts: opts?.masterDsp || opts?.masterVst ? undefined : master?.inserts,
+      masterInserts: opts?.masterDsp || opts?.masterVst || !master?.inserts?.length ? undefined : master.inserts,
       masterVolume,
       compensateMasterLatency: true,
       signal: opts?.signal,

@@ -1,3 +1,5 @@
+import { createDefaultDspSlot } from '../audio/signalDspRack';
+
 export type GridTemplate = 1 | 2 | 3 | 4 | 5 | 6 | 8;
 
 export type AspectRatio = '16:9' | '9:16';
@@ -211,6 +213,7 @@ export interface ChannelMixSettings {
   eqMid: number;        // -12 to +12 dB
   eqHigh: number;       // -12 to +12 dB
   reverbSend: number;   // 0 to 100 (%)
+  capturedVideoDeviceId?: string;
   videoAdvanceMs?: number; // independent video-only calibration, milliseconds
   syncOffsetMs: number; // -500 to +500 ms
   gateEnabled: boolean; // Per-channel 85Hz HPF + smooth real-time noise gate
@@ -420,8 +423,15 @@ export function createDefaultExportVisual(): ExportVisualSettings {
   };
 }
 
+const DEFAULT_CHANNEL_DSP: readonly SignalDspProcessorType[] = [
+  'parametric_eq', 'compressor', 'reverb', 'delay', 'noise_gate', 'de_esser', 'limiter',
+];
+
 export function createDefaultMixSettings(): ChannelMixSettings {
+  const dspChain = DEFAULT_CHANNEL_DSP.map(type => ({ ...createDefaultDspSlot(type), enabled: false }));
   return {
+    dspChain,
+    inserts: dspChain.map(dsp => ({ id: dsp.id, kind: 'dsp', dsp })),
     volume: 80,
     pan: 0,
     stereoInput: false,

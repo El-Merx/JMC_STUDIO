@@ -159,6 +159,7 @@ public:
             dryLookR.resize(lookR.size());
         }
         if (type_ == Kind::reverb) {
+            delayL.resize(static_cast<size_t>(std::ceil(fs * 0.12)) + 1);
             constexpr int combTunings[] = {1116, 1188, 1277, 1356};
             constexpr int allPassTunings[] = {556, 441};
             auto prepare = [sampleRate](auto& stages, const auto& tunings, int offset, int minimum) {
@@ -334,10 +335,16 @@ private:
         break;
       }
       case Kind::reverb: {
-        const double fb = min(0.96, 0.5 + param("roomSize", 0.6) * 0.45);
+        const double decay = std::clamp(param("decaySec", 0), 0.0, 12.0);
+        const double fb = decay > 0 ? std::pow(0.001, 0.028 / decay) : min(0.96, 0.5 + param("roomSize", 0.6) * 0.45);
+        const int preDelay = static_cast<int>(std::lround(std::clamp(param("preDelayMs", 0), 0.0, 120.0) * fs / 1000));
+        const int delaySize = static_cast<int>(delayL.size());
         const double damp = param("damping", 0.45);
         for (int i = 0; i < n; i++) {
-          const double inp = (L[i] + R[i]) * 0.15;
+          const double input = (L[i] + R[i]) * 0.15;
+          const double inp = preDelay ? delayL[(delayIdx + delaySize - preDelay) % delaySize] : input;
+          delayL[delayIdx] = static_cast<float>(input);
+          delayIdx = (delayIdx + 1) % delaySize;
           double outL = 0, outR = 0;
           for (int c = 0; c < 4; c++) {
             auto& cl = combsL[c];

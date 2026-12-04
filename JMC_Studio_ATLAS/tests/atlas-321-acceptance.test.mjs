@@ -335,6 +335,18 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
     });
     assert.equal(rms(automated.left), 0, 'Master VST rendering must use automation at the range start');
 
+    await assert.rejects(
+      renderMixOfflineAsync({
+        sampleRate: sr,
+        totalFrames: 512,
+        tracks: [rangedTrack],
+        masterVst: [{ ...vstSlot, missingOnSystem: true }],
+        renderVstiTrack: renderVstiTrackViaHost,
+        processVstChain,
+      }),
+      /falta el efecto/
+    );
+
     const ffmpeg = process.env.JMC_FFMPEG || 'ffmpeg';
     assert.equal(spawnSync(ffmpeg, ['-version'], { stdio: 'ignore' }).status, 0);
     const nativeRender = '/api/native-render';

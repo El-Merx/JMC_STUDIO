@@ -109,6 +109,7 @@ export const SIGNAL_DSP_CATALOG: Record<SignalDspProcessorType, DspProcessorMeta
     params: [
       { key: 'roomSize', label: 'Size', min: 0.1, max: 0.98, step: 0.02, defaultValue: 0.6 },
       { key: 'damping', label: 'Damping', min: 0.05, max: 0.95, step: 0.05, defaultValue: 0.45 },
+      { key: 'decaySec', label: 'Decay (0 = Auto)', min: 0, max: 12, step: 0.1, defaultValue: 0, unit: 's' },
       { key: 'preDelayMs', label: 'Pre-Delay', min: 0, max: 120, step: 2, defaultValue: 12, unit: 'ms' },
     ],
   },
@@ -374,6 +375,7 @@ export class SignalDspRack {
       st.delayR = new Float32Array(maxLen);
     }
     if (slot.type === 'reverb') {
+      st.delayL = new Float32Array(Math.ceil(this.sampleRate * 0.12) + 1);
       st.combsL = COMB_TUNINGS.map((t) => ({ buf: new Float32Array(Math.max(32, Math.round(t * srScale))), idx: 0, lp: 0 }));
       st.combsR = COMB_TUNINGS.map((t) => ({ buf: new Float32Array(Math.max(32, Math.round((t + 23) * srScale))), idx: 0, lp: 0 }));
       st.apsL = AP_TUNINGS.map((t) => ({ buf: new Float32Array(Math.max(16, Math.round(t * srScale))), idx: 0 }));
@@ -571,11 +573,17 @@ export class SignalDspRack {
         break;
       }
       case 'reverb': {
-        const fb = Math.min(0.96, 0.5 + numParam(slot, 'roomSize', 0.6) * 0.45);
+        const decay = Math.max(0, Math.min(12, numParam(slot, 'decaySec', 0)));
+        const fb = decay ? Math.pow(0.001, 0.028 / decay) : Math.min(0.96, 0.5 + numParam(slot, 'roomSize', 0.6) * 0.45);
+        const preDelay = Math.round(Math.max(0, Math.min(120, numParam(slot, 'preDelayMs', 0))) * fs / 1000);
+        const delay = st.delayL!;
         const damp = numParam(slot, 'damping', 0.45);
         const combsL = st.combsL!, combsR = st.combsR!, apsL = st.apsL!, apsR = st.apsR!;
         for (let i = 0; i < n; i++) {
-          const inp = (L[i] + R[i]) * 0.15;
+          const input = (L[i] + R[i]) * 0.15;
+          const inp = preDelay ? delay[(st.delayIdx + delay.length - preDelay) % delay.length] : input;
+          delay[st.delayIdx] = input;
+          st.delayIdx = (st.delayIdx + 1) % delay.length;
           let outL = 0, outR = 0;
           for (let c = 0; c < combsL.length; c++) {
             const cl = combsL[c];

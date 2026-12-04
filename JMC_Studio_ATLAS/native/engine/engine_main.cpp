@@ -594,7 +594,7 @@ int main(int argc, char** argv) {
         } else if (cmd == "remove_bus") {
             bool ok = graph.removeBus(jStr(msg, "busId"));
             ack(ok);
-        } else if (cmd == "configure_bus_vst_rack") {
+        } else if (cmd == "configure_bus_vst_rack" || cmd == "configure_track_dsp_rack") {
             std::vector<BusVstInsertSpec> specs;
             const auto* inserts = jFind(msg, "inserts");
             if (!inserts || !inserts->isArray()) {
@@ -624,7 +624,13 @@ int main(int argc, char** argv) {
                 specs.push_back(std::move(spec));
             }
             std::string err;
-            const bool ok = graph.configureBusVstRack(jStr(msg, "busId"), specs, err);
+            const auto trackId = cmd == "configure_track_dsp_rack"
+                ? jNum(msg, "trackId", -1) : -1;
+            if (cmd == "configure_track_dsp_rack" && (trackId < 0 || trackId > INT32_MAX || std::floor(trackId) != trackId)) {
+                ack(false, "\"error\":\"Identificador de pista inválido.\"");
+                continue;
+            }
+            const bool ok = graph.configureBusVstRack(jStr(msg, "busId"), specs, err, static_cast<int32_t>(trackId));
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "load_bus_plugin") {
             std::string busId = jStr(msg, "busId");

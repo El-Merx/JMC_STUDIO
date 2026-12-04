@@ -14,7 +14,7 @@ import * as JsxU1 from "react/jsx-runtime";
 import {createDesktopExtras,captureRoute,inspectMidi,clearInspectedMidi,readRoute,streamMatches} from "./utils/desktopU1.mjs";
 import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from './utils/tempoAnalysis';
 import {matchRecordedAudio,plausibleAvMatch} from './utils/avAlign';
-import {exportRange,visualPlan,captureVideoTrim,type ExportScope} from './utils/avRange';
+import {exportRange,visualPlan,readVideoDeviceAdvance,saveVideoDeviceAdvance,type ExportScope} from './utils/avRange';
 import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMovedClips,clipExtent,clipSourceTime,clipVisible,regionStart,type ClipRegion} from './utils/clipEditing';
 import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
 import { recordingStart, trackEnd, type EditorMarker } from './utils/editorMath';
@@ -988,7 +988,10 @@ export default function App() {
             gain: faderToGain(t.mix.volume),
             pan: t.mix.pan,
           })
-          .catch(() => {});
+          .then(() => unifiedEngineClient.configureTrackDsp(t.id, t.mix))
+          .catch(error => {
+            if (!cancelled) setBannerNotice(`No se pudo sincronizar el DSP de "${t.name}": ${error.message}`);
+          });
       }
     }
 
@@ -1416,8 +1419,8 @@ export default function App() {
               solo: Boolean(t.mix.solo),
               gain,
               pan: t.mix.pan,
-            })
-            .catch(() => {});
+            });
+          await unifiedEngineClient.configureTrackDsp(t.id, t.mix);
 
           if (!isInst && t.audioBuffer) {
             // activeTracks already contains timeline PCM, including region moves, gaps and fades.
@@ -1616,6 +1619,7 @@ export default function App() {
       playbackStartAudioRef.current = anchorAudioTime;
       playbackBaseOffsetRef.current = fromSec;
       lastDriftFixMsRef.current.clear();
+      let lastDriftSeek = -Infinity;
       let lastUi=0; let lastVisual=0;
 
       const tick = () => {
@@ -1687,9 +1691,10 @@ export default function App() {
             const plan=visualPlan(visualElapsed,track);const target=plan.shouldPlay&&plan.delayBeforePlaySec===0?Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec):null;
             const drift=target===null?0:target-el.currentTime;
             try{
-              if(Math.abs(drift)>.10&&el.readyState>=3&&nowPerfMs-(lastDriftFixMsRef.current.get(track.id)??0)>1500){
+              if(target!==null&&Math.abs(drift)>.10&&el.readyState>=3&&nowPerfMs-lastDriftSeek>=160&&nowPerfMs-(lastDriftFixMsRef.current.get(track.id)??0)>1500){
+                lastDriftSeek=nowPerfMs;
                 lastDriftFixMsRef.current.set(track.id,nowPerfMs); el.playbackRate=1;
-                el.currentTime=Math.max(0,Math.min(target!,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):track.durationSec));
+                el.currentTime=Math.max(0,Math.min(target,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):track.durationSec));
               }else{const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}
             }catch{}
           });
@@ -1984,6 +1989,7 @@ export default function App() {
           vidStopPromise ? vidStopPromise.catch(() => null) : Promise.resolve(null),
         ]);
 
+        const captureCameraId = nativeVideoStreamRef.current?.getVideoTracks()[0]?.getSettings().deviceId;
         // Release any dedicated video-only stream opened solely for this ASIO/WASAPI take
         if (nativeVideoStreamRef.current && nativeVideoStreamRef.current !== hardware.liveStream) {
           nativeVideoStreamRef.current.getTracks().forEach((tr) => tr.stop());
@@ -2068,6 +2074,11 @@ export default function App() {
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
                   trimStartSec: hasValidVideo ? Math.max(0, avDeltaSec + trimOffset) : trimOffset,
+                  mix: {
+                    ...prevTrack.mix,
+                    capturedVideoDeviceId: hasValidVideo ? captureCameraId : undefined,
+                    videoAdvanceMs: hasValidVideo ? readVideoDeviceAdvance(captureCameraId) : 0,
+                  },
                   startSec: startOffsetSec,
                   recordedAtMs: recordedAt,
                   source: 'recorded',
@@ -2175,6 +2186,7 @@ export default function App() {
       recordingTrackIdRef.current = targetTrackId;
 
       const videoTracks = liveStream.getVideoTracks();
+      const captureCameraId = videoTracks[0]?.getSettings().deviceId;
       const processedAudioStream =
         recordAudioSource !== 'physical' && internalCaptureStreamRef.current?.getAudioTracks().length
           ? internalCaptureStreamRef.current
@@ -2358,7 +2370,11 @@ export default function App() {
                 nativeVstiWav: undefined,
                 durationSec: musicalDuration,
                 trimStartSec: videoTrim,
-                mix:{...t.mix,videoAdvanceMs:0},
+                mix: {
+                  ...t.mix,
+                  capturedVideoDeviceId: captureCameraId,
+                  videoAdvanceMs: readVideoDeviceAdvance(captureCameraId),
+                },
                 source: 'recorded',
                 startSec:recordFromRef.current, audioOnly:false, referenceInfo:undefined, clipRegions:undefined,
                 recordedAtMs: t.recordedAtMs ?? Date.now(),
@@ -4360,6 +4376,21 @@ export default function App() {
                     {d === 0 ? '0' : d > 0 ? `+${d}` : d}
                   </button>
                 ))}
+                {syncTrack.blob && syncTrack.mix.capturedVideoDeviceId && (
+                  <button
+                    type="button"
+                    className="flagship-btn sm"
+                    disabled={status === 'recording' || status === 'counting_in' || status === 'exporting'}
+                    onClick={() => {
+                      try {
+                        saveVideoDeviceAdvance(syncTrack.mix.capturedVideoDeviceId!, syncTrack.mix.videoAdvanceMs ?? 0);
+                        setBannerNotice('Ajuste de imagen guardado para futuras tomas de esta cámara.');
+                      } catch {
+                        setBannerNotice('No se pudo guardar el ajuste de la cámara.');
+                      }
+                    }}
+                  >Guardar para esta cámara</button>
+                )}
               </div>
             )}
           </div>
