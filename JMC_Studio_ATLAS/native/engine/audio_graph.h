@@ -1,4 +1,5 @@
 #pragma once
+#include "callback_profile.h"
 /**
  * JMC Studio ATLAS 4.0 — Unified C++ Audio Graph Engine.
  *
@@ -195,6 +196,7 @@ struct EngineTelemetrySnapshot {
     uint64_t cpuDeadlineMisses = 0;
     double lastXrunWallMs = 0.0;
     double lastXrunCpuMs = 0.0;
+    CallbackProfile lastXrunStages;
     uint64_t ringOverruns = 0;
     double lastBlockMs = 0.0;
     double p99BlockMs = 0.0;
@@ -404,7 +406,7 @@ private:
                               float* outMasterL,
                               float* outMasterR,
                               int32_t numFrames,
-                              bool isOffline) noexcept;
+                              bool isOffline, CallbackProfile* profile = nullptr) noexcept;
 
     Vst3UiThread& uiThread_;
 
@@ -489,6 +491,11 @@ private:
     std::atomic<uint64_t> cpuDeadlineMisses_{0};
     std::atomic<double> lastXrunWallMs_{0.0};
     std::atomic<double> lastXrunCpuMs_{0.0};
+    std::atomic<uint64_t> profileSequence_{0};
+    std::array<std::atomic<int64_t>, kCallbackStages> lastStageNs_{};
+    std::atomic<int64_t> longestPluginNs_{0};
+    std::atomic<int32_t> longestPluginTrack_{-1};
+    std::atomic<int32_t> longestPluginSlot_{-1};
     std::atomic<double> lastBlockMs_{0.0};
     static constexpr size_t kTimingRingSize = 512;
     static_assert(std::atomic<double>::is_always_lock_free, "RT timing requires lock-free atomic stores");

@@ -1175,7 +1175,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                                             float* outMasterL,
                                             float* outMasterR,
                                             int32_t numFrames,
-                                            bool isOffline) noexcept {
+                                            bool isOffline, CallbackProfile* profile) noexcept {
     const int64_t devPos = deviceSamplePos_.load(std::memory_order_relaxed);
     int32_t scheduledRecIntraOffset = 0;
     if (!isOffline && recordingScheduled_.load(std::memory_order_acquire)) {
@@ -1248,6 +1248,8 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         if (t->kind == TrackKind::Audio) {
             bool inputInvalid = false;
             if (!isOffline && t->input.enabled) {
+                {
+                const CallbackStageTimer timer(profile, CallbackStage::input);
                 if (!hwInputs || numHwInputs <= 0) {
                     inputInvalid = true;
                     std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
@@ -1272,8 +1274,11 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     else std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
                 }
 
+                }
+
                 // DRY PRE-INSERT RECORDING TAP TO LOCK-FREE SPSC RING
                 if (isRec && vstiTrackId == -2 && armed && blockEnd > recStart) {
+                    const CallbackStageTimer timer(profile, CallbackStage::capture);
                     const int32_t projOff = blockStart < recStart ? static_cast<int32_t>(recStart - blockStart) : 0;
                     const int32_t offset = std::max(projOff, scheduledRecIntraOffset);
                     const int32_t count = numFrames - offset;
@@ -1325,6 +1330,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             // Forward MIDI events to Audio FX inserts that accept MIDI input (e.g. Neural DSP MANTRA)
             // without converting the audio track into an instrument track.
             {
+                const CallbackStageTimer timer(profile, CallbackStage::midi);
                 RtMidiEvent ev{};
                 while (t->liveMidiQueue.pop(ev)) {
                     for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
@@ -1339,6 +1345,8 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
         } else {
             // INSTRUMENT / MIDI TRACK
+            {
+            const CallbackStageTimer timer(profile, CallbackStage::midi);
             RtMidiEvent ev{};
             while (t->liveMidiQueue.pop(ev)) {
                 const bool isReleaseEvent =
@@ -1361,9 +1369,14 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 }
             }
 
+            }
+
             if (t->instrument && t->instrument->isLoaded()) {
                 const int32_t busIdx = t->vstOutputBusIndex.load(std::memory_order_relaxed);
-                t->instrument->processBlock(nullptr, nullptr, chL, chR, numFrames, tr, busIdx);
+                {
+                    const CallbackStageTimer timer(profile, CallbackStage::instrument, t->trackId);
+                    t->instrument->processBlock(nullptr, nullptr, chL, chR, numFrames, tr, busIdx);
+                }
                 if (captureVsti && (vstiTrackId == -1 || t->trackId == vstiTrackId)) {
                     for (int32_t i = 0; i < numFrames; ++i) {
                         vstiRecordL_[i] += chL[i];
@@ -1392,6 +1405,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
             auto& ins = t->inserts[idx];
             if (!bypassed && ins && ins->isLoaded()) {
+                const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, static_cast<int32_t>(idx));
                 ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
             }
         }
@@ -1436,7 +1450,10 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
 
         // PDC Delay Line alignment
-        t->pdcDelay.processInPlace(chL, chR, numFrames);
+        {
+            const CallbackStageTimer timer(profile, CallbackStage::pdc);
+            t->pdcDelay.processInPlace(chL, chR, numFrames);
+        }
 
         if (!isOffline) {
             t->peakL.store(pkL, std::memory_order_relaxed);
@@ -1463,6 +1480,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
     for (auto* b : busEvalOrder_) {
+        const CallbackStageTimer timer(profile, CallbackStage::buses);
         float* bL = b->bufL.data();
         float* bR = b->bufR.data();
         for (auto& ins : b->inserts) {
@@ -1506,7 +1524,10 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
-    processBusRack(masterRack_, outMasterL, outMasterR, numFrames, tr);
+    if (!masterRack_.empty()) {
+        const CallbackStageTimer timer(profile, CallbackStage::masterRack);
+        processBusRack(masterRack_, outMasterL, outMasterR, numFrames, tr);
+    }
 
     // 3. Built-in C++ Metronome driven strictly by projectSamplePos (supports variable MIDI tempo/meter maps)
     if (!isOffline && isPlaying && metroEnabled_.load(std::memory_order_relaxed)) {
@@ -1628,6 +1649,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     }
 
     if (captureVsti) {
+        const CallbackStageTimer timer(profile, CallbackStage::capture);
         const int32_t offset = scheduledRecIntraOffset;
         const size_t pushed = vstiRecordRing_.push(vstiRecordL_.data() + offset, vstiRecordR_.data() + offset,
                                                   static_cast<size_t>(numFrames - offset));
@@ -1661,10 +1683,8 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
                                             float* const* hwOutputs,
                                             int32_t numHwOutputs,
                                             int32_t numFrames) noexcept {
-#if defined(__linux__)
-    timespec cpuStart{};
-    const bool measuringCpu = profileCallbackCpu_ && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuStart) == 0;
-#endif
+    CallbackProfile profile;
+    if (profileCallbackCpu_) profile.start = callbackCpuNs();
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t n = std::min<int32_t>(numFrames, maxBlockSize_.load(std::memory_order_relaxed));
 
@@ -1694,7 +1714,7 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
         return;
     }
 
-    processBlockInternal(hwInputs, numHwInputs, masterBufL_.data(), masterBufR_.data(), n, false);
+    processBlockInternal(hwInputs, numHwInputs, masterBufL_.data(), masterBufR_.data(), n, false, profile.start ? &profile : nullptr);
 
     if (hwOutputs && numHwOutputs >= 1) {
         if (hwOutputs[0]) std::memcpy(hwOutputs[0], masterBufL_.data(), sizeof(float) * static_cast<size_t>(n));
@@ -1721,17 +1741,22 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
     const double periodMs = (static_cast<double>(n) / std::max(8000.0, sr)) * 1000.0;
     if (elapsedMs > periodMs) {
         xruns_.fetch_add(1, std::memory_order_relaxed);
-#if defined(__linux__)
-        timespec cpuEnd{};
-        if (measuringCpu && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuEnd) == 0) {
-            const double cpuMs = (cpuEnd.tv_sec - cpuStart.tv_sec) * 1000.0 +
-                                 (cpuEnd.tv_nsec - cpuStart.tv_nsec) / 1e6;
+        const auto cpuEnd = profile.start ? callbackCpuNs() : 0;
+        if (cpuEnd >= profile.start && cpuEnd != 0) {
+            const double cpuMs = (cpuEnd - profile.start) / 1e6;
+            profileSequence_.fetch_add(1, std::memory_order_seq_cst);
             profiledXruns_.fetch_add(1, std::memory_order_relaxed);
             if (cpuMs > periodMs) cpuDeadlineMisses_.fetch_add(1, std::memory_order_relaxed);
             lastXrunWallMs_.store(elapsedMs, std::memory_order_relaxed);
             lastXrunCpuMs_.store(cpuMs, std::memory_order_relaxed);
+            for (size_t i = 0; i < kCallbackStages; ++i)
+                lastStageNs_[i].store(profile.stageNs[i], std::memory_order_relaxed);
+            longestPluginNs_.store(profile.longestPluginNs, std::memory_order_relaxed);
+            longestPluginTrack_.store(profile.longestPluginTrack, std::memory_order_relaxed);
+            longestPluginSlot_.store(profile.longestPluginSlot, std::memory_order_relaxed);
+            profileSequence_.fetch_add(1, std::memory_order_seq_cst);
         }
-#endif
+
     }
     rtCallbackActive_.store(false, std::memory_order_release);
 }
@@ -1873,8 +1898,22 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
     snap.xruns = xruns_.load(std::memory_order_relaxed);
     snap.profiledXruns = profiledXruns_.load(std::memory_order_relaxed);
     snap.cpuDeadlineMisses = cpuDeadlineMisses_.load(std::memory_order_relaxed);
-    snap.lastXrunWallMs = lastXrunWallMs_.load(std::memory_order_relaxed);
-    snap.lastXrunCpuMs = lastXrunCpuMs_.load(std::memory_order_relaxed);
+    const auto sequence = profileSequence_.load(std::memory_order_seq_cst);
+    if (sequence != 0 && sequence % 2 == 0) {
+        CallbackProfile stages;
+        const auto wallMs = lastXrunWallMs_.load(std::memory_order_relaxed);
+        const auto cpuMs = lastXrunCpuMs_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < kCallbackStages; ++i)
+            stages.stageNs[i] = lastStageNs_[i].load(std::memory_order_relaxed);
+        stages.longestPluginNs = longestPluginNs_.load(std::memory_order_relaxed);
+        stages.longestPluginTrack = longestPluginTrack_.load(std::memory_order_relaxed);
+        stages.longestPluginSlot = longestPluginSlot_.load(std::memory_order_relaxed);
+        if (profileSequence_.load(std::memory_order_seq_cst) == sequence) {
+            snap.lastXrunWallMs = wallMs;
+            snap.lastXrunCpuMs = cpuMs;
+            snap.lastXrunStages = stages;
+        }
+    }
     snap.lastBlockMs = lastBlockMs_.load(std::memory_order_relaxed);
 
     const size_t total = static_cast<size_t>(std::min<uint64_t>(snap.callbacksProcessed, kTimingRingSize));

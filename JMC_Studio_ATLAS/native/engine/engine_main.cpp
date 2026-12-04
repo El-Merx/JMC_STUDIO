@@ -108,6 +108,15 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
        << ",\"cpuDeadlineMisses\":" << s.cpuDeadlineMisses
        << ",\"lastXrunWallMs\":" << s.lastXrunWallMs
        << ",\"lastXrunCpuMs\":" << s.lastXrunCpuMs
+       << ",\"lastXrunStagesCpuMs\":{";
+    for (size_t i = 0; i < kCallbackStages; ++i) {
+        if (i) os << ',';
+        os << '\"' << kCallbackStageNames[i] << "\":" << s.lastXrunStages.stageNs[i] / 1e6;
+    }
+    os << "}"
+       << ",\"lastXrunPluginCpuMs\":" << s.lastXrunStages.longestPluginNs / 1e6
+       << ",\"lastXrunPluginTrack\":" << s.lastXrunStages.longestPluginTrack
+       << ",\"lastXrunPluginSlot\":" << s.lastXrunStages.longestPluginSlot
        << ",\"overruns\":" << s.ringOverruns
        << ",\"lastBlockMs\":" << s.lastBlockMs
        << ",\"p99BlockMs\":" << s.p99BlockMs
