@@ -139,6 +139,10 @@ try {
   }
   await view('mix');
   await wait('document.querySelectorAll(`[data-testid="signal-console"]`).length === 1', 'Single mixer');
+  await click('[data-testid="toggle-atlas-inspector"]');
+  await wait('document.querySelectorAll(`[aria-label="Inspector de mezcla"]`).length === 1', 'Single contextual mixer inspector');
+  await click('[aria-label="Cerrar inspector de mezcla"]');
+  await wait('!document.querySelector(`[aria-label="Inspector de mezcla"]`)', 'Mixer inspector remained mounted');
   await click('[data-testid="status-toggle-trace"]');
   await wait('Boolean(document.querySelector(`[data-testid="signal-trace-panel"]`))', 'SIGNAL TRACE did not open in Mezcla');
   assert.equal(await evaluate('document.querySelectorAll(`[data-testid="dock-tab-mixer_quick"]`).length'), 0);

@@ -605,14 +605,9 @@ try {
   await cdp.eval(`document.querySelector('[data-testid="toggle-dsp-rack"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="signal-dsp-rack"]')`, 'Horizontal DSP rack closes cleanly');
 
-  await cdp.eval(`(() => {
-    const nav = document.querySelector('nav.jmc-fx-nav');
-    const inspBtn = [...nav.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Inspector');
-    inspBtn?.click();
-    return true;
-  })()`);
-  await waitUntil(cdp, `Boolean(document.querySelector('.atlas-mix-inspector'))`, 'S11 Inspector opens on explicit user click');
-  await cdp.eval(`document.querySelector('.atlas-rightdock-close')?.click(); true;`);
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-inspector"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelectorAll('[aria-label="Inspector de mezcla"]').length === 1`, 'S11 Inspector opens on explicit user click');
+  await cdp.eval(`document.querySelector('[aria-label="Cerrar inspector de mezcla"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="console-right-dock"]')`, 'Right dock closes cleanly');
   await cdp.eval(`document.querySelector('[aria-label="Plegar JMC Browser"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('aside[aria-label="JMC Browser Universal"]')`, 'Single JMC Browser closes cleanly');
@@ -663,7 +658,7 @@ try {
       channelScrollHeight: sr ? Math.round(sr.height) : 0,
       masterHeight: masr ? Math.round(masr.height) : 0,
       globalBrowser: Boolean(document.querySelector('[data-testid="atlas-browser-dock"]')),
-      globalInspector: Boolean(document.querySelector('[data-testid="atlas-smart-inspector"]')),
+      globalInspector: Boolean(document.querySelector('[aria-label="Inspector de mezcla"]')),
       globalDock: Boolean(document.querySelector('[data-testid="atlas-bottom-dock"]')),
     };
   })()`);
