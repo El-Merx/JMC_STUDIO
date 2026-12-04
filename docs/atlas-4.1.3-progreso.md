@@ -41,3 +41,53 @@ Cero overruns y ocho WAV por corrida. La base pasó 1/3. La rama pasó 3/3 en la
 - **Fase 5.** Pendientes sesión integral real, MANTRA, Ozone, UMC1820, ASIO, Windows/MSVC, GPU NVIDIA/Intel, Electron en Windows y revisión visual. El instalador 4.1.3 queda condicionado al cumplimiento de los criterios de liberación.
 
 La configuración de instalación y arranque de Linux quedó guardada como borrador del entorno en la nube. La definición inicial del repositorio sigue apuntando a `main`; la sesión de trabajo actual usa la rama local de ingeniería. Revisar y publicar son acciones separadas de la validación de esta instancia.
+
+## Continuación · Pistas DSP, VST3 y sincronización
+
+Rama publicada en [GitHub](https://github.com/El-Merx/JMC_STUDIO/tree/engineering/atlas-4.1.3-performance-audio-fidelity). La rama de respaldo sigue en `21e1ad9715d9245069568280038f7593a42360ae`.
+
+| Commit | Resultado | Evidencia |
+| --- | --- | --- |
+| `8a19438` | CI de la rama valida Linux y Windows con T‑04 original. Los pasos que construyen, prueban y publican el instalador están deshabilitados para esta rama de ingeniería. | La primera publicación activó el flujo heredado. Se canceló antes de empaquetar. [Ejecución inicial](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47435778849) |
+| `aea3cd2` | Rack DSP nativo de canal después del punto de captura seca. Siete efectos disponibles y apagados en canales nuevos. Predelay y decay se aplican en C++ y en el renderer offline. El PCM de exportación usa los clips ya editados, su posición y su frecuencia de muestreo. Un VST3 activo ausente causa un error explícito. La calibración visual se puede guardar por cámara y las búsquedas correctivas de video se espacian. | Pruebas de reverb con monitor apagado, desplazamiento medido de 960 muestras para 20 ms, bypass, calibración solo de imagen, render del máster y audio VSTi extraído de dos MP4. [CI](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47436677250) |
+| `8e0f255` | El monitor de entrada nativo conserva los VST3 del canal para la reproducción. Los parámetros físicos de los efectos se convierten al formato normalizado de VST3. El modo de baja latencia omite temporalmente insertos que superan dos bloques en escucha de entrada con el transporte detenido o en la pista excluida de la reproducción durante grabación. Signal Trace registra esas omisiones. | ChannelFX medido a −6,02 dB con el monitor apagado. El plugin de latencia de referencia se omite solamente en el monitor y conserva sus 128 muestras de retraso en el bounce. [CI del código de producción](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47437440737) |
+
+Chromium local pasó Canvas a tres tamaños, navegación, continuidad de reproducción al cambiar de espacio, eliminación confirmada, reordenamiento de insertos y retención del VSTi de referencia. El fixture de navegador usa un video sintético. La suite de regresión en serie del código de producción reportó 260 pruebas aprobadas y una fallida. El caso fallido fue T‑04 con 2 xruns y cero overruns. Pasaron también TypeScript, compilación C++ y dos builds de Vite reproducibles.
+
+### Seguimiento de rendimiento
+
+| Ejecución local | XRuns | P99 de bloque (ms) | Overruns |
+| --- | ---: | ---: | ---: |
+| Rack DSP, dedicada 1 | 0 | 0,325 | 0 |
+| Rack DSP, dedicada 2 | 0 | 0,042 | 0 |
+| Rack DSP, dedicada 3 | 1 | 0,025 | 0 |
+| VST3 y baja latencia, dedicada 1 | 1 | 0,129 | 0 |
+| VST3 y baja latencia, dedicada 2 | 0 | 0,031 | 0 |
+| VST3 y baja latencia, dedicada 3 | 0 | 0,033 | 0 |
+| VST3 y baja latencia, suite | 2 | 0,404 | 0 |
+| VST3 y baja latencia, diagnóstico con perfil CPU | 1 | 0,609 | 0 |
+
+En el xrun perfilado, el callback tardó 8,588 ms de pared y 8,588 ms de CPU. La etapa residual de mezcla de pistas registró 8,565 ms y el plugin individual con mayor tiempo medido registró 0,0025 ms. El agregado de etapa orienta la siguiente medición. Estas corridas usan plugins de referencia y no establecen la causa de los cortes con MANTRA u Ozone ni una mejora general de rendimiento.
+
+### Pendiente para cerrar 4.1.3
+
+- Paridad integral entre el renderer offline y la reproducción nativa, incluido orden mixto de insertos, envíos, estados, automatización, todos los mensajes MIDI y colas. Verificar también el fallback de render en tiempo real.
+- Optimización audiovisual medida con cuatro y ocho tomas, decodificación GPU, proxies y calidad adaptativa. Falta cuantificar el efecto de espaciar los seeks en el equipo del usuario.
+- Pruebas físicas separadas en Windows: MANTRA, Ozone, latencia y estabilidad con UMC1820/ASIO, grabación multipista, GPU Intel/NVIDIA, cámaras físicas, SCRCPY y OBS Virtual Camera. El ajuste guardado por dispositivo complementa la estimación audiovisual existente y requiere comprobarse con palmadas en esas fuentes.
+- Mantener el umbral original de T‑04 y el bloqueo de empaquetado hasta superar las pruebas de liberación. La versión de producto sigue siendo 4.1.2 durante el desarrollo.
+
+### Medición audiovisual reproducible
+
+El commit `6f0f034` valida las tomas de prueba simultáneas con `JMC_CANVAS_MULTI=1` y deja de aplicar el ajuste de la cámara anterior cuando se importa un archivo. Se comparó el mismo fixture VP8 de 1280×720 y 30 FPS durante 2,5 s por escenario, con el perfil Balanced y Chromium headless en el mismo entorno. Los contadores de cuadros son del navegador y el p95 corresponde al intervalo entre callbacks de composición.
+
+| Videos | Base: seeks / descartes / p95 | Rama: seeks / descartes / p95 |
+| --- | ---: | ---: |
+| 4 | 0 / 4 / 16,8 ms | 0 / 12 / 33,3 ms |
+| 8 | 8 / 16 / 16,7 ms | 0 / 0 / 16,8 ms |
+
+La corrida de ocho tomas registró menos búsquedas y cuadros descartados. La de cuatro empeoró. Una muestra corta por condición no permite concluir una mejora global. El banco se puede repetir con el mismo archivo usando `JMC_CANVAS_FIXTURE=/ruta/a/toma.webm JMC_CANVAS_MULTI=1 node tests/canvas-ui.mjs`, con el servidor local y Chromium CDP ya iniciados. No se midió decodificación NVIDIA/Intel ni se usaron proxies.
+
+### Estado de las verificaciones publicadas
+
+- La ejecución de `8e0f255` completó MSVC, las regresiones y las tres corridas originales de T‑04 en Linux y Windows. GitHub marcó como omitidos el armado y la subida del instalador. [Resultados](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47437440737)
+- `8b38d53` conserva el canal MIDI de cada nota y el remapeo explícito de pista. El pedal se aplica por canal y puerto de origen. Pasaron las pruebas de exportación con el VSTi real y el caso de dos canales con sustain independiente. [CI de la revisión publicada](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47438465541)
