@@ -241,7 +241,7 @@ export default function App() {
   useEffect(()=>{const changed=()=>{const active=document.fullscreenElement===stageRef.current&&!!stageRef.current;if(wasFullPreview.current&&!active)fullscreenExitAt.current=performance.now();wasFullPreview.current=active;setFullPreview(active);if(active)revealPreviewControls();else{window.clearTimeout(previewTimer.current);setPreviewControls(true);}};document.addEventListener('fullscreenchange',changed);return()=>{document.removeEventListener('fullscreenchange',changed);window.clearTimeout(previewTimer.current);};},[revealPreviewControls]);
   const toggleFullPreview=useCallback(async()=>{try{if(!stageRef.current)return;if(document.fullscreenElement===stageRef.current){await document.exitFullscreen();return;}if(document.fullscreenElement)return;await stageRef.current.requestFullscreen();}catch{setBannerNotice('No se pudo abrir pantalla completa en este entorno.');}},[]);
 
-  const selectImageTake=useCallback((id:number)=>{if(['recording','counting_in','exporting'].includes(statusRef.current)||document.fullscreenElement)return;setSelectedTrackId(id);setWorkspaceLayouts(prev=>({...prev,edit:{...prev.edit,inspector:true}}));},[]);
+  const selectImageTake=useCallback((id:number)=>{if(['recording','counting_in','exporting'].includes(statusRef.current)||document.fullscreenElement)return;setSelectedTrackId(id);setWorkspaceLayouts(prev=>({...prev,edit:{...prev.edit,browser:false,inspector:true}}));},[]);
 
   const [monitorScope,setMonitorScope]=useState<'composition'|'take'>('composition');
   const [audioOnlyPreview,setAudioOnlyPreview]=useState(false);const audioOnlyPreviewRef=useRef(false);

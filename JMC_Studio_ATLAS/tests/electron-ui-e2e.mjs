@@ -327,10 +327,11 @@ try {
   await cdp.eval(`document.querySelector('[data-testid="status-toggle-trace"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-bottom-dock"]')`, 'Bottom dock closed cleanly (0px)');
 
-  // 1c. Verify Grabación (S11: capture inspector visible without a second input panel), Edición (clean + horizontal Browser/Inspector), Smart Session, Exportación, Sistema
+  // 1c. Verify Canvas starts clean, Inspector opens on demand, and Edición uses one contextual drawer.
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
   await waitUntil(cdp,`document.querySelector('.canvas-v5')?.dataset.workspace==='record'`,'Capture workspace');
-  await cdp.eval(`if(!document.querySelector('[aria-label="Inspector de toma"]'))document.querySelector('[data-testid="toggle-atlas-inspector"]').click();true;`);
+  if(await cdp.eval(`Boolean(document.querySelector('[aria-label="Inspector de toma"]'))`)) throw Error('Canvas take inspector must start closed in a clean session');
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-inspector"]').click();true;`);
   const recordGeo = await waitUntil(cdp, `(() => {
     const st = document.querySelector('.jmc-stage');
     const dock = document.querySelector('[aria-label="Inspector de toma"]');
@@ -346,7 +347,7 @@ try {
     };
   })()`, 'Grabación stage + input dock geometry');
   if (recordGeo.width < 600 || recordGeo.height < 280 || recordGeo.dupInspector || recordGeo.recordInspectorAttr !== 'true') {
-    throw new Error('Grabación layout or S11 default inspector regression: ' + JSON.stringify(recordGeo));
+    throw new Error('Grabación layout or S11 contextual inspector regression: ' + JSON.stringify(recordGeo));
   }
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 

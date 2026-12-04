@@ -114,10 +114,12 @@ export function sanitizeWorkspacePanelState(
   candidate?: Partial<WorkspacePanelState> | null
 ): WorkspacePanelState {
   const policy = WORKSPACE_LAYOUT_POLICIES[workspace] ?? WORKSPACE_LAYOUT_POLICIES.home;
+  const browser = policy.allowBrowser && Boolean(candidate?.browser ?? policy.defaults.browser);
+  // Old sessions may have saved both drawers. Canvas permits exactly one.
   return {
-    browser: policy.allowBrowser ? Boolean(candidate?.browser ?? policy.defaults.browser) : false,
-    inspector: policy.allowInspector ? Boolean(candidate?.inspector ?? policy.defaults.inspector) : false,
-    dock: policy.allowDock ? Boolean(candidate?.dock ?? policy.defaults.dock) : false,
+    browser,
+    inspector: !browser && policy.allowInspector && Boolean(candidate?.inspector ?? policy.defaults.inspector),
+    dock: policy.allowDock && Boolean(candidate?.dock ?? policy.defaults.dock),
   };
 }
 
@@ -131,7 +133,7 @@ export function loadWorkspaceLayouts(): WorkspaceLayoutMap {
     const result = createDefaultWorkspaceLayouts();
     for (const id of Object.keys(WORKSPACE_LAYOUT_POLICIES) as WorkspaceId[]) {
       if (parsed && parsed[id]) {
-        // S11: Inspector always starts hidden on startup/load; user toggles it explicitly.
+        // Restore valid explicit preferences; migrate legacy simultaneous drawers.
         result[id] = sanitizeWorkspacePanelState(id, parsed[id]);
       }
     }
@@ -180,13 +182,6 @@ export function resolveEffectivePanelState(
   saved: WorkspacePanelState,
   viewportWidth: number
 ): WorkspacePanelState {
-  const clean = sanitizeWorkspacePanelState(workspace, saved);
-  if (clean.browser && clean.inspector) return {...clean,inspector:false};
-  if (viewportWidth < 1024) {
-    return { ...clean, inspector: clean.inspector && !clean.browser };
-  }
-  if (viewportWidth < 1240 && clean.browser && clean.inspector) {
-    return { browser: clean.browser, inspector: false, dock: clean.dock };
-  }
-  return clean;
+  // A single drawer is required at all widths, including large monitors.
+  return sanitizeWorkspacePanelState(workspace, saved);
 }

@@ -17,6 +17,7 @@ import { computeMidiClipDurationSec, computeProjectDuration } from '../src/utils
 import {
   createDefaultWorkspaceLayouts,
   loadWorkspaceLayouts,
+  resolveEffectivePanelState,
   WORKSPACE_LAYOUT_STORAGE_KEY,
 } from '../src/utils/workspaceLayout.ts';
 
@@ -361,24 +362,30 @@ test('S09: First-class multi-track MIDI session (0 WAVs, 0 camera takes) compute
   }
 });
 
-test('S11: Canvas layouts open the take inspector by default and preserve compatible panel choices', () => {
+test('S11: approved Canvas starts with drawers closed and restores one compatible contextual drawer', () => {
   const defaults = createDefaultWorkspaceLayouts();
   for (const [ws, panel] of Object.entries(defaults)) {
-    assert.equal(panel.inspector, ws === 'record', `Unexpected inspector default in "${ws}"`);
+    assert.deepEqual(panel, {browser:false, inspector:false, dock:false}, `Unexpected default panels in "${ws}"`);
   }
-  // Simulate saved localStorage with inspector: true from an older session
-  const store = new Map([[WORKSPACE_LAYOUT_STORAGE_KEY, JSON.stringify({ edit: { browser: true, inspector: true, dock: false } })]]);
+  // Restore a single valid preference, and migrate conflicting old preferences
+  // deterministically. The reference never displays both drawers together.
+  const saved = { edit: { browser: true, inspector: true, dock: false },
+    record: { browser: false, inspector: true, dock: false },
+    mix: { browser: true, inspector: false, dock: true } };
+  const store = new Map([[WORKSPACE_LAYOUT_STORAGE_KEY, JSON.stringify(saved)]]);
   const prevWindow = globalThis.window;
-  globalThis.window = {
-    localStorage: {
-      getItem: (k) => store.get(k) ?? null,
-      setItem: (k, v) => store.set(k, v),
-    },
-  };
+  globalThis.window = { localStorage: {
+    getItem: k => store.get(k) ?? null, setItem: (k,v) => store.set(k,v),
+  }};
   try {
     const loaded = loadWorkspaceLayouts();
-    assert.equal(loaded.edit.inspector, true, 'Edición must restore its persisted inspector');
-    assert.equal(loaded.edit.browser, true, 'Non-inspector preferences like browser remain intact');
+    assert.deepEqual(loaded.record, saved.record, 'Explicitly saved take inspector is restored');
+    assert.deepEqual(loaded.mix, saved.mix, 'Browser and bottom dock preferences are preserved');
+    for (const width of [911, 1024, 1366, 1920]) {
+      assert.deepEqual(resolveEffectivePanelState('edit',loaded.edit,width), {browser:true,inspector:false,dock:false}, 'Legacy conflict cannot display two drawers');
+      assert.deepEqual(resolveEffectivePanelState('record',loaded.record,width),saved.record);
+      assert.deepEqual(resolveEffectivePanelState('mix',loaded.mix,width),saved.mix);
+    }
   } finally {
     globalThis.window = prevWindow;
   }
