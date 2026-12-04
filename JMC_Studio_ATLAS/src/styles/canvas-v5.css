@@ -166,3 +166,45 @@ html:has(#root > .canvas-v5), body:has(#root > .canvas-v5), #root:has(> .canvas-
 
 .canvas-v5 .canvas-context-dock-tabs { display:flex; flex:0 0 auto; gap:6px; padding:6px 10px; border-bottom:1px solid var(--border); background:#191c1f; }
 .canvas-v5 .canvas-mixer-dock .canvas-rack-only .canvas-context-rack { flex:1 0 auto; max-height:none; min-height:160px; }
+
+/* Canvas V reference layout: contextual work header, single right-hand drawer,
+   grid below the camera monitor, and real capture selectors in the transport. */
+.jmc-app.jmc-workspace-layout.atlas-precision-shell.flagship-shell.canvas-v5 {
+  grid-template-columns:68px minmax(0,1fr)!important;
+  --jmc-bg:#121416; --jmc-panel:#202428; --jmc-stage-color:#141719;
+  --jmc-border:#343a40; --jmc-text:#eef0f1; --jmc-muted:#a1a9b1;
+}
+.jmc-app.jmc-workspace-layout.canvas-v5[data-theme="atlas"] {
+  --accent:#e8c58a; --jmc-accent:#e8c58a; --accent-rgb:232,197,138;
+}
+.canvas-v5 .canvas-contextbar {
+  display:flex; align-items:center; justify-content:flex-start; gap:8px; flex:0 0 auto;
+  min-height:48px; padding:7px 14px; border-bottom:1px solid #343a40; background:#171a1d; width:100%;
+}
+.canvas-v5 .canvas-contextbar>div:first-child { display:flex; flex-direction:column; }
+.canvas-v5 .canvas-contextbar small { font:700 10px "Segoe UI",sans-serif; color:#a1a9b1; letter-spacing:1.4px; text-transform:uppercase; }
+.canvas-v5 .canvas-contextbar strong { font:650 16px "Segoe UI",sans-serif; color:#eef0f1; }
+.canvas-context-space { flex:1; }
+.canvas-context-muted { color:#a1a9b1; font-size:11px; white-space:nowrap; }
+.canvas-v5 .canvas-transport-capture { display:flex; flex:1 1 auto; justify-content:flex-end; gap:8px; align-items:center; min-width:0; }
+.canvas-transport-field { display:flex; flex-direction:column; gap:2px; min-width:0; max-width:180px; }
+.canvas-transport-field small { color:var(--muted); font-size:10px; white-space:nowrap; }
+.canvas-transport-field select { min-width:0; max-width:100%; background:#202428; border:1px solid #343a40; border-radius:5px; color:#eef0f1; font:12px "Segoe UI",sans-serif; padding:4px 7px; }
+.canvas-v5 .atlas-shell-body>[data-testid="atlas-browser-dock"] { order:3; flex:0 0 min(320px,34vw); border-right:0; border-left:1px solid #343a40; background:#191c1f; }
+.canvas-v5 .atlas-shell-body>.canvas-inspector { order:3; background:#191c1f; }
+.canvas-v5[data-workspace=record] .jmc-workarea { display:flex!important; flex-direction:column; padding:0!important; gap:0; }
+.canvas-v5[data-workspace=record] .jmc-stage { display:flex!important; flex-direction:column; padding:10px 16px; background:#141719; border:0; }
+.canvas-v5[data-workspace=record] .jmc-stage-frame { order:0; flex:1 1 0; }
+.canvas-v5[data-workspace=record] .jmc-stage> :not(.jmc-stage-frame) { order:1; }
+.canvas-v5[data-workspace=record] [data-testid="stage-toolbar"] { flex-shrink:0; background:#171a1d; border:0; border-top:1px solid #343a40; border-radius:0; }
+.canvas-v5[data-workspace=record][data-monitor-scope=take] [data-testid=multitrack-stage]:has([data-visual-selected=true])>div { grid-template-columns:1fr!important; grid-template-rows:1fr!important; }
+.canvas-v5[data-workspace=record][data-monitor-scope=take] [data-testid=multitrack-stage]:has([data-visual-selected=true]) .studio-track-tile[data-visual-selected=false] { display:none; }
+.canvas-v5 .canvas-capture-timeline { flex:0 0 clamp(145px,var(--canvas-mixer-height,260px),55vh); min-height:145px; overflow:auto; }
+.canvas-v5[data-workspace=record]:has(.canvas-capture-timeline) .jmc-stage { min-height:150px!important; }
+.canvas-v5[data-focus=true] .canvas-rail, .canvas-v5[data-focus=true] .canvas-inspector, .canvas-v5[data-focus=true] [data-testid="atlas-browser-dock"], .canvas-v5[data-focus=true] .canvas-contextbar, .canvas-v5[data-focus=true] .canvas-mixer-dock, .canvas-v5[data-focus=true] .u1-grip-mixer, .canvas-v5[data-focus=true] [data-testid="stage-toolbar"], .canvas-v5[data-focus=true] .canvas-capture-timeline { display:none!important; }
+.jmc-app.jmc-workspace-layout.atlas-precision-shell.flagship-shell.canvas-v5[data-focus=true] { grid-template-columns:0 minmax(0,1fr)!important; }
+.canvas-v5[data-workspace=home] .atlas-home { background:#121416; }
+.canvas-v5 .flagship-hero-banner { background:linear-gradient(110deg,#292e32,#1b2024); border-color:#343a40; box-shadow:none; }
+.canvas-v5 .flagship-quick-card { background:#191c1f; border-color:#343a40; box-shadow:none; }
+.canvas-v5 .flagship-quick-ico { color:var(--accent); }
+@media(max-width:1100px) { .canvas-context-muted { display:none; } .canvas-transport-field { max-width:125px; } .canvas-v5 .canvas-contextbar { padding:5px 8px; gap:5px; } }

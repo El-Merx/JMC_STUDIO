@@ -329,6 +329,8 @@ try {
 
   // 1c. Verify Grabación (S11: capture inspector visible without a second input panel), Edición (clean + horizontal Browser/Inspector), Smart Session, Exportación, Sistema
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
+  await waitUntil(cdp,`document.querySelector('.canvas-v5')?.dataset.workspace==='record'`,'Capture workspace');
+  await cdp.eval(`if(!document.querySelector('[aria-label="Inspector de toma"]'))document.querySelector('[data-testid="toggle-atlas-inspector"]').click();true;`);
   const recordGeo = await waitUntil(cdp, `(() => {
     const st = document.querySelector('.jmc-stage');
     const dock = document.querySelector('[aria-label="Inspector de toma"]');
@@ -424,6 +426,14 @@ try {
   if(Math.abs(restoredHeight-afterHeight)>2) throw Error('Mixer height was not persisted');
   await mouseClick(mixerToggle);
   recordStep('canvas_inspector_real_pointer_and_mixer_resize',{controls,gripWidth:gripGeo.width,beforeWidth,afterWidth,beforeHeight,afterHeight,restoredHeight});
+  const sourceControl='[data-testid="canvas-capture-source"]';
+  const targetControl='[data-testid="canvas-capture-target"]';
+  if(!(await point(sourceControl)).hit||!(await point(targetControl)).hit)throw Error('Transport capture controls obstructed');
+  await mouseClick('[data-testid="canvas-toggle-timeline"]');
+  await waitUntil(cdp,`Boolean(document.querySelector('.canvas-capture-timeline'))&&!document.querySelector('.canvas-mixer-dock')`,'Capture timeline uses real editor');
+  await mouseClick('[data-testid="canvas-toggle-timeline"]');
+  await waitUntil(cdp,`!document.querySelector('.canvas-capture-timeline')`,'Capture timeline closes');
+  recordStep('canvas_reference_context_transport',{source:await point(sourceControl),target:await point(targetControl)});
 
 
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
@@ -442,32 +452,17 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-sync.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
 
-  // Open Browser + Inspector in Edición and prove mathematically they sit HORIZONTALLY side-by-side (never stacked vertically!)
-  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]')?.click(); true;`);
-  const editDockGeo = await waitUntil(cdp, `(() => {
-    const b = document.querySelector('[data-testid="atlas-browser-dock"]');
-    const m = document.querySelector('[data-testid="atlas-shell-main"]');
-    const i = document.querySelector('[data-testid="sync-summary-panel"]');
-    if (!b || !m || !i) return null;
-    const br = b.getBoundingClientRect();
-    const mr = m.getBoundingClientRect();
-    const ir = i.getBoundingClientRect();
-    return {
-      viewportW: window.innerWidth,
-      browserLeft: Math.round(br.left), browserRight: Math.round(br.right), browserTop: Math.round(br.top),
-      mainLeft: Math.round(mr.left), mainRight: Math.round(mr.right), mainTop: Math.round(mr.top), mainWidth: Math.round(mr.width),
-      inspectorLeft: Math.round(ir.left), inspectorTop: Math.round(ir.top),
-    };
-  })()`, 'Edición horizontal side-by-side Browser + Main + Inspector');
-  if (
-    editDockGeo.browserRight > editDockGeo.mainLeft + 2 ||
-    editDockGeo.mainRight > editDockGeo.inspectorLeft + 2 ||
-    Math.abs(editDockGeo.browserTop - editDockGeo.mainTop) > 4 ||
-    Math.abs(editDockGeo.inspectorTop - editDockGeo.mainTop) > 4 ||
-    editDockGeo.mainWidth < 500
-  ) {
-    throw new Error('Horizontal side-by-side dock invariant violated: ' + JSON.stringify(editDockGeo));
-  }
+  // Canvas reference uses a single contextual drawer on the right.
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-browser"]').click();true;`);
+  const editDockGeo=await waitUntil(cdp,`(() => {
+    const b=document.querySelector('[data-testid="atlas-browser-dock"]'),m=document.querySelector('[data-testid="atlas-shell-main"]');
+    if(!b||!m||document.querySelector('[data-testid="sync-summary-panel"]'))return null;
+    const br=b.getBoundingClientRect(),mr=m.getBoundingClientRect();
+    return {browserLeft:br.left,mainRight:mr.right,mainWidth:mr.width,browserTop:br.top,mainTop:mr.top};
+  })()`,'Single right browser drawer');
+  if(editDockGeo.browserLeft<editDockGeo.mainRight-2||Math.abs(editDockGeo.browserTop-editDockGeo.mainTop)>4||editDockGeo.mainWidth<500)throw Error('Canvas drawer geometry: '+JSON.stringify(editDockGeo));
+  await cdp.eval(`document.querySelector('[data-testid="toggle-atlas-inspector"]').click();true;`);
+  await waitUntil(cdp,`Boolean(document.querySelector('[data-testid="sync-summary-panel"]'))&&!document.querySelector('[data-testid="atlas-browser-dock"]')`,'Inspector replaces Browser');
   await cdp.eval(`document.querySelector('[data-testid="reset-atlas-layout"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="atlas-browser-dock"]') && !document.querySelector('[data-testid="sync-summary-panel"]')`, 'Reset layout restores clean Edición');
 
@@ -819,6 +814,8 @@ try {
 
   // U04: Record internal VSTi / Master audio source selector
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);
+  await waitUntil(cdp,`document.querySelector('.canvas-v5')?.dataset.workspace==='record'`,'Capture source workspace');
+  await cdp.eval(`if(!document.querySelector('[aria-label="Inspector de toma"]'))document.querySelector('[data-testid="toggle-atlas-inspector"]').click();true;`);
   const recordSourceGroups = await waitUntil(
     cdp,
     `(() => { const s = document.querySelector('[data-testid="record-audio-source-select"]'); return s ? s.querySelectorAll('optgroup').length : null; })()`,

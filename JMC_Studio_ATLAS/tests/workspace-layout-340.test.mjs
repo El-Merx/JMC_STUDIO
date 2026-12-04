@@ -8,7 +8,7 @@ const APP_DIR = path.resolve(import.meta.dirname, '..');
 test('Canvas preserves contextual inspectors and legacy Rack destination compatibility', () => {
   const src = fs.readFileSync(path.join(APP_DIR, 'src/utils/workspaceLayout.ts'), 'utf8');
   assert.match(src, /jmc\.atlas\.workspaceLayouts\.v351/);
-  assert.match(src, /record:\s*\{[^}]*inspector:\s*true/);
+  assert.match(src, /record:\s*\{[^}]*inspector:\s*false/);
   assert.match(src, /piano:\s*\{[\s\S]*?allowInspector:\s*true/);
   assert.match(src, /rack:\s*\{[\s\S]*?allowDock:\s*false/);
   assert.match(src, /mix:\s*\{[\s\S]*?allowBrowser:\s*true[\s\S]*?allowInspector:\s*true/);

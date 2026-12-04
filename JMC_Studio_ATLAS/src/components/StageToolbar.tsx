@@ -18,6 +18,8 @@ interface StageToolbarProps {
   onCollapseToolbar: () => void;
   onOpenHardware: () => void;
   onInputClipChange: (clip: boolean) => void;
+  scope: 'composition'|'take';
+  onScopeChange: (scope:'composition'|'take')=>void;
 }
 
 const TEMPLATES: { value: GridTemplate; label: string; cols: number; rows: number }[] = [
@@ -67,6 +69,7 @@ export function StageToolbar({
   onCollapseToolbar,
   onOpenHardware,
   onInputClipChange,
+  scope,onScopeChange,
 }: StageToolbarProps) {
   return (
     <div
@@ -210,20 +213,8 @@ export function StageToolbar({
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={onToggleMixer}
-          aria-expanded={mixerOpen}
-          className="h-7 px-2.5 flex items-center gap-1 rounded font-display text-[11px] font-bold uppercase tracking-wider bg-[#181B22] hover:bg-[#232833] text-[#F4F4F5] border border-[#303642] transition-colors whitespace-nowrap"
-        >
-          <span>Mezclador</span>
-          {mixerOpen ? (
-            <ChevronDown className="w-3.5 h-3.5 text-jmc-accent" aria-hidden="true" />
-          ) : (
-            <ChevronUp className="w-3.5 h-3.5 text-jmc-accent" aria-hidden="true" />
-          )}
-        </button>
-
+        <button type="button" className="flagship-btn sm" aria-pressed={scope==='composition'} onClick={()=>onScopeChange('composition')}>Composición</button>
+        <button type="button" className="flagship-btn sm" aria-pressed={scope==='take'} onClick={()=>onScopeChange('take')}>Toma individual</button>
         <button
           type="button"
           onClick={onCollapseToolbar}

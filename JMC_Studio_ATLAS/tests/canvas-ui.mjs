@@ -78,6 +78,7 @@ try {
   }
   await send('Emulation.setDeviceMetricsOverride', {width:1366,height:768,deviceScaleFactor:1,mobile:false});
   await view('record');
+  await evaluate(`if(!document.querySelector('[aria-label="Inspector de toma"]'))document.querySelector('[data-testid="toggle-atlas-inspector"]').click()`);
   await wait('document.querySelector(`[aria-label="Inspector de toma"]`) !== null', 'Capture inspector missing');
   const armed = await evaluate('document.querySelector(`[data-armed="true"]`)?.dataset.testid');
   await click('[data-testid="video-tile-1"] .canvas-select-take');

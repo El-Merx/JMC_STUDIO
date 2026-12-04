@@ -281,17 +281,19 @@ export default function App() {
     switchWorkspace('system');
   };
   const [rackOpenRequest, setRackOpenRequest] = useState(0);
+  const [recordTimelineOpen,setRecordTimelineOpen]=useState(false);
+  const [captureScope,setCaptureScope]=useState<'composition'|'take'>('composition');
   const canDockMixer = workspace === 'record' || workspace === 'piano' || (workspace === 'edit' && editMode !== 'video');
   const openContextRack = () => {
     if (workspace === 'edit' && editMode === 'video') { switchWorkspace('mix'); }
-    else if (canDockMixer) setMixerDock(previous => ({...previous, [workspace]: true}));
+    else if (canDockMixer) { if(workspace==='record')setRecordTimelineOpen(false); setMixerDock(previous => ({...previous, [workspace]: true})); }
     else if (workspace !== 'mix') switchWorkspace('mix');
     setRackOpenRequest(v=>v+1);
   };
   const mixerOpen = workspace === 'mix' || Boolean(canDockMixer && mixerDock[workspace]);
   const toggleMixerView = () => {
     if (workspace === 'mix') switchWorkspace('record');
-    else if (canDockMixer) { if(mixerOpen)setRackOpenRequest(0); setMixerDock(previous => ({ ...previous, [workspace]: !previous[workspace] })); }
+    else if (canDockMixer) { if(mixerOpen)setRackOpenRequest(0); if(workspace==='record')setRecordTimelineOpen(false); setMixerDock(previous => ({ ...previous, [workspace]: !previous[workspace] })); }
   };
   const [referenceOpen,setReferenceOpen]=useState(false);
   const recordFromRef=useRef(0);
@@ -340,13 +342,16 @@ export default function App() {
   const toggleWorkspacePanel = useCallback((panel: keyof WorkspacePanelState) => {
     setWorkspaceLayouts((prev) => {
       const cur = prev[workspace];
-      return { ...prev, [workspace]: { ...cur, [panel]: !cur[panel] } };
+      const next={...cur,[panel]:!cur[panel]};
+      if(next[panel]&&panel==='browser')next.inspector=false;
+      if(next[panel]&&panel==='inspector')next.browser=false;
+      return { ...prev, [workspace]: next };
     });
   }, [workspace]);
   const toggleRailPanel = (panel: keyof WorkspacePanelState) => {
     if ((panel==='browser' && !activeWorkspacePolicy.allowBrowser) || (panel==='inspector' && !activeWorkspacePolicy.allowInspector)) {
       switchWorkspace('record');
-      setWorkspaceLayouts(prev => ({...prev, record:{...prev.record,[panel]:true}}));
+      setWorkspaceLayouts(prev => ({...prev, record:{...prev.record,[panel]:true,...(panel==='browser'?{inspector:false}:{browser:false})}}));
       return;
     }
     toggleWorkspacePanel(panel);
@@ -3469,7 +3474,7 @@ export default function App() {
       data-focus={workspace !== 'edit' && focusMode}
       data-editor-mode={editMode}
       data-image-inspector={imageInspector}
-      data-monitor-scope={fullPreview ? 'composition' : monitorScope}
+      data-monitor-scope={fullPreview ? 'composition' : workspace==='record'?captureScope:monitorScope}
       data-record-inspector={recordInspector}
       data-transport={status}
     >
@@ -3505,6 +3510,15 @@ export default function App() {
         hasAnyTakes={hasAnyTakes}
         armedTrackName={armedTrack?.name ?? 'Pista 1'}
         captureSourceLabel={recordAudioSource === 'physical' ? 'Entrada física' : recordAudioSource === 'master_vsti' ? 'Máster VSTi' : activeTracks.find(track => `vsti:${track.id}` === recordAudioSource)?.name ?? 'VSTi sin asignar'}
+        captureControls={<>
+          <label className="canvas-transport-field"><small>Fuente de captura</small><select aria-label="Fuente de captura" data-testid="canvas-capture-source" value={recordAudioSource} disabled={['recording','counting_in','exporting'].includes(status)} onChange={e=>setRecordAudioSource(e.target.value)}>
+            <optgroup label="Entrada física"><option value="physical">Entrada física</option></optgroup>
+            <optgroup label="Instrumentos VSTi">{activeTracks.filter(t=>Boolean(t.mix.vstiInstrument)).map(t=><option key={t.id} value={`vsti:${t.id}`}>{t.name} · Pre-FX</option>)}</optgroup>
+            <optgroup label="Mezcla interna"><option value="master_vsti">Máster VSTi · sin clic</option></optgroup>
+          </select></label>
+          <label className="canvas-transport-field"><small>Destino</small><select aria-label="Destino de captura" data-testid="canvas-capture-target" value={armedTrackId} disabled={['recording','counting_in','exporting'].includes(status)} onChange={e=>handleSelectArm(Number(e.target.value))}>{cameraTracks.map(t=><option key={t.id} value={t.id}>{t.id+1}. {t.name}</option>)}</select></label>
+          <button type="button" className="flagship-btn icon sm" aria-label="Enfoque sin distracciones" aria-pressed={focusMode} onClick={()=>setFocusMode(v=>!v)}><Maximize size={15}/></button>
+        </>}
         savedProjectsCount={savedProjects.length}
         toolbarOpen={toolbarOpen}
         mixerOpen={mixerOpen}
@@ -3592,15 +3606,20 @@ export default function App() {
       />
       <div className="atlas-shell-main" data-testid="atlas-shell-main">
       <div className="jmc-workarea" data-testid="atlas-workarea">
+      {workspace==='record'&&<div className="canvas-contextbar"><div><small>01 / Captura</small><strong>Lienzo de producción</strong></div><span className="canvas-context-space"/><span className="canvas-context-muted">Toma activa: <b>{armedTrack?.name}</b></span>
+        <button type="button" className="flagship-btn sm" data-testid="canvas-toggle-timeline" aria-pressed={recordTimelineOpen} onClick={()=>{if(!recordTimelineOpen){setMixerDock(prev=>({...prev,record:false}));setRackOpenRequest(0);}setRecordTimelineOpen(v=>!v);}}>Línea de tiempo</button>
+        <button type="button" className="flagship-btn sm" data-testid="canvas-toggle-mixer" aria-pressed={mixerOpen} onClick={toggleMixerView}>Mezclador</button>
+        <button type="button" className="flagship-btn icon sm" aria-label="Enfoque de lienzo" onClick={()=>setFocusMode(v=>!v)}><Maximize size={15}/></button>
+      </div>}
       {workspace==='home'&&<section className="atlas-home flagship-home-scroll" aria-labelledby="atlas-home-title">
         <header className="atlas-home-hero flagship-hero-banner">
           <div className="flagship-hero-copy">
             <div className="flex items-center gap-2.5 mb-2">
               <img src="/jmc-icon.png" alt="" width="40" height="40" className="rounded-[10px] shrink-0" />
-              <small className="flagship-hero-eyebrow">JMC STUDIO ATLAS · FLAGSHIP GLASS / {versionInfo.version} · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
+              <small className="flagship-hero-eyebrow">JMC STUDIO / CANVAS V · {versionInfo.version} · {import.meta.env.VITE_JMC_COMMIT?.slice(0,12) || 'local'}</small>
             </div>
-            <h1 id="atlas-home-title">JMC Studio</h1>
-            <p>Estación audiovisual de precisión: grabación multicámara, SIGNAL Console, VST3/VSTi en tiempo real, MIDI nativo y exportación profesional.</p>
+            <h1 id="atlas-home-title">Tu sesión, sin distracciones.</h1>
+            <p>Un espacio audiovisual que se adapta a cada etapa de la producción.</p>
             <div className="flagship-hero-cta-row">
               <button type="button" className="flagship-btn cta" onClick={()=>switchWorkspace('record')}>
                 <Video size={15} aria-hidden="true" /> Continuar en Grabación
@@ -3923,26 +3942,6 @@ export default function App() {
           ]);
         }}
       />}
-      {/* Collapsible Workspace Controls Toolbar (Grid, Aspect Ratio, Duration, Input VU, Mixer toggle) */}
-      {workspace==='record' && toolbarOpen && (
-        <StageToolbar
-          template={template}
-          aspectRatio={aspectRatio}
-          durationMode={durationMode}
-          fixedDurationSec={fixedDurationSec}
-          mixerOpen={mixerOpen}
-          inputClipping={inputClipping}
-          hasLiveStream={Boolean(hardware.liveStream)}
-          onChangeTemplate={setTemplate}
-          onChangeAspectRatio={setAspectRatio}
-          onChangeDurationMode={setDurationMode}
-          onChangeFixedDuration={setFixedDurationSec}
-          onToggleMixer={toggleMixerView}
-          onCollapseToolbar={() => setToolbarOpen(false)}
-          onOpenHardware={() => setHardwareModalOpen(true)}
-          onInputClipChange={setInputClipping}
-        />
-      )}
 
       {(bannerNotice || (workspace==='record' && hardware.permissionError)) && (
         <div
@@ -3975,7 +3974,7 @@ export default function App() {
         </div>
       )}
 
-      {workspace==='edit'&&<div className="reset-edit-bar"><strong>Edición</strong><div className="reset-view-switch" role="group" aria-label="Modo de edición">{([['audio','Audio'],['sync','A/V'],['video','Video']] as const).map(([id,label])=><button key={id} type="button" aria-pressed={editMode===id} onClick={()=>setEditMode(id)}>{label}</button>)}</div></div>}
+      {workspace==='edit'&&<div className="reset-edit-bar canvas-contextbar"><div><small>02 / Edición</small><strong>Edición audiovisual</strong></div><span className="canvas-context-space"/><div className="reset-view-switch" role="group" aria-label="Modo de edición">{([['audio','Audio'],['sync','A/V'],['video','Video']] as const).map(([id,label])=><button key={id} type="button" aria-pressed={editMode===id} onClick={()=>setEditMode(id)}>{label}</button>)}</div>{editMode!=='video'&&<><button type="button" className="flagship-btn sm" data-testid="canvas-toggle-mixer" aria-pressed={mixerOpen} onClick={toggleMixerView}>Mezclador</button><button type="button" className="flagship-btn sm" onClick={()=>switchWorkspace('piano')}>Piano Roll</button></>}<button type="button" className="flagship-btn icon sm" aria-label="Ampliar monitor" disabled={editMode==='audio'} onClick={()=>void toggleFullPreview()}><Maximize size={15}/></button></div>}
       {/* Main Multitrack Video Stage — Dominates 75%–85% of viewport */}
       <main ref={stageRef} hidden={workspace!=='record'&&(workspace!=='edit'||editMode==='audio')} aria-hidden={workspace!=='record'&&(workspace!=='edit'||editMode==='audio')} data-preview-full={fullPreview} data-preview-controls={previewControls} onPointerMove={()=>{if(fullPreview)revealPreviewControls();}} className="studio-workspace jmc-stage flex-1 min-h-0 flex flex-col items-center px-3 py-2 studio-stage-bg">
         {workspace==='edit'&&<div className="reset-monitor-head"><span>Monitor · {formatTimecode(currentTimeSec)}</span><div className="reset-monitor-scope" role="group" aria-label="Imagen del monitor"><button type="button" aria-pressed={monitorScope==='composition'} onClick={()=>setMonitorScope('composition')}>Composición</button><button type="button" disabled={!visualTrack} aria-pressed={monitorScope==='take'&&!!visualTrack} onClick={()=>setMonitorScope('take')}>Toma seleccionada</button></div><span>{aspectRatio} · {cameraTracks.length} cuadros</span>{editMode==='video'&&<button type="button" className="editor-fullscreen" disabled={['recording','counting_in','exporting'].includes(status)} onClick={()=>void toggleFullPreview()} title="Pantalla completa (Esc para salir)"><Maximize size={14}/> Pantalla completa</button>}</div>}
@@ -4061,9 +4060,33 @@ export default function App() {
         </div>
         {fullPreview&&<div className="editor-fullscreen-controls" onPointerEnter={()=>{window.clearTimeout(previewTimer.current);setPreviewControls(true);}} onPointerLeave={revealPreviewControls}><button type="button" aria-label={status==='playing'?'Pausar':'Reproducir'} onClick={()=>void handlePlayPause()} disabled={!hasAnyTakes}>{status==='playing'?<Pause size={18}/>:<Play size={18}/>}</button><span>{formatTimecode(currentTimeSec)} / {formatTimecode(totalDurationSec)}</span><input aria-label="Posición de reproducción" type="range" min={0} max={Math.max(0,totalDurationSec)} step={.01} value={Math.min(currentTimeSec,totalDurationSec)} onChange={e=>handleSeek(+e.target.value)} disabled={!hasAnyTakes}/><button type="button" onClick={()=>void toggleFullPreview()}><Minimize size={16}/> Salir (Esc)</button></div>}
       </main>
-      {workspace==='edit'&&editMode==='sync'&&!fullPreview&&<PanelGrip kind="preview"/>}
+      {/* Collapsible Workspace Controls Toolbar (Grid, Aspect Ratio, Duration, Input VU, Mixer toggle) */}
+      {workspace==='record' && toolbarOpen && (
+        <StageToolbar
+          template={template}
+          aspectRatio={aspectRatio}
+          durationMode={durationMode}
+          fixedDurationSec={fixedDurationSec}
+          mixerOpen={mixerOpen}
+          inputClipping={inputClipping}
+          hasLiveStream={Boolean(hardware.liveStream)}
+          onChangeTemplate={setTemplate}
+          onChangeAspectRatio={setAspectRatio}
+          onChangeDurationMode={setDurationMode}
+          onChangeFixedDuration={setFixedDurationSec}
+          onToggleMixer={toggleMixerView}
+          onCollapseToolbar={() => setToolbarOpen(false)}
+          onOpenHardware={() => setHardwareModalOpen(true)}
+          onInputClipChange={setInputClipping}
+          scope={captureScope}
+          onScopeChange={setCaptureScope}
+        />
+      )}
 
-      {workspace==='edit' && editMode!=='video' && <div className="jmc-editor-workspace"><TrackTimeline clipInspector={clipInspectorHost} selectedTrackId={selectedTrackId} syncMode={editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onOpenRack={openContextRack} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
+      {workspace==='edit'&&editMode==='sync'&&!fullPreview&&<PanelGrip kind="preview"/>}
+      {workspace==='record'&&recordTimelineOpen&&<PanelGrip kind="mixer" scope="capture-timeline"/>}
+
+      {((workspace==='edit' && editMode!=='video')||(workspace==='record'&&recordTimelineOpen)) && <div className={workspace==='record'?'jmc-editor-workspace canvas-capture-timeline':'jmc-editor-workspace'}><TrackTimeline clipInspector={workspace==='edit'?clipInspectorHost:null} selectedTrackId={selectedTrackId} syncMode={workspace==='record'||editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onOpenRack={openContextRack} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={workspace==='edit'&&editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={setSelectedTrackId}
         clipLocked={status!=='stopped'&&status!=='paused'} onClips={(id,regions)=>{if(statusRef.current!=='stopped'&&statusRef.current!=='paused')return false;const t=tracks.find(t=>t.id===id);if(!t?.audioBuffer)return false;try{const next=regions===undefined?undefined:clipRegions(originalClipAudio(t.audioBuffer).duration,regions);renderClipAudio(t.audioBuffer,next);setTracks(prev=>prev.map(p=>p.id===id?{...p,clipRegions:next}:p));const el=videoElementsRef.current.get(id);if(el&&t.videoUrl){const p=visualPlan(playbackBaseOffsetRef.current,{...t,clipRegions:next});try{el.currentTime=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);}catch{}}return true;}catch(e){setBannerNotice(e instanceof Error?e.message:'No se pudo aplicar el clip.');return false;}}} onOffset={(id,ms)=>handleUpdateTrackMix(id,{syncOffsetMs:ms})} onUpdateMix={handleUpdateTrackMix} onAlign={async id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=activeTracksRef.current.find(x=>x.id===id);if(!t?.blob||!t.audioBuffer||t.audioOnly)return;const encoded=await studioAudioEngine.decodeAudioBlob(t.blob);const m=encoded?plausibleAvMatch(matchRecordedAudio(originalClipAudio(t.audioBuffer),encoded),t.trimStartSec||0):null;if(!m){setBannerNotice('No hay coincidencia clara o el desplazamiento difiere demasiado de la estimación. Conservé el ajuste anterior.');return;}if(!['stopped','paused'].includes(statusRef.current))return;setTracks(prev=>prev.map(x=>x.id===id&&x.blob===t.blob?{...x,trimStartSec:m.offsetSec,mix:{...x.mix,videoAdvanceMs:0}}:x));const el=videoElementsRef.current.get(id);if(el){const plan=visualPlan(playbackBaseOffsetRef.current,{...t,trimStartSec:m.offsetSec,mix:{...t.mix,videoAdvanceMs:0}});try{el.currentTime=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));}catch{}}setBannerNotice(`Imagen recalibrada: ${Math.round(m.offsetSec*1000)} ms. Comprueba la sincronía.`);}} mixDisabled={status==='exporting'} markers={markers} onMarkers={setMarkers} loopRange={loopRange} onLoop={setLoopRange}/></div>}
 

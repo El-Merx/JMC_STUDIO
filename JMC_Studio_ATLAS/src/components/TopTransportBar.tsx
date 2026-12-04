@@ -1,5 +1,5 @@
 import type { MidiMeterBeat } from '../utils/tempoAnalysis';
-import { useState, useRef } from 'react';
+import { useState, useRef, type ReactNode } from 'react';
 import versionInfo from '../../version.json';
 import { tapTempo } from '../utils/musicClient';
 import {
@@ -53,6 +53,7 @@ interface TopTransportBarProps {
   hasAnyTakes: boolean;
   armedTrackName: string;
   captureSourceLabel: string;
+  captureControls: ReactNode;
   savedProjectsCount: number;
   toolbarOpen: boolean;
   mixerOpen: boolean;
@@ -126,6 +127,7 @@ export function TopTransportBar({
   hasAnyTakes,
   armedTrackName,
   captureSourceLabel,
+  captureControls,
   savedProjectsCount,
   toolbarOpen,
   projectName = 'Nueva sesión',
@@ -636,13 +638,7 @@ views.map(({ id, label, shortLabel, lockedDuringRec }) => {
               </div>
             )}
           </div>
-      <div className="canvas-capture-status" title={`${captureSourceLabel} · ${armedTrackName}`}>
-        <small>Captura · destino armado</small>
-        <span>{captureSourceLabel} · {armedTrackName}</span>
-      </div>
-      {canToggleMixer && (
-        <button type="button" className="flagship-btn sm" data-testid="canvas-toggle-mixer" aria-pressed={mixerOpen} onClick={onToggleMixer}>Mezclador</button>
-      )}
+      <div className="canvas-transport-capture" title={`${captureSourceLabel} · ${armedTrackName}`}>{captureControls}</div>
 </footer>
     </>
   );

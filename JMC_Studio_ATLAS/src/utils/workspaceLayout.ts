@@ -36,7 +36,7 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
   record: {
     id: 'record',
     label: 'Lienzo',
-    defaults: { browser: false, inspector: true, dock: false },
+    defaults: { browser: false, inspector: false, dock: false },
     allowBrowser: true,
     allowInspector: true,
     allowDock: true,
@@ -181,6 +181,7 @@ export function resolveEffectivePanelState(
   viewportWidth: number
 ): WorkspacePanelState {
   const clean = sanitizeWorkspacePanelState(workspace, saved);
+  if (clean.browser && clean.inspector) return {...clean,inspector:false};
   if (viewportWidth < 1024) {
     return { ...clean, inspector: clean.inspector && !clean.browser };
   }
