@@ -45,8 +45,8 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
     id: 'mix',
     label: 'Mezcla',
     defaults: { browser: false, inspector: false, dock: false },
-    allowBrowser: true,    // U07: Universal JMC Browser accessible on demand in Mezcla (default closed)
-    allowInspector: false,
+    allowBrowser: true,
+    allowInspector: true,
     allowDock: true,
   },
   edit: {
@@ -60,7 +60,7 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
   piano: {
     id: 'piano', label: 'Piano Roll',
     defaults: { browser: false, inspector: false, dock: false },
-    allowBrowser: true, allowInspector: false, allowDock: false,
+    allowBrowser: true, allowInspector: true, allowDock: false,
   },
   rack: {
     id: 'rack', label: 'Rack DSP',

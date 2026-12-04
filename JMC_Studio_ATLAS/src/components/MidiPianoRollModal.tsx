@@ -7,6 +7,7 @@ import { transposeMidiNotes } from '../utils/midiTranspose';
 interface MidiPianoRollModalProps {
   track: TrackState;
   bpm: number;
+  showInspector: boolean;
   onUpdateClip: (trackId: number, nextClip: MidiTrackClip) => void;
   onOpenVstiGui?: (trackId: number) => void;
   onClose: () => void;
@@ -30,6 +31,7 @@ interface MarqueeRect {
 export function MidiPianoRollModal({
   track,
   bpm,
+  showInspector,
   onUpdateClip,
   onOpenVstiGui,
   onClose,
@@ -571,8 +573,11 @@ export function MidiPianoRollModal({
             </button>
           </div>
 
-          {selectedNote && selCount === 1 && (
-            <div className="flex items-center gap-2 bg-zinc-900 border border-zinc-800 rounded px-2 py-1">
+        </div>
+        {showInspector && <aside className="canvas-note-inspector" aria-label="Inspector de notas">
+          <strong>{selCount > 1 ? `${selCount} notas seleccionadas` : 'Nota MIDI'}</strong>
+          {selectedNote && selCount === 1 ? (
+            <div className="canvas-note-fields">
               <span className="font-mono text-purple-300 font-bold">{midiNoteName(selectedNote.pitch)}</span>
               <label className="flex items-center gap-1">
                 Pitch
@@ -619,8 +624,8 @@ export function MidiPianoRollModal({
                 />
               </label>
             </div>
-          )}
-        </div>
+          ) : <span>{selCount ? 'Usa las herramientas de edición para modificar la selección.' : 'Selecciona una nota para editar sus valores.'}</span>}
+        </aside>}
 
         {/* Piano Roll Grid (supports click, Shift/Ctrl multi-select, and drag marquee rectangle) */}
         <div className="flex-1 overflow-auto bg-zinc-950 p-2 min-h-[260px]">

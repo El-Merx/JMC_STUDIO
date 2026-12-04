@@ -181,7 +181,7 @@ function readVideoDuration(url: string): Promise<number> {
   });
 }
 
-const {InputRoute,PanelGrip,PianoRollButton}=createDesktopExtras(ReactU1,JsxU1);
+const {InputRoute,PanelGrip}=createDesktopExtras(ReactU1,JsxU1);
 export default function App() {
   const [template, setTemplate] = useState<GridTemplate>(4);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
@@ -239,9 +239,8 @@ export default function App() {
   const revealPreviewControls=useCallback(()=>{setPreviewControls(true);window.clearTimeout(previewTimer.current);previewTimer.current=window.setTimeout(()=>setPreviewControls(false),2600);},[]);
   useEffect(()=>{const changed=()=>{const active=document.fullscreenElement===stageRef.current&&!!stageRef.current;if(wasFullPreview.current&&!active)fullscreenExitAt.current=performance.now();wasFullPreview.current=active;setFullPreview(active);if(active)revealPreviewControls();else{window.clearTimeout(previewTimer.current);setPreviewControls(true);}};document.addEventListener('fullscreenchange',changed);return()=>{document.removeEventListener('fullscreenchange',changed);window.clearTimeout(previewTimer.current);};},[revealPreviewControls]);
   const toggleFullPreview=useCallback(async()=>{try{if(!stageRef.current)return;if(document.fullscreenElement===stageRef.current){await document.exitFullscreen();return;}if(document.fullscreenElement)return;await stageRef.current.requestFullscreen();}catch{setBannerNotice('No se pudo abrir pantalla completa en este entorno.');}},[]);
-  const [editCamera,setEditCamera]=useState<number|null>(null);
 
-  const selectImageTake=useCallback((id:number)=>{if(['recording','counting_in','exporting'].includes(statusRef.current)||document.fullscreenElement)return;setEditCamera(id);setSelectedTrackId(id);setWorkspaceLayouts(prev=>({...prev,edit:{...prev.edit,inspector:true}}));},[]);
+  const selectImageTake=useCallback((id:number)=>{if(['recording','counting_in','exporting'].includes(statusRef.current)||document.fullscreenElement)return;setSelectedTrackId(id);setWorkspaceLayouts(prev=>({...prev,edit:{...prev.edit,inspector:true}}));},[]);
 
   const [monitorScope,setMonitorScope]=useState<'composition'|'take'>('composition');
   const [audioOnlyPreview,setAudioOnlyPreview]=useState(false);const audioOnlyPreviewRef=useRef(false);
@@ -315,6 +314,7 @@ export default function App() {
     [workspace, workspaceLayouts, viewportWidth]
   );
   const recordInspector = activePanels.inspector;
+  const [clipInspectorHost, setClipInspectorHost] = useState<HTMLDivElement | null>(null);
   const imageInspector = activePanels.inspector;
   const toggleWorkspacePanel = useCallback((panel: keyof WorkspacePanelState) => {
     setWorkspaceLayouts((prev) => {
@@ -483,7 +483,8 @@ export default function App() {
   const referenceBeatGridRef = useRef<MeterBeatGrid | null>(null);
 
   const cameraTracks = useMemo(() => cameras(tracks, template), [tracks, template]);
-  const visualTrack=cameraTracks.find(t=>t.id===editCamera&&t.videoUrl)??cameraTracks.find(t=>t.videoUrl);
+  const syncTrack=cameraTracks.find(t=>t.id===selectedTrackId&&t.videoUrl);
+  const visualTrack=syncTrack ?? (editMode==='video' ? cameraTracks.find(t=>t.videoUrl) : undefined);
   const activeTracks = useMemo(() => sessionChannels(tracks, template).map(playbackClipTrack), [tracks, template]);
   useEffect(()=>{studioAudioEngine.retainTrackGraphs(new Set(tracks.map(t=>t.id)));},[tracks]);
   const gridSpec = useMemo(() => getGridSpec(template, aspectRatio), [template, aspectRatio]);
@@ -3438,6 +3439,7 @@ export default function App() {
         }
         hasAnyTakes={hasAnyTakes}
         armedTrackName={armedTrack?.name ?? 'Pista 1'}
+        captureSourceLabel={recordAudioSource === 'physical' ? 'Entrada física' : recordAudioSource === 'master_vsti' ? 'Máster VSTi' : activeTracks.find(track => `vsti:${track.id}` === recordAudioSource)?.name ?? 'VSTi sin asignar'}
         savedProjectsCount={savedProjects.length}
         toolbarOpen={toolbarOpen}
         mixerOpen={mixerOpen}
@@ -3474,7 +3476,6 @@ export default function App() {
         selectedTrackId={selectedTrackId}
         onSelectTrack={(id) => {
           setSelectedTrackId(id);
-          if (cameraTracks.some(track => track.id === id)) setEditCamera(id);
         }}
         template={template}
         aspectRatio={aspectRatio}
@@ -3964,7 +3965,6 @@ export default function App() {
                   onInspectImage={workspace==='edit'&&editMode==='video'&&!fullPreview&&track.videoUrl?selectImageTake:undefined}
                   onSelectTake={workspace==='record' || workspace==='edit'&&editMode==='sync' ? id => {
                     setSelectedTrackId(id);
-                    setEditCamera(id);
                   } : undefined}
                   isRecording={status === 'recording'}
                   isCountingIn={status === 'counting_in'}
@@ -3998,7 +3998,7 @@ export default function App() {
 
 
 
-      {workspace==='edit' && editMode!=='video' && <div className="jmc-editor-workspace"><TrackTimeline syncMode={editMode==='sync'} onInspect={id=>{setSelectedTrackId(id);if(cameraTracks.some(t=>t.id===id&&t.videoUrl))setEditCamera(id);}} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onAssignVstToTrack={(tid,p,idx,name,isInst)=>void handleAssignVstToTrack(tid,p,idx,name,isInst)} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
+      {workspace==='edit' && editMode!=='video' && <div className="jmc-editor-workspace"><TrackTimeline clipInspector={clipInspectorHost} selectedTrackId={selectedTrackId} syncMode={editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onAssignVstToTrack={(tid,p,idx,name,isInst)=>void handleAssignVstToTrack(tid,p,idx,name,isInst)} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={setSelectedTrackId}
         clipLocked={status!=='stopped'&&status!=='paused'} onClips={(id,regions)=>{if(statusRef.current!=='stopped'&&statusRef.current!=='paused')return false;const t=tracks.find(t=>t.id===id);if(!t?.audioBuffer)return false;try{const next=regions===undefined?undefined:clipRegions(originalClipAudio(t.audioBuffer).duration,regions);renderClipAudio(t.audioBuffer,next);setTracks(prev=>prev.map(p=>p.id===id?{...p,clipRegions:next}:p));const el=videoElementsRef.current.get(id);if(el&&t.videoUrl){const p=visualPlan(playbackBaseOffsetRef.current,{...t,clipRegions:next});try{el.currentTime=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);}catch{}}return true;}catch(e){setBannerNotice(e instanceof Error?e.message:'No se pudo aplicar el clip.');return false;}}} onOffset={(id,ms)=>handleUpdateTrackMix(id,{syncOffsetMs:ms})} onUpdateMix={handleUpdateTrackMix} onAlign={async id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=activeTracksRef.current.find(x=>x.id===id);if(!t?.blob||!t.audioBuffer||t.audioOnly)return;const encoded=await studioAudioEngine.decodeAudioBlob(t.blob);const m=encoded?plausibleAvMatch(matchRecordedAudio(originalClipAudio(t.audioBuffer),encoded),t.trimStartSec||0):null;if(!m){setBannerNotice('No hay coincidencia clara o el desplazamiento difiere demasiado de la estimación. Conservé el ajuste anterior.');return;}if(!['stopped','paused'].includes(statusRef.current))return;setTracks(prev=>prev.map(x=>x.id===id&&x.blob===t.blob?{...x,trimStartSec:m.offsetSec,mix:{...x.mix,videoAdvanceMs:0}}:x));const el=videoElementsRef.current.get(id);if(el){const plan=visualPlan(playbackBaseOffsetRef.current,{...t,trimStartSec:m.offsetSec,mix:{...t.mix,videoAdvanceMs:0}});try{el.currentTime=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));}catch{}}setBannerNotice(`Imagen recalibrada: ${Math.round(m.offsetSec*1000)} ms. Comprueba la sincronía.`);}} mixDisabled={status==='exporting'} markers={markers} onMarkers={setMarkers} loopRange={loopRange} onLoop={setLoopRange}/></div>}
 
@@ -4007,6 +4007,8 @@ export default function App() {
         <div className={canDockMixer ? "canvas-mixer-dock" : "canvas-console"}>
         <MixerPanel
           rackOnly={workspace==='rack'}
+          inspectorOpen={workspace==='mix' && activePanels.inspector}
+          onCloseInspector={() => toggleWorkspacePanel('inspector')}
           selectedTrackId={selectedTrackId}
           onSelectTrack={setSelectedTrackId}
           locked={status==='exporting'||status==='recording'||status==='counting_in'}
@@ -4079,6 +4081,7 @@ export default function App() {
             key={midiTrack.id}
             track={midiTrack}
             bpm={metronome.bpm}
+            showInspector={activePanels.inspector}
             onUpdateClip={(tid, nextClip) => {
               const dur = Math.max(
                 midiTrack.durationSec,
@@ -4229,11 +4232,12 @@ export default function App() {
       />
       </div>
       {workspace==='record'&&recordInspector&&<aside className="canvas-inspector jmc-camera-actions" aria-label="Inspector de toma"><PanelGrip kind="inspector"/><h2>Toma y entrada</h2><label>Cámara <select aria-label="Cámara seleccionada" value={cameraTracks.some(t=>t.id===selectedTrackId)?selectedTrackId:''} disabled={status==='recording'||status==='counting_in'||status==='exporting'} onChange={e=>setSelectedTrackId(Number(e.target.value))}><option value="" disabled>Seleccionar</option>{cameraTracks.map(t=><option key={t.id} value={t.id}>{t.id+1} · {t.name}</option>)}</select></label><label title="Elige entrada física o salida digital interna de un instrumento VSTi (sin loopback ni clic)">Fuente de audio <select aria-label="Fuente de audio de esta toma" data-testid="record-audio-source-select" value={recordAudioSource} disabled={status==='recording'||status==='counting_in'||status==='exporting'} onChange={e=>setRecordAudioSource(e.target.value)}><optgroup label="Entradas físicas (Micrófono / Interfaz)"><option value="physical">Entrada física seleccionada</option></optgroup><optgroup label="Instrumentos VSTi / Pistas internas (Digital · Sin clic)">{activeTracks.filter(t=>Boolean(t.mix.vstiInstrument)).map(t=><option key={t.id} value={`vsti:${t.id}`}>🎹 {t.name} · {t.mix.vstiInstrument?.pluginName} (Pre-FX)</option>)}{activeTracks.filter(t=>Boolean(t.mix.vstiInstrument)).length===0&&<option value="__none_vsti" disabled>Ningún VSTi cargado todavía</option>}</optgroup><optgroup label="Buses / Mezcla digital interna"><option value="master_vsti">Mezcla Master VSTi (Digital · Sin clic)</option></optgroup></select></label>{recordAudioSource==='physical'&&cameraTracks.some(t=>t.id===selectedTrackId)&&<InputRoute key={selectedTrackId} id={selectedTrackId} stream={hardware.liveStream} device={hardware.settings.audioInputDeviceId} devices={hardware.devices.audioInputs} onActivate={async (input:string,id:number)=>{const current=hardware.liveStream;const stream=streamMatches(current,input)?current:await hardware.startLiveStream({...hardware.settings,audioInputDeviceId:input});if(!stream)throw Error('No se pudo activar la entrada seleccionada.');studioAudioEngine.setInputRoute(captureRoute(id,stream,input),hardware.settings.channelMode);}} locked={status==='recording'||status==='counting_in'||status==='exporting'}/>}{recordAudioSource!=='physical'&&<span data-testid="record-internal-source-badge" className="px-2 py-0.5 rounded bg-purple-600/25 border border-purple-400/40 text-purple-200 text-[11px] font-mono">Captura digital VSTi activa (sin loopback · sin clic)</span>}{cameraTracks.filter(t=>t.id===selectedTrackId).map(t=><div key={t.id} className="jmc-camera-tools"><button disabled={status==='recording'||status==='counting_in'||status==='exporting'} onClick={()=>void handleQuickRecordHere(t.id)}>{t.blob?'Regrabar':'Grabar'}</button><button disabled={!t.blob||status!=='stopped'&&status!=='paused'} onClick={()=>{if(window.confirm('¿Eliminar solo esta toma?'))handleDeleteTake(t.id);}}>Eliminar</button><button aria-pressed={t.mix.muted} onClick={()=>handleToggleTileMute(t.id)}>Mute</button><button aria-pressed={t.mix.solo} onClick={()=>handleToggleTileSolo(t.id)}>Solo</button><button type="button" disabled={status==='recording'||status==='counting_in'||status==='exporting'} aria-pressed={armedTrackId===t.id} onClick={()=>handleSelectArm(t.id)}>Armar</button></div>)}<label>Preconteo de grabación <select aria-label="Preconteo de grabación de toma" disabled={status==='recording'||status==='counting_in'} value={metronome.countInMode} onChange={e=>updateMetronomeFromControl({countInMode:e.target.value as CountInMode,countInBars:e.target.value==='2_bars'?2:1})}><option value="off">Sin conteo</option><option value="countdown_321">3-2-1</option><option value="1_bar">1 compás</option><option value="2_bars">2 compases</option></select></label></aside>}
-      {workspace==='edit'&&editMode==='sync'&&activePanels.inspector&&!fullPreview&&<aside className="canvas-inspector canvas-sync-inspector" data-testid="sync-summary-panel">
+      {workspace==='edit'&&editMode==='audio'&&activePanels.inspector&&<aside className="canvas-inspector" aria-label="Inspector de clip"><PanelGrip kind="inspector"/><h2>Clip de audio</h2><div ref={setClipInspectorHost}/></aside>}
+      {workspace==='edit'&&editMode==='sync'&&activePanels.inspector&&!fullPreview&&<aside className="canvas-inspector canvas-sync-inspector" data-testid="sync-summary-panel" aria-label="Inspector audiovisual"><PanelGrip kind="inspector"/><h2>Clip y sincronía</h2><div ref={setClipInspectorHost}/>
           <div className="flagship-sync-block">
-            <small>POSICIÓN CONJUNTA A/V · {visualTrack?.name??'Selecciona una toma'}</small>
-            <strong className="mono">{visualTrack?`${visualTrack.mix.syncOffsetMs>0?'+':''}${visualTrack.mix.syncOffsetMs} ms`:'—'}</strong>
-            {visualTrack && (
+            <small>POSICIÓN CONJUNTA A/V · {syncTrack?.name??'Selecciona una toma'}</small>
+            <strong className="mono">{syncTrack?`${syncTrack.mix.syncOffsetMs>0?'+':''}${syncTrack.mix.syncOffsetMs} ms`:'—'}</strong>
+            {syncTrack && (
               <div className="flex items-center gap-1 mt-1">
                 {[-50, -1, 0, 1, 50].map((d) => (
                   <button
@@ -4241,7 +4245,7 @@ export default function App() {
                     type="button"
                     className="flagship-btn sm mono"
                     disabled={status==='recording'||status==='counting_in'||status==='exporting'}
-                    onClick={() => handleUpdateTrackMix(visualTrack.id, { syncOffsetMs: d === 0 ? 0 : Math.max(-500, Math.min(500, visualTrack.mix.syncOffsetMs + d)) })}
+                    onClick={() => handleUpdateTrackMix(syncTrack.id, { syncOffsetMs: d === 0 ? 0 : Math.max(-500, Math.min(500, syncTrack.mix.syncOffsetMs + d)) })}
                   >
                     {d === 0 ? '0' : d > 0 ? `+${d}` : d}
                   </button>
@@ -4251,16 +4255,16 @@ export default function App() {
           </div>
           <div className="flagship-sync-block">
             <small>ADELANTO EXCLUSIVO DE IMAGEN (NO MUEVE AUDIO)</small>
-            <strong className="mono">{visualTrack?`${(visualTrack.mix.videoAdvanceMs??0)>0?'+':''}${visualTrack.mix.videoAdvanceMs??0} ms`:'—'}</strong>
-            {visualTrack && (
+            <strong className="mono">{syncTrack?`${(syncTrack.mix.videoAdvanceMs??0)>0?'+':''}${syncTrack.mix.videoAdvanceMs??0} ms`:'—'}</strong>
+            {syncTrack && (
               <div className="flex items-center gap-1 mt-1">
                 {[-50, -1, 0, 1, 50].map((d) => (
                   <button
                     key={d}
                     type="button"
                     className="flagship-btn sm mono"
-                    disabled={!visualTrack.blob||status==='recording'||status==='counting_in'||status==='exporting'}
-                    onClick={() => handleUpdateTrackMix(visualTrack.id, { videoAdvanceMs: d === 0 ? 0 : Math.max(-1000, Math.min(1000, (visualTrack.mix.videoAdvanceMs??0) + d)) })}
+                    disabled={!syncTrack.blob||status==='recording'||status==='counting_in'||status==='exporting'}
+                    onClick={() => handleUpdateTrackMix(syncTrack.id, { videoAdvanceMs: d === 0 ? 0 : Math.max(-1000, Math.min(1000, (syncTrack.mix.videoAdvanceMs??0) + d)) })}
                   >
                     {d === 0 ? '0' : d > 0 ? `+${d}` : d}
                   </button>
@@ -4268,7 +4272,7 @@ export default function App() {
               </div>
             )}
           </div>
-          <span className="text-[11px] text-[var(--muted)]">{visualTrack?'Ajusta A/V conjunto o solo imagen en ms con precisión sobre la pista activa.':'Graba o importa una toma para ajustar la sincronización.'}</span>
+          <span className="text-[11px] text-[var(--muted)]">{syncTrack?'Ajusta A/V conjunto o solo imagen en ms con precisión sobre la pista activa.':'Graba o importa una toma para ajustar la sincronización.'}</span>
         </aside>}
       {workspace==='edit'&&editMode==='video'&&imageInspector&&(()=>{const selected=visualTrack;return <aside className="canvas-inspector" aria-label="Inspector de imagen"><PanelGrip kind="inspector"/><h2>Imagen</h2><div className="comfort-image-target"><label>Toma <select aria-label="Toma para efectos visuales" value={selected?.id??''} onChange={e=>selectImageTake(Number(e.target.value))}><option value="" disabled>Selecciona una toma</option>{cameraTracks.filter(t=>t.videoUrl).map(t=><option key={t.id} value={t.id}>{t.id+1} · {t.name}</option>)}</select></label>{selected&&<button type="button" disabled={status!=='stopped'&&status!=='paused'} onClick={()=>handleSeek(Math.max(0,(selected.startSec??0)+selected.mix.syncOffsetMs/1000+(selected.clipRegions?.[0]?regionStart(selected.clipRegions[0]):0)+.02))} title="Buscar el primer fotograma visible de la toma">Ver inicio</button>}</div><VisualInspector track={selected} locked={status==='recording'||status==='counting_in'||status==='exporting'} onChange={(id,visualFx)=>setTracks(prev=>prev.map(t=>t.id===id&&!t.audioOnly?{...t,visualFx}:t))}/></aside>;})()}
       </div>

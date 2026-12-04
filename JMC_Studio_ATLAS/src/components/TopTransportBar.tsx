@@ -52,6 +52,7 @@ interface TopTransportBarProps {
   autoSourceLabel?: string | null;
   hasAnyTakes: boolean;
   armedTrackName: string;
+  captureSourceLabel: string;
   savedProjectsCount: number;
   toolbarOpen: boolean;
   mixerOpen: boolean;
@@ -125,6 +126,7 @@ export function TopTransportBar({
   autoSourceLabel = null,
   hasAnyTakes,
   armedTrackName,
+  captureSourceLabel,
   savedProjectsCount,
   toolbarOpen,
   projectName = 'Nueva sesión',
@@ -626,8 +628,12 @@ export function TopTransportBar({
               </div>
             )}
           </div>
-              {canToggleMixer && (
-        <button type="button" className="flagship-btn sm" aria-pressed={mixerOpen} onClick={onToggleMixer}>Mezclador</button>
+      <div className="canvas-capture-status" title={`${captureSourceLabel} · ${armedTrackName}`}>
+        <small>Captura · destino armado</small>
+        <span>{captureSourceLabel} · {armedTrackName}</span>
+      </div>
+      {canToggleMixer && (
+        <button type="button" className="flagship-btn sm" data-testid="canvas-toggle-mixer" aria-pressed={mixerOpen} onClick={onToggleMixer}>Mezclador</button>
       )}
 </footer>
     </>

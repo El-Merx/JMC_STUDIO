@@ -42,6 +42,8 @@ import { JMC_PLUGIN_DRAG_MIME, type DragPluginPayload } from './AtlasBrowserDock
 
 interface MixerPanelProps {
   rackOnly?: boolean;
+  inspectorOpen?: boolean;
+  onCloseInspector?: () => void;
   selectedTrackId?: number;
   onSelectTrack?: (trackId: number) => void;
   locked?: boolean;
@@ -73,7 +75,6 @@ const ROOM_OPTIONS: { value: ReverbRoomType; label: string }[] = [
 ];
 
 type ConsoleDensity = 'standard' | 'compact';
-type RightDockMode = 'closed' | 'browser' | 'inspector';
 
 /** Pure visual bipolar pan arc bound to real pan [-1, 1]; no state or timers. */
 function PanKnobVisual({ pan }: { pan: number }) {
@@ -931,7 +932,6 @@ export function MixerPanel(props: MixerPanelProps) {
       return 'standard';
     }
   });
-  const [rightDock, setRightDock] = useState<RightDockMode>('closed');
   const [rackOpen, setRackOpen] = useState<boolean>(false);
   const { catalog, setCatalog } = usePluginCatalog();
   const [targetScope, setTargetScope] = useState<string>(`track:${props.selectedTrackId ?? props.armedTrackId}`);
@@ -953,6 +953,7 @@ export function MixerPanel(props: MixerPanelProps) {
     props.tracks[0];
   const isMasterTarget = targetScope === 'master';
   const targetBus = props.master.buses?.find(bus => targetScope === `bus:${bus.id}`);
+  const exportOnlyInserts = isMasterTarget || Boolean(targetBus);
   const targetLabel = isMasterTarget ? 'Master' : targetBus?.name ?? channel?.name ?? 'Pista';
   function selectScope(scope: string) {
     setTargetScope(scope);
@@ -1239,6 +1240,7 @@ export function MixerPanel(props: MixerPanelProps) {
             type="button"
             disabled={props.locked}
             onClick={props.onCreateInstrumentTrack}
+            data-testid="mixer-add-instrument"
             title="Añadir nueva pista de instrumento virtual VSTi / MIDI"
           >
             + Pista VSTi
@@ -1308,13 +1310,6 @@ export function MixerPanel(props: MixerPanelProps) {
           {rackOpen ? 'Ocultar Rack DSP' : `⚡ Rack DSP (${targetInserts.length})`}
         </button>
 
-        <button
-          type="button"
-          aria-pressed={rightDock === 'inspector'}
-          onClick={() => setRightDock((m) => (m === 'inspector' ? 'closed' : 'inspector'))}
-        >
-          {rightDock === 'inspector' ? 'Ocultar Inspector' : 'Inspector'}
-        </button>
       </nav>}
       {props.rackOnly && <div className="canvas-rack-tools">
         <label>Destino <select value={targetScope} onChange={event => selectScope(event.target.value)}>
@@ -1322,7 +1317,7 @@ export function MixerPanel(props: MixerPanelProps) {
           {buses.map(bus => <option key={bus.id} value={`bus:${bus.id}`}>Bus · {bus.name}</option>)}
           <option value="master">Máster</option>
         </select></label>
-        <label>Añadir DSP <select disabled={props.locked} value="" onChange={event => {
+        <label>Añadir DSP <select data-testid="canvas-add-dsp" disabled={props.locked} value="" onChange={event => {
           if (event.target.value) handleBrowserInsertDsp(event.target.value as SignalDspProcessorType);
         }}>
           <option value="">Selecciona un efecto</option>
@@ -1339,6 +1334,7 @@ export function MixerPanel(props: MixerPanelProps) {
             return <option key={value} value={value}>{item.name}</option>;
           }))}
         </select></label>
+        {exportOnlyInserts && <small>Esta cadena se aplica al render de mezcla. La monitorización en directo del bus o Máster sigue pendiente.</small>}
       </div>}
 
       {/* U08: Interactive Bus Creator & Member Multi-Selector Modal */}
@@ -1468,38 +1464,19 @@ export function MixerPanel(props: MixerPanelProps) {
         </div>
 
         {/* Shared Contextual Right Dock (Inspector) — Single JMC Browser lives in AtlasBrowserDock */}
-        {rightDock !== 'closed' && (
+        {props.inspectorOpen && (
           <div className="atlas-console-rightdock" data-testid="console-right-dock">
-            <div className="atlas-rightdock-tabs" role="tablist" aria-label="Panel contextual derecho">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightDock === 'inspector'}
-                onClick={() => setRightDock('inspector')}
-              >
-                Inspector
-              </button>
-              <button
-                type="button"
-                aria-label="Cerrar panel contextual derecho"
-                onClick={() => setRightDock('closed')}
-                className="atlas-rightdock-close"
-              >
-                ×
-              </button>
-            </div>
-
-            {rightDock === 'inspector' && (
-              <aside className="atlas-mix-inspector" aria-label="Inspector contextual de canal e insertos">
+              <aside className="atlas-mix-inspector" aria-label="Inspector de mezcla">
                 <header>
-                  <strong>Inspector · {targetLabel}</strong>
+                  <strong>{targetLabel}</strong>
+                  <button type="button" aria-label="Cerrar inspector de mezcla" onClick={props.onCloseInspector}>×</button>
                 </header>
 
                 <select
                   aria-label="Destino a inspeccionar"
                   value={targetScope}
                   onChange={(e) => {
-                    setTargetScope(e.target.value);
+                    selectScope(e.target.value);
                     setSelectedInsert(null);
                   }}
                 >
@@ -1679,7 +1656,6 @@ export function MixerPanel(props: MixerPanelProps) {
                   </>
                 )}
               </aside>
-            )}
           </div>
         )}
       </div>}
@@ -1756,7 +1732,8 @@ export function MixerPanel(props: MixerPanelProps) {
                 </header>
 
                 {props.rackOnly && <div className="canvas-insert-actions">
-                  {[-1, 1].map(delta => <button key={delta} type="button" disabled={props.locked || index + delta < 0 || index + delta >= targetInserts.length}
+                  {[-1, 1].map(delta => <button key={delta} type="button" disabled={props.locked || !targetInserts[index + delta] || (exportOnlyInserts && targetInserts[index + delta].kind !== item.kind)}
+                    title={exportOnlyInserts ? 'El render procesa DSP y VST3 en grupos separados' : undefined}
                     aria-label={delta < 0 ? `Mover ${title} a la izquierda` : `Mover ${title} a la derecha`} onClick={event => {
                       event.stopPropagation();
                       const next = [...targetInserts];
