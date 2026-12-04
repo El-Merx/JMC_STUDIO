@@ -141,6 +141,7 @@ struct TrackMeterSnapshot {
     bool solo = false;
     bool invalidInput = false;
     Vst3ProcessDiagnostics vstDiag{};
+    uint64_t lowLatencySkippedMask = 0;
 };
 
 struct BusMeterSnapshot {
@@ -276,6 +277,7 @@ struct EngineTrack {
     std::vector<std::unique_ptr<Vst3UnifiedInstance>> inserts;
     std::vector<uint8_t> insertBypassed;
     std::vector<BusVstInsert> dspRack;
+    std::atomic<uint64_t> lowLatencySkippedMask{0};
     PdcDelayLine pdcDelay;
     std::atomic<int32_t> chainLatencySamples{0};
 
@@ -340,7 +342,7 @@ public:
     BusVstInsert* findBusRackInsert(const std::string& busId, const std::string& instanceId);
     bool openPluginEditor(int32_t trackId, bool isInstrument, int slotIndex, const std::string& title, std::string& errOut);
     bool closePluginEditor(int32_t trackId, bool isInstrument, int slotIndex);
-    bool setPluginParam(int32_t trackId, bool isInstrument, int slotIndex, uint32_t paramId, double normVal);
+    bool setPluginParam(int32_t trackId, bool isInstrument, int slotIndex, uint32_t paramId, double value, bool plain = false);
     bool applyPluginStateBase64(int32_t trackId, bool isInstrument, int slotIndex, const std::string& b64, std::string& errOut);
     bool capturePluginStateBase64(int32_t trackId, bool isInstrument, int slotIndex, std::string& b64Out, std::string& errOut);
 
@@ -377,6 +379,7 @@ public:
     // Diagnostic signal is rendered by this graph so it always follows the active physical output.
     void setDiagnosticTestTone(bool enabled);
     void setMaster(float gain, bool muted);
+    void setLowLatencyMonitor(bool enabled) noexcept { lowLatencyMonitor_.store(enabled, std::memory_order_release); }
     void setCompensatedLatencySamples(int32_t samples);
 
     // Multitrack DRY + MIDI recording
@@ -465,6 +468,7 @@ private:
 
     // Metronome
     std::atomic<bool> metroEnabled_{false};
+    std::atomic<bool> lowLatencyMonitor_{false};
     std::atomic<float> metroGain_{0.35f};
     std::vector<MetroBeatEvent> metroGrid_;
 

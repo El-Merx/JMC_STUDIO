@@ -146,6 +146,7 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
            << ",\"pdcDelaySamples\":" << t.pdcDelaySamples
            << ",\"clipCount\":" << t.clipCount
            << ",\"insertCount\":" << t.insertCount
+           << ",\"lowLatencySkippedMask\":" << t.lowLatencySkippedMask
            << ",\"clipSamplesRead\":" << t.clipSamplesRead
            << ",\"midiEventsDelivered\":" << t.midiEventsDelivered
            << ",\"recArmed\":" << (t.recArmed ? "true" : "false")
@@ -702,7 +703,7 @@ int main(int argc, char** argv) {
             int slot = static_cast<int>(jNum(msg, "slot", 0));
             uint32_t pid = static_cast<uint32_t>(jNum(msg, "paramId", 0));
             double val = jNum(msg, "value", 0.0);
-            ack(graph.setPluginParam(tid, isInst, slot, pid, val));
+            ack(graph.setPluginParam(tid, isInst, slot, pid, val, jBool(msg, "plain")));
         } else if (cmd == "capture_plugin_state") {
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
             bool isInst = jBool(msg, "isInstrument", false);
@@ -817,6 +818,9 @@ int main(int argc, char** argv) {
             graph.setTransportTempo(jNum(msg, "tempo", 120.0),
                                     static_cast<int32_t>(jNum(msg, "sigNum", 4)),
                                     static_cast<int32_t>(jNum(msg, "sigDen", 4)));
+            ack(true);
+        } else if (cmd == "set_low_latency_monitor") {
+            graph.setLowLatencyMonitor(jBool(msg, "enabled"));
             ack(true);
         } else if (cmd == "set_metronome") {
             graph.setMetronome(jBool(msg, "enabled", false), static_cast<float>(jNum(msg, "gain", 0.35)));

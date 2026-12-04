@@ -429,8 +429,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       await unifiedBridge.configureTrack({
         trackId: numericTid,
         kind: 'audio',
-        monitorEnabled: String(monitorMode || 'on') !== 'off' && !Boolean(muted),
-        recArmed: Boolean(armed),
+        monitorEnabled: (monitorMode === 'on' || (monitorMode === 'auto' && armed)) && !Boolean(muted),
         muted: Boolean(muted),
         solo: Boolean(solo),
         gain: Number.isFinite(Number(gain)) ? Math.max(0, Math.min(4, Number(gain))) : 1.0,
@@ -463,7 +462,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           const pid = Number(pk);
           const val = Number(pv);
           if (Number.isFinite(pid) && Number.isFinite(val)) {
-            await unifiedBridge.setParam({ trackId: numericTid, isInstrument: false, slot, paramId: pid, value: val }).catch(() => {});
+            await unifiedBridge.setParam({ trackId: numericTid, isInstrument: false, slot, paramId: pid, value: val, plain: true }).catch(() => {});
           }
         }
         await unifiedBridge.setInsertBypass({
@@ -696,6 +695,43 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       monitorMode: s.monitorMode,
       armed: s.armed,
     };
+  }
+
+  async function syncMonitorParams(trackId, patch) {
+    const session = monitorSessions.get(String(trackId));
+    const bridge = session?.unifiedEngine ? getUnifiedBridge() : null;
+    if (bridge) {
+      const track = parseNumTrackId(trackId);
+      const insert = patch.instanceId
+        ? session.insertChain.find(slot => slot.instanceId === String(patch.instanceId))
+        : session.insertChain[0];
+      const check = async operation => {
+        const result = await operation;
+        if (!result?.ok) throw new Error(result?.error || 'El motor nativo rechazó el ajuste VST3.');
+      };
+      if (insert) {
+        const address = { trackId: track, slot: insert.slot, isInstrument: false };
+        if (typeof patch.bypassed === 'boolean' && patch.bypassed !== insert.bypassed) {
+          await check(bridge.setInsertBypass({ ...address, bypassed: patch.bypassed }));
+        }
+        for (const [key, value] of Object.entries(patch.params ?? {})) {
+          const paramId = Number(key);
+          if (Number.isInteger(paramId) && Number.isFinite(value) && value !== insert.params[key]) {
+            await check(bridge.setParam({ ...address, paramId, value, plain: true }));
+          }
+        }
+      }
+      const mode = patch.monitorMode ?? session.monitorMode;
+      const armed = patch.armed ?? session.armed;
+      const muted = patch.muted ?? session.muted;
+      if (mode !== session.monitorMode || armed !== session.armed || muted !== session.muted) {
+        await check(bridge.configureTrack({
+          trackId: track,
+          monitorEnabled: !muted && (mode === 'on' || (mode === 'auto' && armed)),
+        }));
+      }
+    }
+    return updateMonitorParams(trackId, patch);
   }
 
   /**
@@ -2625,6 +2661,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           faulted: it.faulted,
           faultReason: it.faultReason,
           latencySamples: it.latencySamples,
+          omittedInLowLatency: s.unifiedEngine
+            ? Boolean((Number(ut?.lowLatencySkippedMask) >>> it.slot) & 1)
+            : Boolean(lowLatencyMode && !s.bypassed && !it.bypassed && it.latencySamples > 256),
         })),
         monitorMode: s.monitorMode,
         armed: s.armed,
@@ -2728,12 +2767,20 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   return {
     startMonitorSession,
     updateMonitorParams,
+    syncMonitorParams,
     processMonitorBlock,
     stopMonitorSession,
-    setMonitorGlobal({ muted, gain, lowLatency } = {}) {
+    async setMonitorGlobal({ muted, gain, lowLatency } = {}) {
       if (typeof muted === 'boolean') monitorMuted = muted;
       if (Number.isFinite(Number(gain))) monitorGain = Math.max(0, Math.min(2, Number(gain)));
-      if (typeof lowLatency === 'boolean') lowLatencyMode = lowLatency;
+      if (typeof lowLatency === 'boolean') {
+        const bridge = getUnifiedBridge();
+        if (bridge) {
+          const result = await bridge.sendCommand({ cmd: 'set_low_latency_monitor', enabled: lowLatency });
+          if (!result?.ok) throw new Error(result?.error || 'El motor no confirmó el modo de baja latencia.');
+        }
+        lowLatencyMode = lowLatency;
+      }
       return { ok: true, monitorMuted, monitorGain, lowLatencyMode };
     },
     setSelectedTrack,

@@ -850,6 +850,19 @@ export default function App() {
    */
   // Persistent global SIGNAL LIVE realtime audio & physical MIDI service (REV-01)
   const [nativeDuplexActive, setNativeDuplexActive] = useState<boolean>(() => midiLiveService.getSnapshot().nativeDuplexActive);
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/live/monitor/global', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jmc-studio': '1' },
+      body: JSON.stringify({ lowLatency: Boolean(hardware.settings.lowLatencyMode) }),
+    }).then(response => {
+      if (!response.ok) throw new Error('El motor no confirmó el modo de baja latencia.');
+    }).catch(error => {
+      if (!cancelled) setBannerNotice(error.message);
+    });
+    return () => { cancelled = true; };
+  }, [hardware.settings.lowLatencyMode, audioSessionKey, nativeDuplexActive]);
   const [inputRouteVersion, setInputRouteVersion] = useState(0);
   useEffect(() => {
     const onRouteChanged = () => setInputRouteVersion((v) => v + 1);
@@ -4044,9 +4057,7 @@ export default function App() {
                   isArmed={track.id === armedTrackId}
                   isVisualSelected={track.id===(workspace==='edit'&&editMode==='video' ? visualTrack?.id : selectedTrackId)}
                   onInspectImage={workspace==='edit'&&editMode==='video'&&!fullPreview&&track.videoUrl?selectImageTake:undefined}
-                  onSelectTake={workspace==='record' || workspace==='edit'&&editMode==='sync' ? id => {
-                    setSelectedTrackId(id);
-                  } : undefined}
+                  onSelectTake={workspace==='record' || workspace==='edit'&&editMode==='sync' ? setSelectedTrackId : undefined}
                   isRecording={status === 'recording'}
                   isCountingIn={status === 'counting_in'}
                   isForceLivePreview={workspace==='record'&&forceLiveTrackId === track.id}

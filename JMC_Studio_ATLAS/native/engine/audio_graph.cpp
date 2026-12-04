@@ -811,11 +811,11 @@ bool AudioGraphEngine::closePluginEditor(int32_t trackId, bool isInstrument, int
     return true;
 }
 
-bool AudioGraphEngine::setPluginParam(int32_t trackId, bool isInstrument, int slotIndex, uint32_t paramId, double normVal) {
+bool AudioGraphEngine::setPluginParam(int32_t trackId, bool isInstrument, int slotIndex, uint32_t paramId, double value, bool plain) {
     std::lock_guard<std::mutex> lk(graphMtx_);
     auto* plug = findPluginLocked(trackId, isInstrument, slotIndex);
     if (!plug) return false;
-    return plug->enqueueParamNormalized(paramId, normVal, 0);
+    return plain ? plug->enqueueParamPlain(paramId, value) : plug->enqueueParamNormalized(paramId, value, 0);
 }
 
 bool AudioGraphEngine::applyPluginStateBase64(int32_t trackId, bool isInstrument, int slotIndex, const std::string& b64, std::string& errOut) {
@@ -1493,15 +1493,24 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
 
         // Serial VST3 Insert FX chain (respecting per-slot bypass without losing plugin state/GUI)
+        const bool lowLatencyInput = !isOffline && monOn && t->kind == TrackKind::Audio && t->input.enabled &&
+            (!isPlaying || t->trackId == excludedPlaybackTrack) && lowLatencyMonitor_.load(std::memory_order_relaxed);
+        const int32_t monitorLatencyBudget = 2 * maxBlockSize_.load(std::memory_order_relaxed);
+        uint64_t skippedInserts = 0;
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
             auto& ins = t->inserts[idx];
             if (!bypassed && ins && ins->isLoaded()) {
+                if (lowLatencyInput && ins->latencySamples() > monitorLatencyBudget) {
+                    if (idx < 64) skippedInserts |= uint64_t{1} << idx;
+                    continue;
+                }
                 const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, static_cast<int32_t>(idx));
                 ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
             }
         }
 
+        if (!isOffline) t->lowLatencySkippedMask.store(skippedInserts, std::memory_order_relaxed);
         processBusRack(t->dspRack, chL, chR, numFrames, tr);
 
         // Post-FX / Pre-fader peak meter
@@ -2087,7 +2096,8 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
                 t->muted.load(std::memory_order_relaxed),
                 t->solo.load(std::memory_order_relaxed),
                 t->invalidInputError.load(std::memory_order_relaxed),
-                diag
+                diag,
+                t->lowLatencySkippedMask.load(std::memory_order_relaxed)
             });
         }
         snap.buses.reserve(buses_.size());

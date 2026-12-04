@@ -11,6 +11,7 @@
  *     through the single Master bus (Monitor ON/AUTO/OFF, working even with transport stopped, zero double-routing).
  */
 import type { MasterSettings, MixBusConfig, TrackState } from '../types/studio';
+import { studioAudioEngine } from './StudioAudioEngine';
 import { faderToGain } from '../utils/audioMath';
 
 function nativeRackPayload(target: MasterSettings | MixBusConfig) {
@@ -627,10 +628,10 @@ class MidiLiveService {
       (v) => !v.isInstrument && v.enabled && v.pluginPath
     );
     const hasAudibleFx = activeInserts.some((v) => !v.bypassed);
+    const nativeTrack = studioAudioEngine.isNativeUnifiedEngineActive();
     const shouldMonitorViaHost =
       !track.isInstrumentTrack &&
-      hasAudibleFx &&
-      (monMode === 'on' || (monMode === 'auto' && isArmed));
+      (nativeTrack ? activeInserts.length > 0 : hasAudibleFx && (monMode === 'on' || (monMode === 'auto' && isArmed)));
 
     const prevSig = this.activeMonitorKeys.get(track.id);
     if (!shouldMonitorViaHost) {
@@ -658,7 +659,7 @@ class MidiLiveService {
     }));
     const sig =
       insertsPayload.map((it) => `${it.instanceId || ''}:${it.pluginPath}#${it.classIndex}`).join('|') +
-      `@${effSr}/${effBlock}`;
+      `@${effSr}/${effBlock}/${nativeTrack ? 'native' : 'compat'}`;
     try {
       if (prevSig !== sig) {
         const first = insertsPayload[0];
@@ -693,7 +694,7 @@ class MidiLiveService {
       } else {
         // Update mix + per-insert params/bypass/dryWet live without restarting the stream chain
         for (const it of insertsPayload) {
-          await fetch('/api/live/monitor/params', {
+          const response = await fetch('/api/live/monitor/params', {
             method: 'POST',
             headers: { ...H, 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -710,6 +711,10 @@ class MidiLiveService {
               solo: track.mix.solo,
             }),
           });
+          if (!response.ok) {
+            const result = await response.json().catch(() => null);
+            throw new Error(result?.message || `Error actualizando el Rack VST3 de ${track.name}.`);
+          }
         }
       }
       return true;

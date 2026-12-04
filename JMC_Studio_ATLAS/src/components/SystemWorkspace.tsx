@@ -203,6 +203,9 @@ export function SystemWorkspace({
           faultReason: sanitizeLabel(m.faultReason || ''),
           latencySamples: m.latencySamples ?? 0,
           blocksProcessed: m.blocksProcessed ?? 0,
+          omittedInLowLatency: Array.isArray(m.inserts)
+            ? m.inserts.filter(insert => insert?.omittedInLowLatency).map(insert => sanitizeLabel(insert.pluginName))
+            : [],
         })),
         vstCatalogSummary: {
           totalPlugins: catalog?.plugins?.length ?? 0,
@@ -404,11 +407,7 @@ export function SystemWorkspace({
                     onChange={(e) => {
                       const next = e.target.checked;
                       onUpdateSettings({ lowLatencyMode: next });
-                      void fetch('/api/live/monitor/global', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'x-jmc-studio': '1' },
-                        body: JSON.stringify({ lowLatency: next }),
-                      }).catch(() => {});
+
                     }}
                   />
                 </label>
@@ -432,7 +431,7 @@ export function SystemWorkspace({
 
               {settings.lowLatencyMode && (
                 <div role="status" className="mt-2 p-2.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-xs text-emerald-200">
-                  <strong>Modo Baja Latencia activo:</strong> Los efectos con retardo/lookahead alto se omiten temporalmente solo en monitoreo; nunca se eliminan ni alteran la exportación final.
+                  <strong>Modo Baja Latencia activo:</strong> En el motor nativo, los VST3 que superan dos bloques se omiten temporalmente en la escucha de entrada con el transporte detenido o al grabar en la pista cuyo clip se excluye de la reproducción. El resto de la mezcla y la exportación conservan sus efectos.
                 </div>
               )}
 

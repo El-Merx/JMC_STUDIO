@@ -21,7 +21,7 @@ test('audible clock uses output timestamp only when plausible and falls back to 
 test('export ETA uses actual video frame throughput, not audio percent; WAV countdown and time formatting',()=>{const t:RenderTiming={phase:'audio',completed:5,total:10,phaseStartedMs:0,startedMs:0,audioDuration:10,isWav:false};assert.equal(remainingSeconds(t,5000),null);assert.equal(remainingSeconds({...t,isWav:true},5000),5);assert.equal(remainingSeconds({...t,phase:'video',completed:30,total:300,phaseStartedMs:10000},13000),27);assert.equal(remainingSeconds({...t,phase:'video',completed:2,total:300},1000),null);assert.equal(formatElapsed(3661),'01:01:01');});
 
 import {moveClip,regionStart,regionEnd,clipSourceTime,clipExtent,trimClip} from './clipEditing';
-import {visualPlan,exportRange} from './avRange';
+import {visualPlan,exportRange,readVideoDeviceAdvance,saveVideoDeviceAdvance} from './avRange';
 test('moving a split segment preserves source samples and other clips; undo restores original',()=>withAudio(b=>{const input=b.getChannelData(0);input.fill(.2,0,12000);input.fill(.7,12000,24000);input.fill(.4,24000);const cut=splitClip(splitClip(clipRegions(1),0,.25),1,.5);const moved=moveClip(cut,1,1.1);assert.equal(moved.length,3);assert.deepEqual(moved.map(regionStart),[0,.5,1.1]);assert.equal(moveClip(cut,1,.1),cut);const restored=clipRegions(1,JSON.parse(JSON.stringify(moved)));assert.deepEqual(restored,moved);const out=renderClipAudio(b,restored);assert.equal(out.length,64800);assert.ok(Math.abs(out.getChannelData(0)[6000]-.2)<1e-6);assert.equal(out.getChannelData(0)[18000],0);assert.ok(Math.abs(out.getChannelData(0)[36000]-.4)<1e-6);assert.ok(Math.abs(out.getChannelData(0)[60000]-.7)<1e-6);assert.equal(renderClipAudio(out,cut),b);assert.equal(originalClipAudio(out),b);assert.ok(Math.abs(input[18000]-.7)<1e-6);const t={...createInitialTracks()[0],audioBuffer:b,videoUrl:'blob:a',durationSec:1,clipRegions:moved};assert.equal(clipSourceTime(t,.35),null);assert.ok(Math.abs(clipSourceTime(t,1.2)!-.35)<1e-8);assert.ok(Math.abs(visualPlan(1.2,t).mediaTimeSec-.35)<1e-8);assert.ok(Math.abs(clipExtent(t)-1.35)<1e-8);assert.ok(Math.abs(exportRange([t],1.35).duration-1.35)<1e-8);const plan=sessionPlaybackPlan([t],1.2)[0];assert.ok(plan.plan?.shouldPlay);assert.deepEqual(plan.buffer!.getChannelData(0),out.getChannelData(0));const next=splitClip(moved,2,.35);assert.ok(Math.abs(regionStart(next[3])-1.2)<1e-8);assert.ok(Math.abs(regionEnd(trimClip(moved,2,.3,.45,0,0)[2])-1.3)<1e-8); }));
 
 test('A/V VSTi take saves PCM separately from video and reopens with stereo samples and timeline offsets', async () => {
@@ -107,3 +107,23 @@ test('rehearsal count-in is optional and keeps variable grid timing', () => {
   assert.equal(twoBars.length, 7);
   assert.deepEqual(twoBars.map(tick => Number(tick.beforeStartSec.toFixed(2))), [3.9, 3.4, 2.9, 2.4, 1.8, 1.2, 0.6]);
 });
+
+test('camera calibration is device-specific and only advances the video', () => withAudio(buffer => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const values = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value) },
+  });
+  try {
+    saveVideoDeviceAdvance('camera-a', 80);
+    assert.equal(readVideoDeviceAdvance('camera-b'), 0);
+    const track = { ...createInitialTracks()[0], audioBuffer: buffer, durationSec: 1 };
+    const calibrated = { ...track, mix: { ...track.mix, videoAdvanceMs: readVideoDeviceAdvance('camera-a') } };
+    assert.ok(Math.abs(visualPlan(0.4, calibrated).mediaTimeSec - 0.48) < 1e-9);
+    assert.deepEqual(sessionPlaybackPlan([track], 0.4)[0].plan, sessionPlaybackPlan([calibrated], 0.4)[0].plan);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+}));

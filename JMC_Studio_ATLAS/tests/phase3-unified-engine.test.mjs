@@ -495,3 +495,79 @@ test('Track DSP: reverb processes recorded clips with input monitor off', async 
     await fsp.rm(directory, { recursive: true, force: true });
   }
 });
+
+test('Native VST3 remains on clip playback with the input monitor off', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const live = createSignalLiveEngine({
+    deviceManager: {
+      getDeviceSession: () => ({ owner: 'unified', driverOpened: true }),
+      getUnifiedBridge: () => bridge,
+    },
+  });
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-track-vst-'));
+  try {
+    live.setUnifiedEngineActive(true);
+    await bridge.start();
+    assert.ok((await bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128 })).ok);
+    assert.ok((await live.startMonitorSession({
+      trackId: 1, pluginPath: FX_BUNDLE, instanceId: 'fx', monitorMode: 'on',
+    })).ok);
+    assert.ok((await bridge.setClipImpulse({ trackId: 1, startSample: 0, lengthSamples: 4800, impulseAt: 1000, amplitude: 0.5 })).ok);
+    const bounce = async name => {
+      const outPath = path.join(directory, name + '.wav');
+      assert.ok((await bridge.renderOfflineWav({ outPath, startSec: 0, endSec: 0.1 })).ok);
+      return Math.max(...readMonoFloat32Wav(outPath).samples.map(Math.abs));
+    };
+    const before = await bounce('on');
+    assert.ok(before > 0.3, String(before));
+    await live.syncMonitorParams(1, { monitorMode: 'off', instanceId: 'fx', params: { 0: -6.02 } });
+    const after = await bounce('off');
+    assert.ok(Math.abs(after / before - 0.5) < 0.02, `before=${before}, after=${after}`);
+    await live.syncMonitorParams(1, { instanceId: 'fx', bypassed: true });
+    assert.ok(Math.abs((await bounce('bypassed')) - before) < 0.001);
+  } finally {
+    await live.shutdown();
+    await bridge.stop();
+    await fsp.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('Low latency bypasses a delayed insert only on live input and keeps it in the bounce', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-monitor-latency-'));
+  const ok = async operation => {
+    const result = await operation;
+    assert.equal(result.ok, true, result.error);
+  };
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 32, inputChannels: 2 }));
+    await ok(bridge.configureTrack({ trackId: 1, kind: 'audio', inputEnabled: true, chL: 0, monitorEnabled: true }));
+    const fixture = path.join(ROOT, 'native', 'vst3', 'test-bundles', 'JMC_Latency_Test_Plugin.vst3');
+    await ok(bridge.loadPlugin({ trackId: 1, isInstrument: false, slot: 0, path: fixture, classIndex: 0 }));
+    const state = Buffer.alloc(16);
+    state.writeUInt32LE(0x434D4A31, 0);
+    state.writeUInt32LE(1, 4);
+    state.writeDoubleLE(1, 8);
+    await ok(bridge.applyPluginState({ trackId: 1, isInstrument: false, slot: 0, stateBase64: state.toString('base64') }));
+    await ok(bridge.sendCommand({ cmd: 'set_low_latency_monitor', enabled: true }));
+    const assertMask = async mask => {
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const track = (await bridge.getStatus()).tracks.find(track => track.trackId === 1);
+        if (track?.lowLatencySkippedMask === mask) return;
+        await wait(10);
+      }
+      assert.fail(`Expected active low-latency bypass mask ${mask}`);
+    };
+    await assertMask(1);
+    await ok(bridge.setClipImpulse({ trackId: 1, startSample: 0, lengthSamples: 4800, impulseAt: 1000, amplitude: 0.5 }));
+    const outPath = path.join(directory, 'mix.wav');
+    await ok(bridge.renderOfflineWav({ outPath, startSec: 0, endSec: 0.1 }));
+    assert.equal(readMonoFloat32Wav(outPath).samples.findIndex(sample => sample > 0.1), 1128);
+    await ok(bridge.transportPlay());
+    await assertMask(0);
+  } finally {
+    await bridge.stop();
+    await fsp.rm(directory, { recursive: true, force: true });
+  }
+});
