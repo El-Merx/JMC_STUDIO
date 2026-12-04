@@ -268,6 +268,7 @@ export default function App() {
     if(smartBusyRef.current||statusRef.current==='exporting')return;
     // A legacy Rack destination is an action in Mezcla, never a separate page.
     if(mode==='rack'){mode='mix';setRackOpenRequest(v=>v+1);}
+    else if(mode!==workspace)setRackOpenRequest(0);
     if((mode==='home'||mode==='smart'||mode==='export'||mode==='system')&&['recording','counting_in'].includes(statusRef.current))return;
     if(mode!=='edit'&&document.fullscreenElement===stageRef.current&&stageRef.current)void document.exitFullscreen().catch(()=>{});
     if (mode==='piano' && workspace!=='piano') previousPianoWorkspace.current=workspace;
@@ -290,7 +291,7 @@ export default function App() {
   const mixerOpen = workspace === 'mix' || Boolean(canDockMixer && mixerDock[workspace]);
   const toggleMixerView = () => {
     if (workspace === 'mix') switchWorkspace('record');
-    else if (canDockMixer) setMixerDock(previous => ({ ...previous, [workspace]: !previous[workspace] }));
+    else if (canDockMixer) { if(mixerOpen)setRackOpenRequest(0); setMixerDock(previous => ({ ...previous, [workspace]: !previous[workspace] })); }
   };
   const [referenceOpen,setReferenceOpen]=useState(false);
   const recordFromRef=useRef(0);
@@ -4072,6 +4073,7 @@ export default function App() {
         <div className={canDockMixer ? "canvas-mixer-dock" : "canvas-console"}>
         <MixerPanel
           rackOpenRequest={rackOpenRequest}
+          docked={canDockMixer}
           inspectorOpen={workspace==='mix' && activePanels.inspector}
           onCloseInspector={() => toggleWorkspacePanel('inspector')}
           targetScope={rackScope}

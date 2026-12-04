@@ -45,6 +45,7 @@ import { JMC_PLUGIN_DRAG_MIME, type DragPluginPayload } from './AtlasBrowserDock
 interface MixerPanelProps {
   rackOnly?: boolean;
   rackOpenRequest?: number;
+  docked?: boolean;
   inspectorOpen?: boolean;
   onCloseInspector?: () => void;
   targetScope: string;
@@ -938,6 +939,7 @@ export function MixerPanel(props: MixerPanelProps) {
   const [rackOpen, setRackOpen] = useState<boolean>(false);
   // A timeline action requests the existing contextual rack, not a new workspace.
   useEffect(() => { if (props.rackOpenRequest) setRackOpen(true); }, [props.rackOpenRequest]);
+  const rackOnly = Boolean(props.rackOnly || (props.docked && rackOpen));
   const { catalog, setCatalog } = usePluginCatalog();
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
   const [selectedInsert, setSelectedInsert] = useState<{ scopeKey: string; id: string } | null>(null);
@@ -1236,8 +1238,12 @@ export function MixerPanel(props: MixerPanelProps) {
   const buses = props.master.buses ?? [];
 
   return (
-    <div className={`jmc-pro-mixer signal-console-root ${props.rackOnly ? "canvas-rack-only" : ""}`} data-console-density={density} data-testid={props.rackOnly ? "canvas-rack" : "signal-console"}>
-      {!props.rackOnly && <nav className="jmc-fx-nav" aria-label="Herramientas de consola">
+    <div className={`jmc-pro-mixer signal-console-root ${rackOnly ? "canvas-rack-only" : ""}`} data-console-density={density} data-testid={rackOnly ? "canvas-rack" : "signal-console"}>
+      {props.docked && rackOnly && <div className="canvas-context-dock-tabs" role="group" aria-label="Herramientas del dock">
+        <button type="button" className="flagship-btn sm" data-testid="canvas-dock-back-mix" onClick={()=>setRackOpen(false)}>Mezclador</button>
+        <button type="button" className="flagship-btn sm on" aria-pressed="true" onClick={()=>setRackOpen(false)}>Rack DSP</button>
+      </div>}
+      {!rackOnly && <nav className="jmc-fx-nav" aria-label="Herramientas de consola">
         <span className="font-mono text-[11px] text-[#A7B2C2]">
           <strong className="text-[#52D9C7]">SIGNAL CONSOLE</strong> · Destino: {targetLabel}
         </span>
@@ -1466,7 +1472,7 @@ export function MixerPanel(props: MixerPanelProps) {
         </div>
       )}
 
-      {!props.rackOnly && <div className="jmc-console-view flex items-stretch">
+      {!rackOnly && <div className="jmc-console-view flex items-stretch">
         <div className="flex-1 min-w-0 flex flex-col">
           <SignalConsoleStrips
             {...props}

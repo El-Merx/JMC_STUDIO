@@ -163,3 +163,6 @@ html:has(#root > .canvas-v5), body:has(#root > .canvas-v5), #root:has(> .canvas-
 .canvas-v5 .canvas-rack-tools { flex: 0 0 auto; align-items: center; background: #191c1f; }
 .canvas-v5 .signal-console-root:has(.canvas-context-rack) { overflow-y: auto; }
 .canvas-v5 .signal-console-root:has(.canvas-context-rack) .jmc-console-view { min-height: 220px; }
+
+.canvas-v5 .canvas-context-dock-tabs { display:flex; flex:0 0 auto; gap:6px; padding:6px 10px; border-bottom:1px solid var(--border); background:#191c1f; }
+.canvas-v5 .canvas-mixer-dock .canvas-rack-only .canvas-context-rack { flex:1 0 auto; max-height:none; min-height:160px; }

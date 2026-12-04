@@ -810,7 +810,7 @@ try {
   await cdp.eval(`[...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'A/V')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-open-rack"]'))`, 'A/V shortcut to Rack DSP');
   await cdp.eval(`document.querySelector('[data-testid="studio-open-rack"]')?.click(); true;`);
-  await waitUntil(cdp, `document.querySelector('.canvas-v5')?.dataset.workspace==='edit' && document.querySelectorAll('.canvas-mixer-dock [data-testid="signal-dsp-rack"]').length===1 && Boolean(document.querySelector('.jmc-editor-workspace')) && !document.querySelector('[data-testid="nav-ws-rack"]')`, 'Single contextual Rack DSP, timeline retained');
+  await waitUntil(cdp, `document.querySelector('.canvas-v5')?.dataset.workspace==='edit' && document.querySelectorAll('.canvas-mixer-dock [data-testid="signal-dsp-rack"]').length===1 && Boolean(document.querySelector('.jmc-editor-workspace')) && !document.querySelector('[data-testid="nav-ws-rack"]') && !document.querySelector('.canvas-mixer-dock .jmc-console-view')`, 'Single contextual Rack DSP, timeline retained');
   await cdp.eval(`document.querySelector('[data-testid="canvas-close-rack"]').click(); true;`);
   await waitUntil(cdp,`!document.querySelector('[data-testid="signal-dsp-rack"]') && Boolean(document.querySelector('.jmc-editor-workspace'))`,'Rack close retains timeline');
   await cdp.eval(`document.querySelector('[data-testid="studio-open-rack"]').click(); true;`);
