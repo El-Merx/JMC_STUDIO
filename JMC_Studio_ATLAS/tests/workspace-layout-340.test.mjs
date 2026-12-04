@@ -5,7 +5,7 @@ import path from 'node:path';
 
 const APP_DIR = path.resolve(import.meta.dirname, '..');
 
-test('Canvas layout defines dedicated Rack and Piano workspaces with contextual inspectors', () => {
+test('Canvas preserves contextual inspectors and legacy Rack destination compatibility', () => {
   const src = fs.readFileSync(path.join(APP_DIR, 'src/utils/workspaceLayout.ts'), 'utf8');
   assert.match(src, /jmc\.atlas\.workspaceLayouts\.v351/);
   assert.match(src, /record:\s*\{[^}]*inspector:\s*true/);
@@ -62,4 +62,17 @@ test('3.5.0 closed docks return null (0px reserved) and bottom dock uses adaptiv
   assert.match(inspector, /if\s*\(!open\)\s*return\s+null;/);
   assert.match(bottom, /if\s*\(!open\)\s*return\s+null;/);
   assert.match(bottom, /clamp\(160px,28vh,260px\)/);
+});
+
+test('Approved Canvas reference has no dedicated Rack or Export page in the sidebar', () => {
+  const src=fs.readFileSync(path.join(APP_DIR,'src/components/TopTransportBar.tsx'),'utf8');
+  const html=fs.readFileSync(path.resolve(APP_DIR,'../docs/canvas-v5/reference/ATLAS_Canvas_V5.html'),'utf8');
+  const nav=html.match(/<nav class="rail" id="rail">([\s\S]*?)<\/nav>/)[1];
+  const ref=[...nav.matchAll(/data-go="([^"]+)"/g)].map(m=>({canvas:'record',arrange:'edit'}[m[1]]??m[1]));
+  const actual=[...src.match(/const WORKSPACE_NAV:[\s\S]*?= \[([\s\S]*?)\];/)[1].matchAll(/id: '([^']+)'/g)].map(m=>m[1]);
+  assert.deepEqual(actual,ref);
+  assert.ok(!actual.includes('rack')&&!actual.includes('export'));
+  const app=fs.readFileSync(path.join(APP_DIR,'src/App.tsx'),'utf8');
+  assert.ok(app.includes('onOpenRack={openContextRack}'));
+  assert.ok(!app.includes("rackOnly={workspace==='rack'}"));
 });

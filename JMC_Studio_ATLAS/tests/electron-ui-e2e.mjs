@@ -223,6 +223,7 @@ try {
         titleBarH: Math.round(tbr.height),
         transportH: Math.round(trr.height),
         topNavCount: navButtons.length,
+        navOrder: [...topNav.querySelectorAll('button')].map(b=>b.dataset.testid),
         navOverflowPx: Math.round(topNav.scrollWidth - topNav.clientWidth),
         clippedButtons,
         autoToggleVisible: Boolean(autoRect && autoRect.width > 30 && autoRect.height > 18),
@@ -250,7 +251,8 @@ try {
     homeInfo.inspectorOpen ||
     homeInfo.dockOpen ||
     !homeInfo.hasPermanentSidebar ||
-    homeInfo.topNavCount !== 9 ||
+    homeInfo.topNavCount !== 7 ||
+    JSON.stringify(homeInfo.navOrder)!==JSON.stringify(['nav-ws-home','nav-ws-record','nav-ws-edit','nav-ws-mix','nav-ws-piano','toggle-atlas-browser','toggle-atlas-inspector','nav-ws-smart','nav-ws-system']) ||
     homeInfo.clippedButtons.length > 0 ||
     homeInfo.navOverflowPx > 2 ||
     !homeInfo.autoToggleVisible ||
@@ -273,7 +275,7 @@ try {
   const compactNav = await waitUntil(cdp, `(() => {
     const nav = document.querySelector('[data-testid="atlas-top-nav"]');
     const btns = [...(nav?.querySelectorAll('[data-testid^=nav-ws-]') || [])];
-    if (btns.length !== 9) return null;
+    if (btns.length !== 7) return null;
     const nr = nav.getBoundingClientRect();
     const clipped = btns.filter(b => { const r = b.getBoundingClientRect(); return r.right > window.innerWidth || r.right > nr.right + 1 || r.width < 20; }).map(b => b.textContent?.trim());
     const autoBtn = document.querySelector('[data-testid="metronome-auto-toggle"]');
@@ -803,12 +805,16 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-354-track-menu.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await cdp.eval(`document.body.click(); true;`);
 
-  // U06: Open the selected channel's dedicated rack from the A/V timeline.
+  // U06: Rack belongs to the contextual mixer dock; A/V workspace must remain visible.
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
   await cdp.eval(`[...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'A/V')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-open-rack"]'))`, 'A/V shortcut to Rack DSP');
   await cdp.eval(`document.querySelector('[data-testid="studio-open-rack"]')?.click(); true;`);
-  await waitUntil(cdp, `document.querySelectorAll('[data-testid="signal-dsp-rack"]').length === 1 && !document.querySelector('[data-testid="signal-console"]')`, 'Single dedicated Rack DSP');
+  await waitUntil(cdp, `document.querySelector('.canvas-v5')?.dataset.workspace==='edit' && document.querySelectorAll('.canvas-mixer-dock [data-testid="signal-dsp-rack"]').length===1 && Boolean(document.querySelector('.jmc-editor-workspace')) && !document.querySelector('[data-testid="nav-ws-rack"]')`, 'Single contextual Rack DSP, timeline retained');
+  await cdp.eval(`document.querySelector('[data-testid="canvas-close-rack"]').click(); true;`);
+  await waitUntil(cdp,`!document.querySelector('[data-testid="signal-dsp-rack"]') && Boolean(document.querySelector('.jmc-editor-workspace'))`,'Rack close retains timeline');
+  await cdp.eval(`document.querySelector('[data-testid="studio-open-rack"]').click(); true;`);
+  await waitUntil(cdp,`Boolean(document.querySelector('.canvas-mixer-dock [data-testid="signal-dsp-rack"]'))`,'Context rack reopens');
   fs.writeFileSync(path.join(evidenceDir, 'e2e-canvas-rack.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   // U04: Record internal VSTi / Master audio source selector

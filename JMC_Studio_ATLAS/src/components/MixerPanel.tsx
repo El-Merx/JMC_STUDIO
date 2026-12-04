@@ -44,6 +44,7 @@ import { JMC_PLUGIN_DRAG_MIME, type DragPluginPayload } from './AtlasBrowserDock
 
 interface MixerPanelProps {
   rackOnly?: boolean;
+  rackOpenRequest?: number;
   inspectorOpen?: boolean;
   onCloseInspector?: () => void;
   targetScope: string;
@@ -935,6 +936,8 @@ export function MixerPanel(props: MixerPanelProps) {
     }
   });
   const [rackOpen, setRackOpen] = useState<boolean>(false);
+  // A timeline action requests the existing contextual rack, not a new workspace.
+  useEffect(() => { if (props.rackOpenRequest) setRackOpen(true); }, [props.rackOpenRequest]);
   const { catalog, setCatalog } = usePluginCatalog();
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
   const [selectedInsert, setSelectedInsert] = useState<{ scopeKey: string; id: string } | null>(null);
@@ -1085,7 +1088,7 @@ export function MixerPanel(props: MixerPanelProps) {
   function handleSelectInsert(scopeKey: string, item: ChannelInsertItem) {
     selectScope(scopeKey);
     setSelectedInsert({ scopeKey, id: item.id });
-    // S11: Selecting an insert updates the Inspector target silently without auto-opening it.
+    setRackOpen(true);
   }
 
   function handleFocusBrowser(scopeKey: string, slotLabel?: string) {
@@ -1327,7 +1330,7 @@ export function MixerPanel(props: MixerPanelProps) {
         </button>
 
       </nav>}
-      {props.rackOnly && <div className="canvas-rack-tools">
+      {(rackOpen || props.rackOnly) && <div className="canvas-rack-tools">
         <label>Destino <select value={targetScope} onChange={event => selectScope(event.target.value)}>
           {props.tracks.map(track => <option key={track.id} value={`track:${track.id}`}>{track.name}</option>)}
           {buses.map(bus => <option key={bus.id} value={`bus:${bus.id}`}>Bus · {bus.name}</option>)}
@@ -1679,12 +1682,13 @@ export function MixerPanel(props: MixerPanelProps) {
       {/* SECTION 06: Collapsible Ableton-Style Horizontal DSP Rack (Real Inserts Only) */}
       {(rackOpen || props.rackOnly) && (
         <section
-          className="flagship-dsp-rack"
+          className="flagship-dsp-rack canvas-context-rack"
           data-testid="signal-dsp-rack"
           aria-label={`Rack DSP horizontal de ${targetLabel}`}
         >
           <div className="flagship-dsp-summary">
             <span className="flagship-label-xs">Cadena DSP</span>
+            {!props.rackOnly && <button type="button" className="flagship-btn sm" data-testid="canvas-close-rack" onClick={()=>setRackOpen(false)}>Cerrar rack</button>}
             <strong style={{ color: isMasterTarget ? '#2ee6c5' : channel?.accentColor || '#2ee6c5' }}>
               {targetLabel}
             </strong>
@@ -1747,7 +1751,7 @@ export function MixerPanel(props: MixerPanelProps) {
                   <span className="flagship-tag-pill mono">{badge}</span>
                 </header>
 
-                {props.rackOnly && <div className="canvas-insert-actions">
+                {(rackOpen || props.rackOnly) && <div className="canvas-insert-actions">
                   {[-1, 1].map(delta => <button key={delta} type="button" disabled={props.locked || !targetInserts[index + delta]}
                     aria-label={delta < 0 ? `Mover ${title} a la izquierda` : `Mover ${title} a la derecha`} onClick={event => {
                       event.stopPropagation();

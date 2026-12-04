@@ -172,23 +172,27 @@ try {
     await wait(`document.querySelector('[data-testid="mixer-strip-0"] .jmc-channel-inserts')?.textContent.includes('ChannelFX')`, 'Browser FX was not inserted into the selected channel');
     await click('[data-signal-kind="midi"]');
   }
-  await view('rack');
-  await wait('document.querySelector(`[data-testid="signal-dsp-rack"]`) && !document.querySelector(".jmc-console-view")', 'Dedicated rack');
+  await view('mix');
+  await evaluate(`(() => {const b=document.querySelector('[data-testid="toggle-dsp-rack"]');if(b.getAttribute('aria-pressed')!=='true')b.click()})()`);
+  await wait('document.querySelector(`[data-testid="signal-dsp-rack"]`) && document.querySelector(".jmc-console-view")', 'Contextual rack');
+  assert.equal(await evaluate('Boolean(document.querySelector("[data-testid=nav-ws-rack]"))'),false);
   for (const option of [1, 2]) {
     await evaluate(`(() => {
       const field = document.querySelector('[data-testid="canvas-add-dsp"]');
       field.selectedIndex = ${option};
       field.dispatchEvent(new Event('change', {bubbles: true}));
     })()`);
-    await wait(`document.querySelectorAll('.canvas-rack-only .flagship-dsp-device').length === ${option}`, 'DSP insert was not added');
+    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === ${option}`, 'DSP insert was not added');
   }
-  const labels = () => evaluate('[...document.querySelectorAll(".canvas-rack-only .flagship-dsp-device header strong")].map(node => node.textContent)');
+  const labels = () => evaluate('[...document.querySelectorAll(".canvas-context-rack .flagship-dsp-device header strong")].map(node => node.textContent)');
   const chain = await labels();
   assert.equal(chain.length, 2);
   await click('.canvas-insert-actions button[aria-label$="a la derecha"]');
   assert.deepEqual(await labels(), [...chain].reverse());
-  await view('mix');
-  await view('rack');
+  await click('[data-testid="canvas-close-rack"]');
+  await wait('!document.querySelector("[data-testid=signal-dsp-rack]")','Rack closed');
+  await click('[data-testid="toggle-dsp-rack"]');
+  await wait('Boolean(document.querySelector("[data-testid=signal-dsp-rack]"))','Rack reopened');
   assert.deepEqual(await labels(), [...chain].reverse());
   if (instrumentId) {
     await wait(`[...document.querySelectorAll('[data-testid="canvas-add-vst3"] option')].some(node => node.textContent.includes('ChannelFX'))`, 'Reference FX missing from the shared catalog');
@@ -197,10 +201,10 @@ try {
       field.value = [...field.options].find(node => node.textContent.includes('ChannelFX')).value;
       field.dispatchEvent(new Event('change', {bubbles: true}));
     })()`);
-    await wait(`document.querySelectorAll('.canvas-rack-only .flagship-dsp-device').length === 3`, 'VST3 effect was not added');
+    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === 3`, 'VST3 effect was not added');
     await evaluate(`[...document.querySelectorAll('.flagship-dsp-device')].find(node => node.textContent.includes('ChannelFX'))
       .querySelector('.canvas-insert-actions button:last-child').click()`);
-    await wait(`document.querySelectorAll('.canvas-rack-only .flagship-dsp-device').length === 2`, 'VST3 effect was not removed');
+    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === 2`, 'VST3 effect was not removed');
     assert.ok((await listInstruments()).includes(instrumentId));
     console.log('Reference VSTi instance retained after DSP operations and workspace switches.');
   }

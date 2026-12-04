@@ -70,6 +70,7 @@ interface TopTransportBarProps {
   onOpenProjects: () => void;
   onOpenHardware: () => void;
   onOpenExport: () => void;
+  onSaveProject: () => void;
 }
 
 const workspaceIcons = {
@@ -79,12 +80,10 @@ const workspaceIcons = {
 const WORKSPACE_NAV: { id: WorkspaceId; label: string; shortLabel: string; lockedDuringRec: boolean }[] = [
   { id: 'home', label: 'Inicio', shortLabel: 'Inicio', lockedDuringRec: true },
   { id: 'record', label: 'Lienzo', shortLabel: 'Lienzo', lockedDuringRec: false },
+  { id: 'edit', label: 'Edición', shortLabel: 'Editar', lockedDuringRec: false },
   { id: 'mix', label: 'Mezcla', shortLabel: 'Mezcla', lockedDuringRec: false },
-  { id: 'edit', label: 'Edición', shortLabel: 'Edición', lockedDuringRec: false },
-  { id: 'rack', label: 'Rack DSP', shortLabel: 'Rack DSP', lockedDuringRec: false },
   { id: 'piano', label: 'Piano Roll', shortLabel: 'Piano Roll', lockedDuringRec: false },
   { id: 'smart', label: 'Smart Session', shortLabel: 'Smart', lockedDuringRec: true },
-  { id: 'export', label: 'Exportación', shortLabel: 'Exportar', lockedDuringRec: true },
   { id: 'system', label: 'Sistema', shortLabel: 'Sistema', lockedDuringRec: true },
 ];
 
@@ -144,6 +143,7 @@ export function TopTransportBar({
   onOpenProjects,
   onOpenHardware,
   onOpenExport,
+  onSaveProject,
 }: TopTransportBarProps) {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [metroExtraOpen, setMetroExtraOpen] = useState(false);
@@ -200,7 +200,7 @@ export function TopTransportBar({
           </span>
         </button>
 
-        <div className="canvas-project"><strong>{projectName}</strong><small>{WORKSPACE_NAV.find(view => view.id === workspace)?.label}</small></div>
+        <div className="canvas-project"><strong>{projectName}</strong><small>{workspace === 'export' ? 'Exportación' : WORKSPACE_NAV.find(view => view.id === workspace)?.label}</small></div>
         {/* 4. Right Actions: Context Panels, Hardware, Sessions, Theme, Export CTA */}
         <div className="flagship-topbar-right">
           {hasContextPanels && onResetLayout && <button type="button" data-testid="reset-atlas-layout"
@@ -291,9 +291,12 @@ export function TopTransportBar({
             )}
           </div>
 
+          <button type="button" className="flagship-btn sm" data-testid="canvas-save" disabled={isExporting || isRecordingOrCounting || smartBusy} onClick={onSaveProject}>Guardar</button>
           <button
             type="button"
+            data-testid="nav-ws-export"
             onClick={onOpenExport}
+            disabled={isExporting || isRecordingOrCounting || smartBusy}
             className="flagship-btn cta sm"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
@@ -307,7 +310,9 @@ export function TopTransportBar({
           data-testid="atlas-top-nav"
           aria-label="Espacios de trabajo"
         >
-          {WORKSPACE_NAV.map(({ id, label, shortLabel, lockedDuringRec }) => {
+          {(() => {
+            const renderViews = (views: typeof WORKSPACE_NAV) => (
+views.map(({ id, label, shortLabel, lockedDuringRec }) => {
             const disabled =
               isExporting ||
               smartBusy ||
@@ -329,21 +334,24 @@ export function TopTransportBar({
                 <span>{shortLabel}</span>
               </button>
             );
-          })}
-          <div className="canvas-rail-tools">
-            {onTogglePanel && panelPolicy.allowBrowser && (
-              <button type="button" data-testid="toggle-atlas-browser" aria-pressed={activePanels.browser}
-                onClick={() => onTogglePanel('browser')} title="Browser universal"><Library size={17} aria-hidden="true" />Browser</button>
-            )}
-            {onTogglePanel && panelPolicy.allowInspector && (
-              <button type="button" data-testid="toggle-atlas-inspector" aria-pressed={activePanels.inspector}
-                onClick={() => onTogglePanel('inspector')} title="Inspector contextual"><PanelRight size={17} aria-hidden="true" />Inspector</button>
-            )}
-            {onTogglePanel && panelPolicy.allowDock && (
-              <button type="button" data-testid="toggle-atlas-dock" aria-pressed={activePanels.dock}
-                onClick={() => onTogglePanel('dock')} title="Dock de herramientas"><PanelBottom size={17} aria-hidden="true" />Dock</button>
-            )}
-          </div>
+          })
+            );
+            return <>
+              {renderViews(WORKSPACE_NAV.filter(view => view.id !== 'smart' && view.id !== 'system'))}
+              <hr className="canvas-rail-divider"/>
+              {onTogglePanel && <>
+                <button type="button" data-testid="toggle-atlas-browser" aria-pressed={activePanels.browser && panelPolicy.allowBrowser}
+                  disabled={isExporting || smartBusy || (workspace === 'edit' && !panelPolicy.allowBrowser) || (isRecordingOrCounting && !panelPolicy.allowBrowser)}
+                  onClick={() => onTogglePanel('browser')} title="Browser universal"><Library size={17} aria-hidden="true" />Browser</button>
+                <button type="button" data-testid="toggle-atlas-inspector" aria-pressed={activePanels.inspector && panelPolicy.allowInspector}
+                  disabled={isExporting || smartBusy || (isRecordingOrCounting && !panelPolicy.allowInspector)}
+                  onClick={() => onTogglePanel('inspector')} title="Inspector contextual"><PanelRight size={17} aria-hidden="true" />Inspector</button>
+              </>}
+              {renderViews(WORKSPACE_NAV.filter(view => view.id === 'smart'))}
+              <div className="canvas-rail-spacer" aria-hidden="true"/>
+              {renderViews(WORKSPACE_NAV.filter(view => view.id === 'system'))}
+            </>;
+          })()}
         </nav>
     <footer
           className="flagship-transport-oled jmc-transport canvas-transport"

@@ -150,3 +150,16 @@ html:has(#root > .canvas-v5), body:has(#root > .canvas-v5), #root:has(> .canvas-
 .canvas-capture-status { display: grid; overflow: hidden; max-width: 155px; min-width: 0; line-height: 1.2; font-size: 11px; }
 .canvas-capture-status small { color: var(--muted); }
 .canvas-capture-status span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* The approved Canvas V reference has seven pages and two contextual tools. */
+.canvas-v5 .canvas-rail-divider { width: 32px; margin: 4px auto; border: 0; border-top: 1px solid var(--border); }
+.canvas-v5 .canvas-rail-spacer { flex: 1 0 8px; }
+.canvas-v5 .canvas-rail button { flex-shrink: 0; }
+.canvas-v5 .canvas-rail button[aria-pressed=true] { position: relative; }
+.canvas-v5 .canvas-rail button[aria-pressed=true]::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: var(--accent); pointer-events: none; }
+.canvas-v5 .canvas-context-rack { flex: 0 0 auto; height: auto; min-height: 150px; max-height: 42vh; overflow: auto; background: #191c1f; border-radius: 7px; box-shadow: none; }
+.canvas-v5 .canvas-context-rack .flagship-dsp-device { background: #24292d; }
+.canvas-v5 .canvas-context-rack .flagship-dsp-summary { justify-content: flex-start; }
+.canvas-v5 .canvas-rack-tools { flex: 0 0 auto; align-items: center; background: #191c1f; }
+.canvas-v5 .signal-console-root:has(.canvas-context-rack) { overflow-y: auto; }
+.canvas-v5 .signal-console-root:has(.canvas-context-rack) .jmc-console-view { min-height: 220px; }
