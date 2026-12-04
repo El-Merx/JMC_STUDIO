@@ -322,6 +322,84 @@ try {
   }
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-record.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
+  // Use native CDP pointer hit testing, not HTMLElement.click(), which bypasses overlays.
+  const inspector = '[aria-label="Inspector de toma"]';
+  const point = async selector => cdp.eval(`(() => {
+    const el=document.querySelector(${JSON.stringify(selector)});
+    if(!el) throw Error('Missing '+${JSON.stringify(selector)});
+    el.scrollIntoView({block:'nearest',inline:'nearest'});
+    const r=el.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height/2;
+    const target=document.elementFromPoint(x,y);
+    return {x,y,width:r.width,height:r.height,hit:target===el||el.contains(target)};
+  })()`);
+  const mouseClick = async selector => {
+    const p=await point(selector);
+    if(!p.hit) throw Error('Pointer intercepted: '+selector+' '+JSON.stringify(p));
+    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',x:p.x,y:p.y,button:'left',buttons:1,clickCount:1});
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:p.x,y:p.y,button:'left',buttons:0,clickCount:1});
+  };
+  const drag = async (selector,dx,dy) => {
+    const p=await point(selector);
+    if(!p.hit) throw Error('Separator intercepted: '+selector+' '+JSON.stringify(p));
+    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',x:p.x,y:p.y,button:'left',buttons:1,clickCount:1});
+    for(let i=1;i<=6;i++) await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:p.x+dx*i/6,y:p.y+dy*i/6,button:'left',buttons:1});
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',x:p.x+dx,y:p.y+dy,button:'left',buttons:0,clickCount:1});
+  };
+  const grip=inspector+' .u1-grip-inspector';
+  const gripGeo=await point(grip);
+  if(gripGeo.width>9) throw Error('Inspector separator covers controls: '+JSON.stringify(gripGeo));
+  const controls=await cdp.eval(`Array.from(document.querySelectorAll('[aria-label="Inspector de toma"] select,[aria-label="Inspector de toma"] button:not(:disabled)')).map(el=>{
+    el.scrollIntoView({block:'nearest'});
+    const r=el.getBoundingClientRect(), hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+    return {label:el.getAttribute('aria-label')||el.textContent.trim(),hit:hit===el||el.contains(hit)};
+  })`);
+  if(controls.some(c=>!c.hit)) throw Error('Inspector pointer obstruction: '+JSON.stringify(controls));
+  // A real mouse click must reach the existing Mute callback and a second restores it.
+  const muteSelector=inspector+' .jmc-camera-tools button:nth-child(3)';
+  const muteBefore=await cdp.eval(`document.querySelector(${JSON.stringify(muteSelector)}).getAttribute('aria-pressed')`);
+  await mouseClick(muteSelector);
+  await waitUntil(cdp,`document.querySelector(${JSON.stringify(muteSelector)}).getAttribute('aria-pressed') !== ${JSON.stringify(muteBefore)}`,'Inspector Mute accepts real mouse');
+  await mouseClick(muteSelector);
+  await waitUntil(cdp,`document.querySelector(${JSON.stringify(muteSelector)}).getAttribute('aria-pressed') === ${JSON.stringify(muteBefore)}`,'Inspector Mute restored');
+  // Native keyboard selection exercises the controlled select without relying on OS popup geometry.
+  const camera=inspector+' select[aria-label="Cámara seleccionada"]';
+  await cdp.eval(`document.querySelector(${JSON.stringify(camera)}).focus()`);
+  const keyPress=async(key,code,vk)=>{
+    await cdp.send('Input.dispatchKeyEvent',{type:'rawKeyDown',key,code,windowsVirtualKeyCode:vk});
+    await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key,code,windowsVirtualKeyCode:vk});
+  };
+  const cameraBefore=await cdp.eval(`document.querySelector(${JSON.stringify(camera)}).value`);
+  const nextKey=cameraBefore==='0'?['ArrowDown','ArrowDown',40]:['ArrowUp','ArrowUp',38];
+  await keyPress(...nextKey);
+  await waitUntil(cdp,`document.querySelector(${JSON.stringify(camera)}).value !== ${JSON.stringify(cameraBefore)}`,'Inspector camera select changes');
+  await keyPress(...(cameraBefore==='0'?['ArrowUp','ArrowUp',38]:['ArrowDown','ArrowDown',40]));
+  await waitUntil(cdp,`document.querySelector(${JSON.stringify(camera)}).value === ${JSON.stringify(cameraBefore)}`,'Inspector camera restored');
+  await cdp.eval(`document.querySelector(${JSON.stringify(camera)}).blur();document.querySelector(${JSON.stringify(inspector)}).scrollTop=0`);
+  const rectSize=async(selector,dimension)=>cdp.eval(`document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()[${JSON.stringify(dimension)}]`);
+  const beforeWidth=await rectSize(inspector,'width');
+  await drag(grip,-65,0);
+  const afterWidth=await rectSize(inspector,'width');
+  if(afterWidth<beforeWidth+40) throw Error('Inspector did not resize');
+  await cdp.eval(`document.querySelector(${JSON.stringify(grip)}).focus()`);
+  await keyPress('Home','Home',36);
+  const mixerToggle='[data-testid="canvas-toggle-mixer"]';
+  await mouseClick(mixerToggle);
+  await waitUntil(cdp,`Boolean(document.querySelector('.canvas-mixer-dock'))`,'Capture mixer dock');
+  const dock='.canvas-mixer-dock', mixerGrip='[aria-label="Ajustar altura del mezclador"]';
+  const beforeHeight=await rectSize(dock,'height');
+  await drag(mixerGrip,0,-70);
+  const afterHeight=await rectSize(dock,'height');
+  if(afterHeight<beforeHeight+45) throw Error('Mixer did not enlarge: '+beforeHeight+' -> '+afterHeight);
+  await mouseClick(mixerToggle);
+  await waitUntil(cdp,`!document.querySelector('.canvas-mixer-dock')`,'Capture mixer closed');
+  await mouseClick(mixerToggle);
+  await waitUntil(cdp,`Boolean(document.querySelector('.canvas-mixer-dock'))`,'Capture mixer reopened');
+  const restoredHeight=await rectSize(dock,'height');
+  if(Math.abs(restoredHeight-afterHeight)>2) throw Error('Mixer height was not persisted');
+  await mouseClick(mixerToggle);
+  recordStep('canvas_inspector_real_pointer_and_mixer_resize',{controls,gripWidth:gripGeo.width,beforeWidth,afterWidth,beforeHeight,afterHeight,restoredHeight});
+
+
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('.jmc-editor-workspace'))`, 'Edición workspace');
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-edit-audio.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
