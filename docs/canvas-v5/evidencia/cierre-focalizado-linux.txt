@@ -1,0 +1,17 @@
+✔ Fase 3: Node RT mixing is completely bypassed when unifiedEngineActive is enabled (4.340677ms)
+✔ Fase 3: Strict UMC1820 Mono Isolation (In 2 ch 1 injected -> Track 1 Mono In 1 ch 0 peak === 0.0) (226.140093ms)
+✔ Fase 3: Real VSTi + VST3 Insert + automatic PDC + Offline WAV bounce (Float32 & PCM24) (18.960338ms)
+✔ Fase 3: Loopback calibration + synchronized Overdub SPSC capture with < 1 ms residual alignment (396.493111ms)
+✔ Canvas native rack routes bus and Master VST3, preserves dry monitoring on rejected edits, and compensates parallel paths (348.105927ms)
+✔ U01, U04, U05, U08: 4-track MIDI+VSTi atomic playback, non-destructive drumMap, isolated digital tap, VIENTOS group bus (no double-gain), and safe track/bus deletion (55.712874ms)
+✔ U10: Version 4.1.2 single source of truth & multi-theme splash coherence (no 3.1.0 stale text) (0.774209ms)
+✔ LIVE-02: 100+ mixed candidates scan isolates bad modules, classifies x86/VST2/invalid, caches incrementally, and persists across restart (89.375885ms)
+✔ Disabled recursive VST roots survive restart and can be removed without deleting plugins (4.936714ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2266.020628

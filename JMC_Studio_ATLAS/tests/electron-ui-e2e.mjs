@@ -40,6 +40,11 @@ class CdpClient {
     });
     this.ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(String(ev.data));
+      if (msg.method === 'Page.javascriptDialogOpening' && this.confirmProjectOpen &&
+          msg.params.type === 'confirm' && msg.params.message.startsWith('¿Abrir otra sesión?')) {
+        this.confirmProjectOpen = false;
+        void this.send('Page.handleJavaScriptDialog', { accept: true });
+      }
       if (msg.id && this.pending.has(msg.id)) {
         const { resolve, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -754,6 +759,26 @@ try {
   })()`);
   if (!sqliteVerify) throw new Error('Saved project missing from SQLite WAL backend!');
   recordStep('projects_modal_sqlite_save', { name: 'E2E Electron 3.5.4', sqliteVerified: true });
+  await waitUntil(cdp, `[...document.querySelectorAll('.atlas-project-list li')].some(row =>
+    row.textContent.includes('E2E Electron 3.5.4') &&
+    [...row.querySelectorAll('button')].some(button => button.textContent.trim() === 'Abrir' && !button.disabled))`, 'Saved session ready to open');
+  cdp.confirmProjectOpen = true;
+  await cdp.eval(`(() => {
+    const savedRow = [...document.querySelectorAll('.atlas-project-list li')]
+      .find(row => row.textContent.includes('E2E Electron 3.5.4'));
+    const open = [...savedRow.querySelectorAll('button')].find(button => button.textContent.trim() === 'Abrir');
+    open.click();
+    return true;
+  })()`);
+  await waitUntil(cdp, `!document.querySelector('#session-name-input')`, 'Saved session reopens');
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-mix"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('[data-testid="mixer-strip-0"] .jmc-channel-inserts')?.textContent.includes('ChannelFX')`, 'Persistent VST3 insert restored');
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('.reset-view-switch'))`, 'Editor ready after reload');
+  await cdp.eval(`[...document.querySelectorAll('.reset-view-switch button')].find(button => button.textContent.trim() === 'A/V')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid^="timeline-midi-clip-"]'))`, 'Persistent MIDI clip restored');
+  recordStep('projects_modal_sqlite_reopen', { insertsRestored: true, midiRestored: true });
+
 
   report.ok = true;
   report.finishedAt = new Date().toISOString();

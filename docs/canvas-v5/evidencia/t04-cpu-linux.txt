@@ -1,0 +1,33 @@
+✔ T-01: Real VST3 Signal + Editor HWND lifecycle on ONE unified instance (RMS > -40 dBFS open & closed) (8.019849ms)
+✔ T-02: Strict UMC1820 Mono Isolation (Track 1 Mono In 1 ch 0 MON ON, signal on In 2 ch 1 -> peak === 0.0) (173.026499ms)
+✔ T-03: Loopback Overdub / Clap Precision via Cross-Correlation (< 1.0 ms / <= 48 samples @ 48 kHz) (424.94469ms)
+✖ T-04: Realtime Stress (10s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz) (10044.675763ms)
+ℹ {"sampleRate":48000,"blockSize":128,"xruns":1,"profiledXruns":1,"cpuDeadlineMisses":1,"lastXrunWallMs":6.30359,"lastXrunCpuMs":4.32325,"overruns":0,"p99BlockMs":0.159144,"recordFrames":[480128,480128,480128,480128,480128,480128,480128,480128]}
+ℹ tests 4
+ℹ suites 0
+ℹ pass 3
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 11987.531844
+
+✖ failing tests:
+
+test at tests/phase5-certification-suite.test.mjs:211:1
+✖ T-04: Realtime Stress (10s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz) (10044.675763ms)
+  AssertionError [ERR_ASSERTION]: T-04 FAIL: Expected xruns === 0, got 1
+
+  1 !== 0
+
+      at TestContext.<anonymous> (file:///workspace/JMC_STUDIO/JMC_Studio_ATLAS/tests/phase5-certification-suite.test.mjs:276:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

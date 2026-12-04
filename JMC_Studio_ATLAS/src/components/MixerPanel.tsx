@@ -9,6 +9,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
+import { ensureVstSlotInstance } from '../audio/vstGraphBridge';
 import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
 import {
   createVst3Instance,
@@ -16,6 +17,7 @@ import {
   getVst3Instance,
   openVst3NativeGui,
   updateVst3Instance,
+  VstHostRequestError,
   type HostedVstInstance,
   type VstCatalogResponse,
 } from '../utils/vstHostClient';
@@ -978,15 +980,26 @@ export function MixerPanel(props: MixerPanelProps) {
       ? targetInserts.find((it) => it.id === selectedInsert.id)
       : null) ?? targetInserts[0] ?? null;
 
-  useEffect(() => {
-    if (activeInsert?.kind === 'vst3') {
-      void getVst3Instance(activeInsert.vst.instanceId)
-        .then((r) => setVstLiveInfo(r.instance))
-        .catch(() => setVstLiveInfo(null));
-    } else {
-      setVstLiveInfo(null);
+  async function readSavedEffect(slot: VstPluginSlot) {
+    try {
+      return await getVst3Instance(slot.instanceId);
+    } catch (error) {
+      if (!(error instanceof VstHostRequestError) || error.status !== 404) throw error;
+      const instanceId = await ensureVstSlotInstance(slot, 48000, null, false);
+      return getVst3Instance(instanceId);
     }
-  }, [activeInsert?.id, activeInsert?.kind]);
+  }
+
+  useEffect(() => {
+    let current = true;
+    setVstLiveInfo(null);
+    if ((props.rackOnly || props.inspectorOpen || rackOpen) && activeInsert?.kind === 'vst3') {
+      void readSavedEffect(activeInsert.vst)
+        .then(result => { if (current) setVstLiveInfo(result.instance); })
+        .catch(error => { if (current) setErrorMsg(error instanceof Error ? error.message : String(error)); });
+    }
+    return () => { current = false; };
+  }, [activeInsert?.id, activeInsert?.kind, targetScope, props.rackOnly, props.inspectorOpen, rackOpen]);
 
   function commitTargetInserts(scopeKey: string, next: ChannelInsertItem[]) {
     const split = splitInsertsToLegacy(next);
@@ -1118,7 +1131,8 @@ export function MixerPanel(props: MixerPanelProps) {
     setErrorMsg('');
     setStatusMsg('');
     try {
-      const r = await openVst3NativeGui(vst.instanceId);
+      const {instance} = await readSavedEffect(vst);
+      const r = await openVst3NativeGui(instance.instanceId);
       setStatusMsg(
         r.focused
           ? `Editor nativo enfocado (${vst.pluginName})`

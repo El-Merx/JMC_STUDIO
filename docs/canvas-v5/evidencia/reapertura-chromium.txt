@@ -1,0 +1,12 @@
+[CHROMIUM-LINUX] OK: home_render_flagship_353 -> {"title":"JMC Studio","hero":"JMC STUDIO ATLAS · FLAGSHIP GLASS / 4.1.2 · local","viewportW":1366,"viewportH":768,"titleBarH":48,"transportH":50,"topNavCount":9,"navOverflowPx":0,"clippedButtons":[],"autoToggleVisible":true,"hasPermanentSidebar":true,"railRight":78,"transportTop":694,"titleTop":0,"statusTop":744,"transportBottom":744,"statusBarH":24,"shellLeft":78,"shellRight":1366,"homeHeight":566,"browserOpen":false,"inspectorOpen":false,"dockOpen":false}
+[CHROMIUM-LINUX] OK: signal_realtime_pcm_sink_rt01 -> {"engineRunning":true,"outputSinksConnected":1,"blocksRendered":22042,"masterPeak":0.125,"blockPeriodMs":2.667,"skippedTicks":31,"wsDroppedFrames":3623}
+[CHROMIUM-LINUX] OK: workspace_flagship_geometry_352 -> {"cycledTheme":"flagship-violet","recordGeo":{"width":1042,"height":574,"inputDockVisible":true,"dupInspector":false,"recordInspectorAttr":"true"},"editDockGeo":{"viewportW":1366,"browserLeft":78,"browserRight":314,"browserTop":48,"mainLeft":314,"mainRight":1144,"mainTop":48,"mainWidth":830,"inspectorLeft":1144,"inspectorTop":48},"smartStepsCount":4,"systemSectionsCount":10}
+[CHROMIUM-LINUX] OK: midi_and_storage_panels_ui -> {"midiLive":true,"signalTrace":true,"storageManager":true,"studioGuide":true}
+[CHROMIUM-LINUX] OK: hardware_signal_core_configured -> {"backend":"synthetic","armed":[1,2,4,8]}
+[CHROMIUM-LINUX] OK: midi_piano_roll_ui -> {"opened":true,"addedNote":true,"quantized":true}
+[CHROMIUM-LINUX] OK: s09_midi_first_class_timeline_and_play -> {"playEnabled":true,"clipVisible":true,"clipText":"MIDI · 1n · Sin VSTi asignado"}
+[CHROMIUM-LINUX] OK: signal_console_351 -> {"redundantTabsRemoved":true,"s11InspectorClosedByDefault":true,"s11NoAutoOpenOnInserts":true,"stripStandardW":96,"masterW":116,"stripCompactW":76,"busCreated":true,"vstiTrackCreated":true,"channelInsertCount":2,"monitorToggled":true,"hasChannelFx":true,"hasFault":false,"singleBrowser":true}
+[CHROMIUM-LINUX] OK: screenshot_captured -> {"file":"e2e-351-mix.png","mixGeo":{"mixerHeight":591,"channelScrollHeight":545,"masterHeight":545,"globalBrowser":false,"globalInspector":false,"globalDock":false}}
+[CHROMIUM-LINUX] OK: unified_workflow_354_ui -> {"recordSourceGroups":3,"sysAudio354":true,"busCreated":"VIENTOS"}
+[CHROMIUM-LINUX] OK: projects_modal_sqlite_save -> {"name":"E2E Electron 3.5.4","sqliteVerified":true}
+[CHROMIUM-LINUX] OK: projects_modal_sqlite_reopen -> {"insertsRestored":true,"midiRestored":true}

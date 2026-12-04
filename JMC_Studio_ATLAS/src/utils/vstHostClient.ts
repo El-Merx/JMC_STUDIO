@@ -49,10 +49,17 @@ export interface HostedVstInstance {
 
 const H = { 'x-jmc-studio': '1' };
 
+export class VstHostRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'VstHostRequestError';
+  }
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { ...init, headers: { ...H, ...(init?.headers || {}) } });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new VstHostRequestError(data.message || data.error || `HTTP ${res.status}`, res.status);
   return data as T;
 }
 

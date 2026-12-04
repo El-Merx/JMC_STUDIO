@@ -136,11 +136,13 @@ function parseClassIndex(slot: VstPluginSlot): number {
 export async function ensureVstSlotInstance(
   slot: VstPluginSlot,
   sampleRate: number,
-  trackId?: number | string | null
+  trackId?: number | string | null,
+  refreshExisting = true
 ): Promise<string> {
   const existing = await listVst3Instances();
   const found = existing.instances.find((i) => i.instanceId === slot.instanceId);
   if (found) {
+    if (!refreshExisting) return found.instanceId;
     await updateVst3Instance(slot.instanceId, {
       params: slot.parameters,
       bypassed: slot.bypassed,
