@@ -175,26 +175,29 @@ try {
   }
   await view('mix');
   await evaluate(`(() => {const b=document.querySelector('[data-testid="toggle-dsp-rack"]');if(b.getAttribute('aria-pressed')!=='true')b.click()})()`);
-  await wait('document.querySelector(`[data-testid="signal-dsp-rack"]`) && document.querySelector(".jmc-console-view")', 'Contextual rack');
+  await wait('Boolean(document.querySelector(`[data-testid="signal-dsp-rack"]`) && document.querySelector(".jmc-console-view"))', 'Contextual rack');
   assert.equal(await evaluate('Boolean(document.querySelector("[data-testid=nav-ws-rack]"))'),false);
+  const defaultCount = await evaluate("document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length");
+  assert.equal(defaultCount, 7, 'New instrument strip starts with the seven native processors');
   for (const option of [1, 2]) {
     await evaluate(`(() => {
       const field = document.querySelector('[data-testid="canvas-add-dsp"]');
       field.selectedIndex = ${option};
       field.dispatchEvent(new Event('change', {bubbles: true}));
     })()`);
-    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === ${option}`, 'DSP insert was not added');
+    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === ${defaultCount + option}`, 'DSP insert was not added');
   }
   const labels = () => evaluate('[...document.querySelectorAll(".canvas-context-rack .flagship-dsp-device header strong")].map(node => node.textContent)');
   const chain = await labels();
-  assert.equal(chain.length, 2);
+  assert.equal(chain.length, defaultCount + 2);
   await click('.canvas-insert-actions button[aria-label$="a la derecha"]');
-  assert.deepEqual(await labels(), [...chain].reverse());
+  const reordered = [chain[1], chain[0], ...chain.slice(2)];
+  assert.deepEqual(await labels(), reordered);
   await click('[data-testid="canvas-close-rack"]');
   await wait('!document.querySelector("[data-testid=signal-dsp-rack]")','Rack closed');
   await click('[data-testid="toggle-dsp-rack"]');
   await wait('Boolean(document.querySelector("[data-testid=signal-dsp-rack]"))','Rack reopened');
-  assert.deepEqual(await labels(), [...chain].reverse());
+  assert.deepEqual(await labels(), reordered);
   if (instrumentId) {
     await wait(`[...document.querySelectorAll('[data-testid="canvas-add-vst3"] option')].some(node => node.textContent.includes('ChannelFX'))`, 'Reference FX missing from the shared catalog');
     await evaluate(`(() => {
@@ -202,10 +205,10 @@ try {
       field.value = [...field.options].find(node => node.textContent.includes('ChannelFX')).value;
       field.dispatchEvent(new Event('change', {bubbles: true}));
     })()`);
-    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === 3`, 'VST3 effect was not added');
+    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === ${chain.length + 1}`, 'VST3 effect was not added');
     await evaluate(`[...document.querySelectorAll('.flagship-dsp-device')].find(node => node.textContent.includes('ChannelFX'))
       .querySelector('.canvas-insert-actions button:last-child').click()`);
-    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === 2`, 'VST3 effect was not removed');
+    await wait(`document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length === ${chain.length}`, 'VST3 effect was not removed');
     assert.ok((await listInstruments()).includes(instrumentId));
     console.log('Reference VSTi instance retained after DSP operations and workspace switches.');
   }
@@ -217,6 +220,44 @@ try {
   await wait('Boolean(document.querySelector(`[aria-label="Inspector de notas"] input`))', 'Note inspector did not expose selected note fields');
   await click('[data-testid="piano-roll-undo"]');
   await wait('document.querySelector(`[data-testid="midi-piano-roll-modal"] h2 + p`).textContent.includes("0 notas")', 'MIDI undo failed');
+  if (process.env.JMC_CANVAS_MULTI === '1') {
+    assert.ok(process.env.JMC_CANVAS_FIXTURE, 'The multi-camera benchmark requires a fixture.');
+    await view('record');
+    await evaluate(`(() => {
+      const control = document.querySelector('[aria-label="Preconteo de ensayo"]');
+      control.value = 'off';
+      control.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    for (const count of [4, 8]) {
+      await click(`button[aria-label="Plantilla de ${count} cuadros"]`);
+      await wait(`document.querySelector('[data-testid="multitrack-stage"]').dataset.template === '${count}'`, 'Missing camera grid');
+      for (let index = 0; index < count; index++) {
+        const tile = `[data-testid="video-tile-${index}"]`;
+        const { root } = await send('DOM.getDocument');
+        const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: `${tile} input[type=file]` });
+        assert.ok(nodeId);
+        await send('DOM.setFileInputFiles', { nodeId, files: [process.env.JMC_CANVAS_FIXTURE] });
+        await wait(`document.querySelector('${tile}').dataset.hasTake === 'true'`, 'Camera fixture did not load');
+      }
+      await click('.canvas-transport button[aria-label^="Reproducir"]');
+      await wait(`[...document.querySelectorAll('[data-testid="multitrack-stage"] video')]
+        .filter(video => !video.paused && video.currentTime > 0.15).length === ${count}`, 'Not all cameras started playback');
+      const metrics = await evaluate(`new Promise(resolve => {
+        const videos = [...document.querySelectorAll('[data-testid="multitrack-stage"] video')];
+        const seeks = [];
+        const onSeek = () => seeks.push(performance.now());
+        videos.forEach(video => video.addEventListener('seeking', onSeek));
+        window.JMCOrigin.createBenchmark(metrics => {
+          videos.forEach(video => video.removeEventListener('seeking', onSeek));
+          resolve({ ...metrics, seeks: seeks.length });
+        }, 2500);
+      })`);
+      assert.equal(metrics.videos.length, count);
+      assert.ok(metrics.videos.every(video => video.frames > 0 && !video.counterReset));
+      console.log(JSON.stringify({ concurrentVideos: count, ...metrics }));
+      await click('.canvas-transport button[aria-label^="Detener"]');
+    }
+  }
   assert.deepEqual(errors, []);
   console.log('Canvas navigation and mount continuity passed.');
 } finally {

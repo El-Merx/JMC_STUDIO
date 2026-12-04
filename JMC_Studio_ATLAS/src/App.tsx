@@ -2896,6 +2896,7 @@ export default function App() {
             durationSec: finalDur,
             trimStartSec: 0,
             source: 'uploaded',
+            mix: { ...t.mix, capturedVideoDeviceId: undefined, videoAdvanceMs: 0 },
             startSec:0,audioOnly:false,referenceInfo:undefined, clipRegions:undefined,
             recordedAtMs: null,
           };
