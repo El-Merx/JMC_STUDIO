@@ -199,6 +199,20 @@ struct EngineTelemetrySnapshot {
     std::vector<BusMeterSnapshot> buses;
 };
 
+struct BusVstInsertSpec {
+    std::string id;
+    std::string path;
+    int classIndex = 0;
+    bool bypassed = false;
+    std::string state;
+    std::vector<std::pair<uint32_t, double>> params;
+};
+
+struct BusVstInsert {
+    BusVstInsertSpec spec;
+    std::unique_ptr<Vst3UnifiedInstance> plugin;
+};
+
 struct EngineBus {
     std::string busId;
     std::string name;
@@ -209,6 +223,7 @@ struct EngineBus {
     std::atomic<float> pan{0.0f};
 
     std::vector<std::unique_ptr<Vst3UnifiedInstance>> inserts;
+    std::vector<BusVstInsert> rackInserts;
     std::atomic<int32_t> chainLatencySamples{0};
 
     // Preallocated RT mix buffers (zero alloc in RT!)
@@ -299,6 +314,7 @@ public:
     // Bus Plugins
     bool loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
     bool unloadBusInsert(const std::string& busId, int slotIndex);
+    bool configureBusVstRack(const std::string& busId, const std::vector<BusVstInsertSpec>& specs, std::string& errOut);
 
     bool openPluginEditor(int32_t trackId, bool isInstrument, int slotIndex, const std::string& title, std::string& errOut);
     bool closePluginEditor(int32_t trackId, bool isInstrument, int slotIndex);
@@ -394,6 +410,7 @@ private:
 
     std::vector<std::unique_ptr<EngineTrack>> tracks_;
     std::vector<std::unique_ptr<EngineBus>> buses_;
+    std::vector<BusVstInsert> masterRack_;
     std::vector<EngineBus*> busEvalOrder_; // Topological order (children before parents)
 
     // Preallocated master mix buffers (zero alloc in RT)

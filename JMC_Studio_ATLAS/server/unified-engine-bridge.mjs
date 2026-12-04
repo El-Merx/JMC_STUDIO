@@ -204,6 +204,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN, ext
     closeDevice: () => sendCommand({ cmd: 'close_device' }),
     configureTrack: (cfg) => sendCommand({ cmd: 'configure_track', ...cfg }),
     removeTrack: (trackId) => sendCommand({ cmd: 'remove_track', trackId }),
+    configureBusVstRack: (busId, inserts) => sendCommand({ cmd: 'configure_bus_vst_rack', busId, inserts }, { timeoutMs: 20000 }),
     configureBus: (cfg) => sendCommand({ cmd: 'configure_bus', ...cfg }),
     removeBus: (busId) => sendCommand({ cmd: 'remove_bus', busId }),
     loadBusPlugin: (opts) => sendCommand({ cmd: 'load_bus_plugin', ...opts }),

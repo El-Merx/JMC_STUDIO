@@ -141,6 +141,63 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   const routeLocks = new Map();
   // U08: Real group/submix buses keyed by busId (no accidental parallel Master double-summing)
   const groupBuses = new Map();
+  const syncedNativeBuses = new Map();
+  const syncedNativeRacks = new Map();
+  let masterRack;
+  let nativeBusOwner = 0;
+  let nativeBusSync = Promise.resolve();
+
+  function syncNativeBuses() {
+    const job = nativeBusSync.catch(() => {}).then(async () => {
+      const bridge = getUnifiedBridge();
+      if (!bridge) return;
+      if (nativeBusOwner !== bridge.getPid()) {
+        nativeBusOwner = bridge.getPid();
+        syncedNativeBuses.clear();
+        syncedNativeRacks.clear();
+      }
+
+      const buses = [...groupBuses.values()];
+      const desiredIds = new Set(buses.map(bus => bus.id));
+      for (const id of syncedNativeBuses.keys()) {
+        if (!desiredIds.has(id)) {
+          await bridge.removeBus(id);
+          syncedNativeBuses.delete(id);
+          syncedNativeRacks.delete(id);
+        }
+      }
+      for (const bus of buses) {
+        const config = {
+          busId: bus.id,
+          name: bus.name,
+          outputBusId: desiredIds.has(bus.targetBusId) ? bus.targetBusId : '',
+          gain: bus.gain,
+          pan: bus.pan,
+          muted: bus.muted,
+          solo: bus.solo,
+        };
+        const signature = JSON.stringify(config);
+        if (syncedNativeBuses.get(bus.id) === signature) continue;
+        const response = await bridge.configureBus(config);
+        if (!response?.ok) throw new Error(response?.error || `No se pudo configurar el bus ${bus.name}.`);
+        syncedNativeBuses.set(bus.id, signature);
+      }
+      for (const { id, rack } of [...buses, { id: 'master', rack: masterRack }]) {
+        if (rack === undefined) continue;
+        const inserts = rack.map(slot => {
+          const canonical = typeof resolveVstInstance === 'function' ? resolveVstInstance(slot.id) : null;
+          return { ...slot, stateBase64: canonical?.stateBase64 ?? slot.stateBase64 };
+        });
+        const signature = JSON.stringify(inserts);
+        if (syncedNativeRacks.get(id) === signature) continue;
+        const response = await bridge.configureBusVstRack(id, inserts);
+        if (!response?.ok) throw new Error(response?.error || `No se pudo configurar el Rack de ${id}.`);
+        syncedNativeRacks.set(id, signature);
+      }
+    });
+    nativeBusSync = job;
+    return job;
+  }
   // U04: Optional isolated per-track/master PCM taps for internal VSTi AV recording
   const trackAudioTaps = new Map();
   // Registered MIDI ports (real + optional QA)
@@ -1184,6 +1241,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       groupBuses.set(id, {
         id,
         name: String(b.name || id),
+        rack: b.rack ?? prev?.rack,
+        targetBusId: typeof b.targetBusId === 'string' ? b.targetBusId : 'master',
         gain: Number.isFinite(Number(b.gain)) ? Math.max(0, Math.min(4, Number(b.gain))) : (prev?.gain ?? 1.0),
         pan: Number.isFinite(Number(b.pan)) ? Math.max(-1, Math.min(1, Number(b.pan))) : (prev?.pan ?? 0.0),
         muted: typeof b.muted === 'boolean' ? b.muted : (prev?.muted ?? false),
@@ -1812,7 +1871,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     };
   }
 
-  function setMasterMix({ gain, muted } = {}) {
+  function setMasterMix({ gain, muted, rack } = {}) {
+    if (rack !== undefined) masterRack = rack;
     if (Number.isFinite(Number(gain))) masterGainLinear = Math.max(0, Math.min(2, Number(gain)));
     if (typeof muted === 'boolean') masterMuted = muted;
     const unifiedBridge = getUnifiedBridge();
@@ -2694,6 +2754,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     configureMidiRoute,
     deleteMidiRoute,
     setBuses,
+    syncNativeBuses,
     registerTrackAudioTap,
     updateTrackMix,
     setMasterMix,

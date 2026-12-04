@@ -958,6 +958,7 @@ export default function App() {
         void unifiedEngineClient
           .configureTrack({
             trackId: t.id,
+            outputBusId: t.mix.busId === 'master' ? '' : t.mix.busId ?? '',
             muted: Boolean(t.mix.muted),
             solo: Boolean(t.mix.solo),
             gain: faderToGain(t.mix.volume),
@@ -1015,11 +1016,15 @@ export default function App() {
   }, [hardware.settings.audioOutputDeviceId]);
 
   useEffect(() => {
-    midiLiveService.syncMasterToEngine(master);
+    let active = true;
+    void midiLiveService.syncMasterToEngine(master).catch(error => {
+      if (active) setBannerNotice(error instanceof Error ? error.message : 'No se pudo sincronizar la mezcla.');
+    });
     void syncNativeMaster({
       gain: faderToGain(master.volume),
       muted: master.volume <= 0,
     });
+    return () => { active = false; };
   }, [master, audioSessionKey]);
 
   useEffect(() => {
@@ -1381,6 +1386,7 @@ export default function App() {
           await unifiedEngineClient
             .configureTrack({
               trackId: t.id,
+              outputBusId: t.mix.busId === 'master' ? '' : t.mix.busId ?? '',
               kind: isInst ? 'instrument' : 'audio',
               muted: Boolean(t.mix.muted),
               solo: Boolean(t.mix.solo),

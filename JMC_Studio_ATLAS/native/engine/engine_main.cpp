@@ -580,6 +580,33 @@ int main(int argc, char** argv) {
         } else if (cmd == "remove_bus") {
             bool ok = graph.removeBus(jStr(msg, "busId"));
             ack(ok);
+        } else if (cmd == "configure_bus_vst_rack") {
+            std::vector<BusVstInsertSpec> specs;
+            const auto* inserts = jFind(msg, "inserts");
+            if (!inserts || !inserts->isArray() || inserts->arrVal.size() > 8) {
+                ack(false, "\"error\":\"Rack VST3 inválido o superior a ocho insertos.\"");
+                continue;
+            }
+            for (const auto& insert : inserts->arrVal) {
+                BusVstInsertSpec spec{
+                    jStr(insert, "id"), jStr(insert, "path"),
+                    static_cast<int>(jNum(insert, "classIndex", 0)), jBool(insert, "bypassed"),
+                    jStr(insert, "stateBase64"), {},
+                };
+                if (const auto* params = jFind(insert, "params"); params && params->isObject()) {
+                    for (const auto& param : params->objVal) {
+                        if (!param.second.isNumber() || param.first.empty() ||
+                            param.first.find_first_not_of("0123456789") != std::string::npos ||
+                            param.first.size() > 10) continue;
+                        const auto id = std::stoull(param.first);
+                        if (id <= UINT32_MAX) spec.params.emplace_back(static_cast<uint32_t>(id), param.second.numVal);
+                    }
+                }
+                specs.push_back(std::move(spec));
+            }
+            std::string err;
+            const bool ok = graph.configureBusVstRack(jStr(msg, "busId"), specs, err);
+            ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "load_bus_plugin") {
             std::string busId = jStr(msg, "busId");
             int slot = static_cast<int>(jNum(msg, "slot", 0));

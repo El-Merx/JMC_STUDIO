@@ -281,3 +281,62 @@ test('Fase 3: Loopback calibration + synchronized Overdub SPSC capture with < 1 
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Canvas native rack routes bus and Master VST3, preserves dry monitoring on rejected edits, and compensates parallel paths', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const live = createSignalLiveEngine({
+    deviceManager: {
+      getDeviceSession: () => ({ owner: 'unified', driverOpened: true }),
+      getUnifiedBridge: () => bridge,
+    },
+  });
+  const ok = async operation => {
+    const result = await operation;
+    assert.equal(result.ok, true, result.error);
+    return result;
+  };
+  const measured = async () => {
+    await wait(55);
+    return bridge.getStatus();
+  };
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 256, inputChannels: 2 }));
+    live.setUnifiedEngineActive(true);
+    live.setBuses([{ id: 'bus-2', name: 'Bus de prueba' }]);
+    await live.syncNativeBuses();
+    await ok(bridge.configureTrack({ trackId: 1, kind: 'audio', inputEnabled: true, chL: 0, chR: 0, monitorEnabled: true, outputBusId: 'bus-2' }));
+    await ok(bridge.configureTrack({ trackId: 2, kind: 'audio', inputEnabled: true, chL: 1, chR: 1, monitorEnabled: true }));
+    await ok(bridge.setSyntheticSignal({ channel: 0, freqHz: 440, amplitude: 0.25 }));
+    const dry = await measured();
+    assert.ok(dry.masterPeakL > 0.1);
+
+    const fx = { path: FX_BUNDLE, classIndex: 0, params: { 0: -6.0206 } };
+    live.setBuses([{ id: 'bus-2', rack: [{ id: 'bus-fx', ...fx }] }]);
+    await live.syncNativeBuses();
+    const withBus = await measured();
+    assert.equal(withBus.tracks.find(track => track.trackId === 2).pdcDelaySamples, 64);
+    assert.ok(Math.abs(withBus.masterPeakL / dry.masterPeakL - 0.5) < 0.03, JSON.stringify(withBus));
+
+    live.setMasterMix({ rack: [{ id: 'master-fx', ...fx }] });
+    await live.syncNativeBuses();
+    const both = await measured();
+    assert.equal(both.maxGraphLatencySamples, 128);
+    assert.ok(Math.abs(both.masterPeakL / dry.masterPeakL - 0.25) < 0.03);
+
+    const rejected = await bridge.configureBusVstRack('master', [{ id: 'invalid', path: SYNTH_BUNDLE }]);
+    assert.equal(rejected.ok, false);
+    assert.ok(Math.abs((await measured()).masterPeakL / dry.masterPeakL - 0.25) < 0.03);
+
+    live.setMasterMix({ rack: [{ id: 'master-fx', ...fx, bypassed: true }] });
+    await live.syncNativeBuses();
+    assert.equal((await measured()).maxGraphLatencySamples, 64);
+    live.setBuses([]);
+    await live.syncNativeBuses();
+    const removed = await measured();
+    assert.equal(removed.buses.length, 0);
+    assert.ok(Math.abs(removed.masterPeakL / dry.masterPeakL - Math.SQRT2) < 0.03);
+  } finally {
+    await bridge.stop();
+  }
+});

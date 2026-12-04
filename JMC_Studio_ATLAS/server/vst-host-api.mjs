@@ -54,7 +54,7 @@ export function isAuthorizedVstPath(pluginPath, allowedRoots) {
   });
 }
 
-function isQaFaultPlugin(pluginPath) {
+export function isQaFaultPlugin(pluginPath) {
   return path.basename(pluginPath).toLowerCase().includes('fault_test_plugin');
 }
 
@@ -83,7 +83,7 @@ export function vstHostApi(opts = {}) {
   function parseNumericTrackId(trackId) {
     if (typeof trackId === 'number' && Number.isInteger(trackId) && trackId >= 0) return trackId;
     if (typeof trackId === 'string') {
-      const m = trackId.match(/(\d+)/);
+      const m = trackId.match(/^(?:track:)?(\d+)$/);
       if (m) {
         const n = Number(m[1]);
         if (Number.isInteger(n) && n >= 0) return n;

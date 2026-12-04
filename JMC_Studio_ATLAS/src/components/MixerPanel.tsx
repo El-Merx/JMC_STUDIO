@@ -1336,7 +1336,7 @@ export function MixerPanel(props: MixerPanelProps) {
             return <option key={value} value={value}>{item.name}</option>;
           }))}
         </select></label>
-        {exportOnlyInserts && <small>Esta cadena se aplica al render de mezcla. La monitorización en directo del bus o Máster sigue pendiente.</small>}
+        {exportOnlyInserts && <small>VST3 en directo con motor nativo. Los procesadores JMC DSP de bus y Máster se aplican durante el render.</small>}
       </div>}
 
       {/* U08: Interactive Bus Creator & Member Multi-Selector Modal */}

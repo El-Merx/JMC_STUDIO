@@ -135,6 +135,7 @@ public:
 
     // Parameter introspection & lock-free control
     std::vector<PluginParamInfo> listParameters();
+    bool enqueueParamPlain(Steinberg::Vst::ParamID id, double plainValue);
     bool enqueueParamNormalized(Steinberg::Vst::ParamID id, double normValue, int32_t sampleOffset = 0) noexcept;
     bool enqueueMidiEvent(const RtMidiEvent& ev) noexcept;
 

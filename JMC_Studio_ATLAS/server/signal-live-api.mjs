@@ -3,7 +3,7 @@
  * Mounted in server/studio.mjs behind local-only Host/Origin/X-JMC-Studio protection.
  */
 import { createSignalLiveEngine } from './signal-live-engine.mjs';
-import { isAuthorizedVstPath } from './vst-host-api.mjs';
+import { isAuthorizedVstPath, isQaFaultPlugin } from './vst-host-api.mjs';
 import { defaultScanRoots } from './vst-host.mjs';
 
 function sendJson(res, status, data) {
@@ -24,6 +24,21 @@ async function readJson(req, maxBytes = 4 * 1024 * 1024) {
 
 export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstInstance = null, deviceManager = null } = {}) {
   const engine = createSignalLiveEngine({ resolveVstInstance, deviceManager });
+
+  function validatedRack(inserts) {
+    if (inserts === undefined) return undefined;
+    if (!Array.isArray(inserts) || inserts.length > 8) {
+      throw Object.assign(new Error('El Rack nativo admite hasta ocho efectos VST3 por destino.'), { statusCode: 400 });
+    }
+    const roots = inserts.length ? allowedVstRoots() : [];
+    for (const slot of inserts) {
+      if (!slot || typeof slot.path !== 'string' || !isAuthorizedVstPath(slot.path, roots) ||
+          (process.env.JMC_ALLOW_FAULT_PLUGIN !== '1' && isQaFaultPlugin(slot.path))) {
+        throw Object.assign(new Error('Ruta de efecto VST3 no autorizada.'), { statusCode: 403 });
+      }
+    }
+    return inserts;
+  }
 
   async function handle(req, res, url) {
     try {
@@ -115,8 +130,12 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstIn
       }
 
       if (p === '/api/live/buses' && req.method === 'POST') {
-        const body = await readJson(req, 64 * 1024);
-        return sendJson(res, 200, engine.setBuses(body.buses ?? []));
+        const body = await readJson(req, 16 * 1024 * 1024);
+        const buses = Array.isArray(body.buses) ? body.buses.map(bus =>
+          bus && { ...bus, rack: validatedRack(bus.rack) }) : [];
+        const result = engine.setBuses(buses);
+        await engine.syncNativeBuses();
+        return sendJson(res, 200, result);
       }
 
       if (p === '/api/live/midi/event' && req.method === 'POST') {
@@ -186,8 +205,15 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstIn
       }
 
       if (p === '/api/live/master' && req.method === 'POST') {
-        const body = await readJson(req, 32 * 1024);
-        return sendJson(res, 200, engine.setMasterMix(body));
+        const body = await readJson(req, 16 * 1024 * 1024);
+        const rack = validatedRack(body.rack);
+        if (Array.isArray(body.buses)) {
+          const buses = body.buses.map(bus => bus && { ...bus, rack: validatedRack(bus.rack) });
+          engine.setBuses(buses);
+        }
+        const result = engine.setMasterMix({ gain: body.gain, muted: body.muted, rack });
+        if (rack !== undefined || Array.isArray(body.buses)) await engine.syncNativeBuses();
+        return sendJson(res, 200, result);
       }
 
       if (p === '/api/live/diagnostic' && req.method === 'POST') {

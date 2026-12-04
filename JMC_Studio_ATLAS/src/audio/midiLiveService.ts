@@ -10,8 +10,22 @@
  *  4. Streams live vocal/audio monitor capture frames (`JMCI`) to persistent VST3 FX chains and returns wet output
  *     through the single Master bus (Monitor ON/AUTO/OFF, working even with transport stopped, zero double-routing).
  */
-import type { MasterSettings, TrackState } from '../types/studio';
+import type { MasterSettings, MixBusConfig, TrackState } from '../types/studio';
 import { faderToGain } from '../utils/audioMath';
+
+function nativeRackPayload(target: MasterSettings | MixBusConfig) {
+  const effects = target.inserts
+    ? target.inserts.filter(item => item.kind === 'vst3').map(item => item.vst)
+    : target.vstInserts ?? [];
+  return effects.filter(slot => !slot.isInstrument && slot.pluginPath).map(slot => ({
+    id: slot.instanceId,
+    path: slot.pluginPath,
+    classIndex: Number(slot.pluginUid?.split('#').pop()) || 0,
+    bypassed: !slot.enabled || Boolean(slot.bypassed),
+    stateBase64: slot.stateChunkBase64,
+    params: slot.parameters,
+  }));
+}
 
 export interface LiveMidiPortSummary {
   id: string;
@@ -578,25 +592,6 @@ class MidiLiveService {
   }
 
   /**
-   * U08: Synchronize real Group Buses to the realtime VSTi engine (zero parallel Master double-summing).
-   */
-  public syncBusesToEngine(buses: MasterSettings['buses'] = []) {
-    const payload = (buses ?? []).map((b) => ({
-      id: b.id,
-      name: b.name,
-      gain: faderToGain(b.volume),
-      pan: Math.max(-1, Math.min(1, Number(b.pan) || 0)),
-      muted: Boolean(b.muted),
-      solo: Boolean(b.solo),
-    }));
-    void fetch('/api/live/buses', {
-      method: 'POST',
-      headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ buses: payload }),
-    }).catch(() => {});
-  }
-
-  /**
    * U04: Create a direct digital MediaStream capture branch from the live VSTi AudioWorklet output
    * (zero Windows loopback, zero speaker recapture, excludes WebAudio metronome click!).
    */
@@ -715,16 +710,29 @@ class MidiLiveService {
     }
   }
 
-  public syncMasterToEngine(master: MasterSettings) {
-    void fetch('/api/live/master', {
+  public async syncMasterToEngine(master: MasterSettings) {
+    const buses = (master.buses ?? []).map(bus => ({
+      id: bus.id,
+      name: bus.name,
+      targetBusId: bus.targetBusId,
+      rack: nativeRackPayload(bus),
+      gain: faderToGain(bus.volume),
+      pan: Math.max(-1, Math.min(1, Number(bus.pan) || 0)),
+      muted: Boolean(bus.muted),
+      solo: Boolean(bus.solo),
+    }));
+    const response = await fetch('/api/live/master', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         gain: faderToGain(master.volume),
-        muted: false,
+        muted: master.volume <= 0,
+        rack: nativeRackPayload(master),
+        buses,
       }),
-    }).catch(() => {});
-    this.syncBusesToEngine(master.buses ?? []);
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.message || 'No se pudo sincronizar el Rack de mezcla.');
   }
 
   public syncTransportToEngine({ playing, tempo, sigNum, sigDen }: { playing: boolean; tempo: number; sigNum: number; sigDen: number }) {

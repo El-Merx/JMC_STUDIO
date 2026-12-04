@@ -696,6 +696,14 @@ std::vector<PluginParamInfo> Vst3UnifiedInstance::listParameters() {
     return list;
 }
 
+bool Vst3UnifiedInstance::enqueueParamPlain(ParamID id, double plainValue) {
+    double normalized = plainValue;
+    uiThread_.invokeSync([&]() {
+        if (controller_) normalized = controller_->plainParamToNormalized(id, plainValue);
+    });
+    return enqueueParamNormalized(id, normalized);
+}
+
 bool Vst3UnifiedInstance::enqueueParamNormalized(ParamID id, double normValue, int32_t sampleOffset) noexcept {
     RtParamChange msg;
     msg.id = id;
