@@ -16,7 +16,7 @@
 .jmc-app.jmc-workspace-layout.atlas-precision-shell.flagship-shell.canvas-v5 .atlas-status-bar { grid-row: 4 !important; height: 24px; min-height: 24px; }
 .canvas-v5 .canvas-header { height: 48px; background: #191c1f; }
 .canvas-v5 .canvas-header .flagship-topbar {
-  height: 100% !important; min-height: 0; flex-wrap: nowrap; display: flex; align-items: center; gap: 14px; padding: 0 12px;
+  height: 100% !important; min-height: 0; max-height: none; flex-wrap: nowrap; display: flex; align-items: center; gap: 14px; padding: 0 12px;
 }
 .canvas-v5 .flagship-brand { gap: 8px; flex: none; }
 .canvas-v5 .flagship-brand-text, .canvas-project { display: flex; flex-direction: column; min-width: 0; }

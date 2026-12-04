@@ -59,15 +59,15 @@ try {
     await send('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor,mobile:false});
     const geometry = await wait(`(() => {
       const rect = selector => document.querySelector(selector)?.getBoundingClientRect();
-      const top=rect('.canvas-header'), rail=rect('.canvas-rail'), deck=rect('.canvas-transport'), main=rect('.atlas-shell-body');
-      if (!top||!rail||!deck||!main||innerWidth!==${width}) return null;
+      const top=rect('.canvas-header'), title=rect('[data-testid=atlas-title-bar]'), rail=rect('.canvas-rail'), deck=rect('.canvas-transport'), main=rect('.atlas-shell-body');
+      if (!top||!title||!rail||!deck||!main||innerWidth!==${width}) return null;
       const control = [...document.querySelectorAll('.canvas-transport button')].find(node => node.getAttribute('aria-label')?.startsWith('Reproducir'));
       const r = control?.getBoundingClientRect();
-      return {top:top.top, rail:rail.right, main:main.left, floor:main.bottom, transport:deck.top,
+      return {top:top.top, title:title.height, header:top.height, rail:rail.right, main:main.left, floor:main.bottom, transport:deck.top,
               bottom: deck.bottom, play: r ? r.width > 18 && r.right <= innerWidth : false, width:main.width};
     })()`, `layout at ${width}`);
     assert.ok(geometry.rail <= geometry.main + 1 && geometry.floor <= geometry.transport + 2, JSON.stringify(geometry));
-    assert.ok(geometry.top >= 0 && geometry.bottom <= height && geometry.play && geometry.width > 600, JSON.stringify(geometry));
+    assert.ok(geometry.top === 0 && geometry.header === 48 && geometry.title >= 47 && geometry.bottom <= height && geometry.play && geometry.width > 600, JSON.stringify(geometry));
     console.log('Canvas geometry',width,height,deviceScaleFactor,geometry);
   }
   await send('Emulation.setDeviceMetricsOverride', {width:1366,height:768,deviceScaleFactor:1,mobile:false});

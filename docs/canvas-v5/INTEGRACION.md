@@ -22,6 +22,7 @@ Misma prueba de diez segundos, 48 kHz, 128 muestras, ocho canales de captura, do
 | Canvas, corrida aislada con diagnóstico | 0 | 0,082 ms | Aprobada |
 | Canvas, suite de primera publicación | 0 | 0,599 ms | 253/253 |
 | Canvas, repetición de alcance ampliado | 6 | 1,049 ms | 252/253 |
+| Canvas, repetición posterior | 5 | 0,926 ms | 252/253 |
 
 En la corrida aislada, el grupo de control de CPU registró cero periodos de limitación. En la suite que pasó registró cinco periodos y unos 269 ms acumulados para todo el contenedor. Esa medición carece de resolución por callback y no atribuye cada XRun a la cuota de CPU. En la suite que registró seis XRuns hubo cuatro periodos y unos 167 ms. Otra corrida se detuvo antes de T-04 por la autocertificación sintética de Fase 6. Ejecutada aisladamente, esa autocertificación pasó a 256 muestras con cero XRuns y p99 de 0,100 ms. La rama conserva el código nativo de la estabilización. La variación observada impide atribuir una mejora de tiempo real al rediseño. [Mediciones previas de tres VSTi y un FX con codificación concurrente](../auditoria-atlas-412-b82/RESULTADOS.md) · [T-04 aislada](evidencia/t04-aislada-linux.txt) · [Suite que pasó](evidencia/suite-linux.txt) · [Suite con XRuns](evidencia/suite-linux-con-xruns.txt)
 

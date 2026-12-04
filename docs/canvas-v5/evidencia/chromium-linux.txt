@@ -1,5 +1,7 @@
 Canvas geometry 1366 768 1 {
   top: 0,
+  title: 47,
+  header: 48,
   rail: 78,
   main: 78,
   floor: 694,
@@ -10,6 +12,8 @@ Canvas geometry 1366 768 1 {
 }
 Canvas geometry 1093 614 1.25 {
   top: 0,
+  title: 47,
+  header: 48,
   rail: 63,
   main: 63,
   floor: 540,
@@ -20,6 +24,8 @@ Canvas geometry 1093 614 1.25 {
 }
 Canvas geometry 911 512 1.5 {
   top: 0,
+  title: 47,
+  header: 48,
   rail: 63,
   main: 63,
   floor: 438,

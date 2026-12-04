@@ -172,7 +172,7 @@ try {
       const h1 = document.querySelector('#atlas-home-title');
       const shell = document.querySelector('[data-testid="atlas-workspace-shell"]');
       const home = document.querySelector('.atlas-home');
-      const titleBar = document.querySelector('[data-testid="atlas-title-bar"]');
+      const titleBar = document.querySelector('.canvas-header');
       const transport = document.querySelector('[data-testid="atlas-transport-bar"]');
       const topNav = document.querySelector('[data-testid="atlas-top-nav"]');
       const statusBar = document.querySelector('[data-testid="atlas-status-bar"]');
@@ -230,8 +230,7 @@ try {
     homeInfo.navOverflowPx > 2 ||
     !homeInfo.autoToggleVisible ||
     homeInfo.homeHeight < 280 ||
-    homeInfo.titleBarH < 48 ||
-    homeInfo.titleBarH > 50 ||
+    homeInfo.titleBarH !== 48 ||
     Math.abs(homeInfo.statusBarH - 24) > 2 ||
     Math.abs(homeInfo.shellLeft - homeInfo.railRight) > 2 ||
     Math.abs(homeInfo.statusTop - homeInfo.transportBottom) > 2 ||
