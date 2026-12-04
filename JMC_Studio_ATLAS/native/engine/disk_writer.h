@@ -38,11 +38,25 @@ public:
         if (toWrite < frames) {
             overruns_.fetch_add(1, std::memory_order_relaxed);
         }
-        for (size_t i = 0; i < toWrite; ++i) {
-            const size_t idx = ((h + i) & mask_) * 2;
-            data_[idx] = L ? L[i] : 0.0f;
-            data_[idx + 1] = R ? R[i] : (L ? L[i] : 0.0f);
-        }
+        if (toWrite == 0) return 0;
+        // At most two contiguous spans, with no per-frame modulo or null check.
+        const size_t first = std::min(toWrite, cap_ - h);
+        const auto writeSpan = [&](float* dst, size_t offset, size_t count) noexcept {
+            if (L && R) {
+                for (size_t i = 0; i < count; ++i) {
+                    dst[i * 2] = L[offset + i];
+                    dst[i * 2 + 1] = R[offset + i];
+                }
+            } else if (L) {
+                for (size_t i = 0; i < count; ++i) dst[i * 2] = dst[i * 2 + 1] = L[offset + i];
+            } else if (R) {
+                for (size_t i = 0; i < count; ++i) { dst[i * 2] = 0.0f; dst[i * 2 + 1] = R[offset + i]; }
+            } else {
+                std::fill_n(dst, count * 2, 0.0f);
+            }
+        };
+        writeSpan(data_.data() + h * 2, 0, first);
+        if (first < toWrite) writeSpan(data_.data(), first, toWrite - first);
         head_.store((h + toWrite) & mask_, std::memory_order_release);
         return toWrite;
     }
@@ -53,11 +67,11 @@ public:
         const size_t h = head_.load(std::memory_order_acquire);
         const size_t avail = (h - t) & mask_;
         const size_t toRead = std::min(maxFrames, avail);
-        for (size_t i = 0; i < toRead; ++i) {
-            const size_t idx = ((t + i) & mask_) * 2;
-            interleavedOut[i * 2] = data_[idx];
-            interleavedOut[i * 2 + 1] = data_[idx + 1];
-        }
+        if (toRead == 0) return 0;
+        const size_t first = std::min(toRead, cap_ - t);
+        std::memcpy(interleavedOut, data_.data() + t * 2, first * 2 * sizeof(float));
+        if (first < toRead)
+            std::memcpy(interleavedOut + first * 2, data_.data(), (toRead - first) * 2 * sizeof(float));
         tail_.store((t + toRead) & mask_, std::memory_order_release);
         return toRead;
     }

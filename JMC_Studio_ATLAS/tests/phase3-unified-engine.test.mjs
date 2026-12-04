@@ -448,3 +448,10 @@ test('PDC dynamic: actual VST3 kLatencyChanged during play, bypass and offline i
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+
+test('Capture ring: native contiguous copy preserves PCM, overrun count, wrap and concurrent ordering', () => {
+  const bin = path.join(ROOT, 'native', 'bin', 'jmc-vst3-unified-test' + (process.platform === 'win32' ? '.exe' : ''));
+  const out = execFileSync(bin, ['--capture-ring-only'], { encoding: 'utf8', timeout: 30000 });
+  assert.match(out, /CAPTURE_RING_PASS/);
+});

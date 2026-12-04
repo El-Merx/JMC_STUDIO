@@ -12,7 +12,58 @@ on:
 permissions:
   contents: read
 jobs:
+  canvas-t04:
+    # The packaging request is explicit. Never package Canvas from a normal push.
+    if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+          cache-dependency-path: JMC_Studio_ATLAS/package-lock.json
+      - name: Linux native build and focused prerequisites
+        working-directory: JMC_Studio_ATLAS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ../ci-evidence-linux
+          node scripts/build-native-cpp.mjs 2>&1 | tee ../ci-evidence-linux/native-build.log
+          npm ci --no-audit --no-fund --offline=false 2>&1 | tee ../ci-evidence-linux/npm-ci.log
+      - name: PDC and capture regressions
+        working-directory: JMC_Studio_ATLAS
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --test-name-pattern='^(PDC dynamic:|Capture ring:)' tests/phase3-unified-engine.test.mjs 2>&1 | tee ../ci-evidence-linux/pdc-capture.log
+      - name: T-04 on Linux — all three runs must meet the original thresholds
+        working-directory: JMC_Studio_ATLAS
+        shell: bash
+        env:
+          JMC_PROFILE_CALLBACK_CPU: '0'
+          JMC_T04_DURATION_SEC: '10'
+        run: |
+          set -euo pipefail
+          result=0
+          for i in 1 2 3; do
+            if ! node --test --test-name-pattern='^T-04:' tests/phase5-certification-suite.test.mjs 2>&1 | tee "../ci-evidence-linux/t04-$i.log"; then
+              result=1
+            fi
+          done
+          exit "$result"
+      - name: Preserve Linux gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-canvas-linux-gate-${{ github.run_id }}
+          path: ci-evidence-linux/
+          if-no-files-found: warn
   verify:
+    needs: canvas-t04
+    # Still compile and collect Windows evidence when the Linux gate fails.
+    if: ${{ always() && !cancelled() }}
     runs-on: windows-latest
     timeout-minutes: 55
     env:
@@ -154,8 +205,22 @@ jobs:
             }
             exit $exitCode
           }
+      - name: T-04 on Windows — all three runs must meet the original thresholds
+        if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))) }}
+        working-directory: JMC_Studio_ATLAS
+        shell: pwsh
+        env:
+          JMC_PROFILE_CALLBACK_CPU: '0'
+          JMC_T04_DURATION_SEC: '10'
+        run: |
+          $failed = $false
+          foreach ($i in 1..3) {
+            node --test --test-name-pattern='^T-04:' tests/phase5-certification-suite.test.mjs 2>&1 | Tee-Object -FilePath "../ci-evidence/t04-windows-$i.log"
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if ($failed) { throw 'T-04 original thresholds failed; no installer' }
       - name: Assemble and verify precompiled payload (ATLAS 4.1.2)
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
         shell: pwsh
         run: |
           node release/generate-sbom.mjs 2>&1 | Tee-Object -FilePath ci-evidence/sbom.log
@@ -171,13 +236,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
       - name: Deployment smoke on clean CI runner and update/rollback fixture
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
         shell: pwsh
         run: |
           ./release/smoke-deploy.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
       - name: Real Electron UI E2E against installed 4.1.2 Setup.exe (A08)
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
         shell: pwsh
         run: |
           $target = Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
@@ -187,7 +252,7 @@ jobs:
           node JMC_Studio_ATLAS/tests/electron-ui-e2e.mjs --electron $electronExe --app $appDir --evidence ci-evidence 2>&1 | Tee-Object -FilePath ci-evidence/electron-ui-e2e.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Real Interactive GUI Setup test (NO --silent) with screenshots
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
         shell: pwsh
         run: |
           $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -213,7 +278,7 @@ jobs:
           path: ci-evidence/
           if-no-files-found: warn
       - name: Upload Windows x64 ATLAS 4.1.2 Unified Installer
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
         uses: actions/upload-artifact@v4
         with:
           name: atlas-4.1.2-setup-${{ github.run_id }}

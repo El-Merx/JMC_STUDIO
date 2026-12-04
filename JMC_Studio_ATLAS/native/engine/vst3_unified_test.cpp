@@ -12,6 +12,8 @@
  */
 #include "vst3_unified_instance.h"
 #include "pdc_delay_line.h"
+#include "disk_writer.h"
+#include <deque>
 #include <array>
 #include <random>
 
@@ -63,7 +65,76 @@ static bool verifyDynamicPdcHistory() {
     return p.delaySamples() == 65535;
 }
 
+static bool verifyCaptureRing() {
+    SpscAudioRing ring(257); // 512 frames allocated, 511 usable.
+    std::deque<std::array<float, 2>> expected;
+    std::mt19937 rng(123);
+    std::array<float, 1024> l{}, r{};
+    std::array<float, 2048> out{};
+    uint64_t overruns = 0;
+    for (int b = 0; b < 10000; ++b) {
+        if (b % 997 == 0) { ring.reset(); expected.clear(); overruns = 0; }
+        for (size_t i = 0; i < l.size(); ++i) {
+            l[i] = float(int(rng() % 20001) - 10000);
+            r[i] = float(int(rng() % 20001) - 10000);
+        }
+        const size_t n = rng() % 1025, maxRead = rng() % 1025;
+        const float* left = (rng() % 4) ? l.data() : nullptr;
+        const float* right = (rng() % 4) ? r.data() : nullptr;
+        const size_t accepted = std::min(n, size_t(511) - expected.size());
+        if (ring.push(left, right, n) != accepted) return false;
+        if (accepted < n) ++overruns;
+        if (ring.overruns() != overruns) return false;
+        for (size_t i = 0; i < accepted; ++i) {
+            const float a = left ? left[i] : 0.0f;
+            expected.push_back({a, right ? right[i] : a});
+        }
+        const size_t count = std::min(maxRead, expected.size());
+        if (ring.pop(out.data(), maxRead) != count) return false;
+        for (size_t i = 0; i < count; ++i) {
+            const auto v = expected.front(); expected.pop_front();
+            if (out[i * 2] != v[0] || out[i * 2 + 1] != v[1]) return false;
+        }
+    }
+
+    SpscAudioRing concurrent(4096);
+    constexpr size_t total = 200000;
+    std::atomic<bool> failed{false};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::thread producer([&] {
+        std::array<float, 128> a{}, b{};
+        size_t pos = 0;
+        while (pos < total && !failed.load()) {
+            if (std::chrono::steady_clock::now() > deadline) { failed.store(true); break; }
+            const size_t count = std::min(size_t(128), total - pos);
+            for (size_t i = 0; i < count; ++i) { a[i] = float(pos + i); b[i] = -a[i]; }
+            const auto pushed = concurrent.push(a.data(), b.data(), count);
+            pos += pushed;
+            if (!pushed) std::this_thread::yield();
+        }
+    });
+    size_t consumed = 0;
+    while (consumed < total && !failed.load()) {
+        if (std::chrono::steady_clock::now() > deadline) { failed.store(true); break; }
+        const auto n = concurrent.pop(out.data(), 257);
+        for (size_t i = 0; i < n; ++i) {
+            if (out[2 * i] != float(consumed + i) || out[2 * i + 1] != -float(consumed + i)) {
+                failed.store(true); break;
+            }
+        }
+        consumed += n;
+        if (!n) std::this_thread::yield();
+    }
+    producer.join();
+    return !failed.load() && consumed == total;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--capture-ring-only") {
+        const bool ok = verifyCaptureRing();
+        std::cout << (ok ? "CAPTURE_RING_PASS\n" : "CAPTURE_RING_FAIL\n");
+        return ok ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--pdc-only") {
         const bool ok = verifyDynamicPdcHistory();
         std::cout << (ok ? "PDC_DYNAMIC_HISTORY_PASS\n" : "PDC_DYNAMIC_HISTORY_FAIL\n");
