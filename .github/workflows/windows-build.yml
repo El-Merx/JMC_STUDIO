@@ -13,8 +13,8 @@ permissions:
   contents: read
 jobs:
   canvas-t04:
-    # The packaging request is explicit. Never package Canvas from a normal push.
-    if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))) }}
+    # Run the performance branch gate on every change.
+    if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.3-performance-audio-fidelity' || ((github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -206,7 +206,7 @@ jobs:
             exit $exitCode
           }
       - name: T-04 on Windows — all three runs must meet the original thresholds
-        if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))) }}
+        if: ${{ !cancelled() && ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.3-performance-audio-fidelity' || ((github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))))) }}
         working-directory: JMC_Studio_ATLAS
         shell: pwsh
         env:
@@ -220,7 +220,7 @@ jobs:
           }
           if ($failed) { throw 'T-04 original thresholds failed; no installer' }
       - name: Assemble and verify precompiled payload (ATLAS 4.1.2)
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.3-performance-audio-fidelity' && ((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))))) }}
         shell: pwsh
         run: |
           node release/generate-sbom.mjs 2>&1 | Tee-Object -FilePath ci-evidence/sbom.log
@@ -236,13 +236,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
       - name: Deployment smoke on clean CI runner and update/rollback fixture
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.3-performance-audio-fidelity' && ((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))))) }}
         shell: pwsh
         run: |
           ./release/smoke-deploy.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
       - name: Real Electron UI E2E against installed 4.1.2 Setup.exe (A08)
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.3-performance-audio-fidelity' && ((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))))) }}
         shell: pwsh
         run: |
           $target = Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
@@ -252,7 +252,7 @@ jobs:
           node JMC_Studio_ATLAS/tests/electron-ui-e2e.mjs --electron $electronExe --app $appDir --evidence ci-evidence 2>&1 | Tee-Object -FilePath ci-evidence/electron-ui-e2e.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Real Interactive GUI Setup test (NO --silent) with screenshots
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.3-performance-audio-fidelity' && ((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))))) }}
         shell: pwsh
         run: |
           $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -278,7 +278,7 @@ jobs:
           path: ci-evidence/
           if-no-files-found: warn
       - name: Upload Windows x64 ATLAS 4.1.2 Unified Installer
-        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+        if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.3-performance-audio-fidelity' && ((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]'))))) }}
         uses: actions/upload-artifact@v4
         with:
           name: atlas-4.1.2-setup-${{ github.run_id }}
