@@ -152,7 +152,11 @@ static int32_t rackLatency(const std::vector<BusVstInsert>& inserts) {
     for (const auto& insert : inserts) {
         if (insert.spec.bypassed || insert.spec.wet <= 0) continue;
         if (insert.dsp) latency += insert.dsp->latencySamples();
-        else latency += std::max(0, insert.plugin->latencySamples());
+        else {
+            const auto pluginLatency = std::max(0, insert.plugin->latencySamples());
+            if (insert.dryMix) insert.dryMix->delay.setDelaySamples(pluginLatency);
+            latency += pluginLatency;
+        }
     }
     return latency;
 }
@@ -178,7 +182,9 @@ static void processBusRack(const std::vector<BusVstInsert>& inserts,
     }
 }
 
-void AudioGraphEngine::recomputePdcLocked() {
+void AudioGraphEngine::recomputePdcLocked() noexcept {
+    // Capture first: if another notification arrives mid-pass, the next block retries.
+    const auto revision = Vst3UnifiedInstance::latencyRevision();
     // 1. Bus latencies
     for (auto& b : buses_) {
         int32_t lat = 0;
@@ -193,13 +199,14 @@ void AudioGraphEngine::recomputePdcLocked() {
 
     auto busPathLatency = [&](const std::string& startBusId) -> int32_t {
         int32_t total = 0;
-        std::string cur = startBusId;
+        // Follow existing strings without allocating in the realtime callback.
+        const std::string* cur = &startBusId;
         int guard = 0;
-        while (!cur.empty() && guard++ < 16) {
-            auto* b = findBusLocked(cur);
+        while (!cur->empty() && guard++ < 16) {
+            auto* b = findBusLocked(*cur);
             if (!b) break;
             total += b->chainLatencySamples.load(std::memory_order_acquire);
-            cur = b->outputBusId;
+            cur = &b->outputBusId;
         }
         return total;
     };
@@ -211,8 +218,10 @@ void AudioGraphEngine::recomputePdcLocked() {
         if (t->instrument && t->instrument->isLoaded()) {
             lat += std::max<int32_t>(0, t->instrument->latencySamples());
         }
-        for (auto& ins : t->inserts) {
-            if (ins && ins->isLoaded()) {
+        for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
+            const auto& ins = t->inserts[idx];
+            const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
+            if (!bypassed && ins && ins->isLoaded()) {
                 lat += std::max<int32_t>(0, ins->latencySamples());
             }
         }
@@ -225,6 +234,7 @@ void AudioGraphEngine::recomputePdcLocked() {
         t->pdcDelay.setDelaySamples(std::max<int32_t>(0, maxLat - lat));
     }
     maxGraphLatencySamples_.store(maxLat + rackLatency(masterRack_), std::memory_order_release);
+    lastPdcLatencyRevision_ = revision;
 }
 
 bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
@@ -541,14 +551,29 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
 }
 
 bool AudioGraphEngine::setInsertBypass(int32_t trackId, int slotIndex, bool bypassed) {
-    std::lock_guard<std::mutex> lk(graphMtx_);
-    if (auto* t = findTrackLocked(trackId)) {
-        if (slotIndex >= 0 && slotIndex < static_cast<int>(t->insertBypassed.size())) {
-            t->insertBypassed[static_cast<size_t>(slotIndex)] = bypassed ? 1 : 0;
-            return true;
+    const uint8_t desired = bypassed ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        auto* t = findTrackLocked(trackId);
+        if (!t || slotIndex < 0 || slotIndex >= static_cast<int>(t->insertBypassed.size())) return false;
+        if (t->insertBypassed[static_cast<size_t>(slotIndex)] == desired) return true;
+    }
+    // The RT reader and PDC computation must observe the same bypass state.
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* t = findTrackLocked(trackId)) {
+            if (slotIndex >= 0 && slotIndex < static_cast<int>(t->insertBypassed.size())) {
+                t->insertBypassed[static_cast<size_t>(slotIndex)] = desired;
+                recomputePdcLocked();
+                ok = true;
+            }
         }
     }
-    return false;
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
 }
 
 bool AudioGraphEngine::loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut) {
@@ -1230,6 +1255,10 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                                             float* outMasterR,
                                             int32_t numFrames,
                                             bool isOffline, CallbackProfile* profile) noexcept {
+    // Consume kLatencyChanged before routing this block, without a control-plane
+    // lock or plugin UI call. Offline rendering uses the same compensation.
+    if (lastPdcLatencyRevision_ != Vst3UnifiedInstance::latencyRevision())
+        recomputePdcLocked();
     const int64_t devPos = deviceSamplePos_.load(std::memory_order_relaxed);
     int32_t scheduledRecIntraOffset = 0;
     if (!isOffline && recordingScheduled_.load(std::memory_order_acquire)) {

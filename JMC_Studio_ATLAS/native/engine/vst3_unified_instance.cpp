@@ -563,7 +563,8 @@ void Vst3UnifiedInstance::handleRestartComponentOnUiThread(int32 flags) {
     if (flags & kLatencyChanged) {
         int32_t lat = static_cast<int32_t>(processor_->getLatencySamples());
         meta_.latencySamples = lat;
-        latencySamples_.store(lat, std::memory_order_release);
+        if (latencySamples_.exchange(lat, std::memory_order_acq_rel) != lat)
+            latencyRevision_.fetch_add(1, std::memory_order_release);
     }
     if (flags & kMidiCCAssignmentChanged) {
         cacheMidiMappingsOnUiThread();

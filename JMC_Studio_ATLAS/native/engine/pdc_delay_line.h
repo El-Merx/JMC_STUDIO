@@ -4,6 +4,7 @@
  * Zero heap allocations in RT audio thread.
  */
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -26,15 +27,30 @@ public:
     }
 
     void setDelaySamples(int32_t samples) noexcept {
-        delaySamples_ = std::max<int32_t>(0, std::min<int32_t>(kMaxDelaySamples - 1, samples));
+        delaySamples_.store(std::max<int32_t>(0, std::min<int32_t>(kMaxDelaySamples - 1, samples)), std::memory_order_release);
     }
 
-    int32_t delaySamples() const noexcept { return delaySamples_; }
+    int32_t delaySamples() const noexcept { return delaySamples_.load(std::memory_order_acquire); }
 
     void processInPlace(float* L, float* R, int32_t numSamples) noexcept {
-        if (delaySamples_ <= 0 || !L || !R || numSamples <= 0) return;
-        int32_t readPos = (writePos_ - delaySamples_) & kMask;
-        const int32_t cursorGap = std::min(delaySamples_, kMaxDelaySamples - delaySamples_);
+        if (!L || !R || numSamples <= 0) return;
+        const int32_t delay = delaySamples();
+        if (delay == 0) {
+            // Keep input history even when no compensation is currently needed.
+            // A later latency notification must not read an old session's samples.
+            int32_t offset = 0;
+            while (offset < numSamples) {
+                const int32_t span = std::min(numSamples - offset, kMaxDelaySamples - writePos_);
+                const auto bytes = static_cast<size_t>(span) * sizeof(float);
+                std::memcpy(bufL_.data() + writePos_, L + offset, bytes);
+                std::memcpy(bufR_.data() + writePos_, R + offset, bytes);
+                writePos_ = (writePos_ + span) & kMask;
+                offset += span;
+            }
+            return;
+        }
+        int32_t readPos = (writePos_ - delay) & kMask;
+        const int32_t cursorGap = std::min(delay, kMaxDelaySamples - delay);
         // Copying four short spans per segment costs more than scalar access
         // when the read and write cursors are nearly adjacent.
         if (cursorGap < 16) {
@@ -68,7 +84,8 @@ private:
     std::vector<float> bufL_;
     std::vector<float> bufR_;
     int32_t writePos_ = 0;
-    int32_t delaySamples_ = 0;
+    static_assert(std::atomic<int32_t>::is_always_lock_free, "PDC requires lock-free latency publication");
+    std::atomic<int32_t> delaySamples_{0};
 };
 
 } // namespace jmc::engine

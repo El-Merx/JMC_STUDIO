@@ -2,3 +2,5 @@ build/
 build-*/
 bundles/
 build-win/
+
+test-bundles/

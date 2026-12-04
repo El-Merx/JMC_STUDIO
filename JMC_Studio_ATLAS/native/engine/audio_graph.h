@@ -410,7 +410,10 @@ public:
     void pollUiUpdatesOnUiThread();
 
 private:
-    void recomputePdcLocked();
+    // Called only with graph topology protected (control edit barrier or block owner).
+    // No allocation, locks, or calls into plug-ins.
+    void recomputePdcLocked() noexcept;
+    uint64_t lastPdcLatencyRevision_ = 0;
     bool wouldCreateBusCycleLocked(const std::string& busId, const std::string& targetBusId) const;
     void rebuildBusOrderLocked();
     EngineTrack* findTrackLocked(int32_t trackId);

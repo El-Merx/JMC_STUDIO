@@ -27,7 +27,7 @@ if(WIN32)
 endif()
 set_target_properties(jmc-vst3-host PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT})
 
-foreach(p channel_fx poly_synth fault_plugin)
+foreach(p channel_fx poly_synth fault_plugin latency_test_plugin)
   add_library(${p} MODULE plugins/${p}.cpp)
   target_include_directories(${p} PRIVATE plugins)
   target_link_libraries(${p} PRIVATE vst3_interfaces)
@@ -43,6 +43,10 @@ endforeach()
 # VST3 bundle layout: <Name>.vst3/Contents/<arch>/<Name>.(so|vst3)
 set(BUNDLES ${CMAKE_CURRENT_SOURCE_DIR}/bundles)
 function(jmc_bundle target name)
+  set(bundleRoot "${BUNDLES}")
+  if(ARGC GREATER 2)
+    set(bundleRoot "${ARGV2}")
+  endif()
   if(WIN32)
     set(arch x86_64-win)
     set(ext vst3)
@@ -53,9 +57,12 @@ function(jmc_bundle target name)
   set_target_properties(${target} PROPERTIES
     OUTPUT_NAME ${name}
     SUFFIX ".${ext}"
-    LIBRARY_OUTPUT_DIRECTORY ${BUNDLES}/${name}.vst3/Contents/${arch}
-    RUNTIME_OUTPUT_DIRECTORY ${BUNDLES}/${name}.vst3/Contents/${arch})
+    LIBRARY_OUTPUT_DIRECTORY ${bundleRoot}/${name}.vst3/Contents/${arch}
+    RUNTIME_OUTPUT_DIRECTORY ${bundleRoot}/${name}.vst3/Contents/${arch})
 endfunction()
 jmc_bundle(channel_fx JMC_Reference_ChannelFX)
 jmc_bundle(poly_synth JMC_Reference_PolySynth)
 jmc_bundle(fault_plugin JMC_Fault_Test_Plugin)
+
+# Test-only: never added to production bundles or installer payload.
+jmc_bundle(latency_test_plugin JMC_Latency_Test_Plugin "${CMAKE_CURRENT_SOURCE_DIR}/test-bundles")

@@ -11,6 +11,9 @@
  *  7. Optionally tests an FX insert plugin (`--fx <path.vst3>`) with real sine input.
  */
 #include "vst3_unified_instance.h"
+#include "pdc_delay_line.h"
+#include <array>
+#include <random>
 
 #include <cmath>
 #include <cstdio>
@@ -31,7 +34,41 @@ static double computeRmsDb(const std::vector<float>& L, const std::vector<float>
     return 20.0 * std::log10(rms);
 }
 
+static bool verifyDynamicPdcHistory() {
+    PdcDelayLine p;
+    const std::array<int, 12> delays{0, 1, 2, 15, 16, 17, 64, 128, 4096, 32768, 65534, 65535};
+    std::mt19937 rng(1234);
+    std::vector<float> historyL, historyR;
+    for (int b = 0; b < 3000; ++b) {
+        if (b % 97 == 0) { p.reset(); historyL.clear(); historyR.clear(); }
+        const int d = delays[(b / 3) % delays.size()];
+        const int n = 1 + static_cast<int>(rng() % 8192);
+        p.setDelaySamples(d);
+        if (p.delaySamples() != d) return false;
+        std::vector<float> l(n), r(n), el(n), er(n);
+        for (int i = 0; i < n; ++i) {
+            l[i] = float(int(rng() % 20001) - 10000) / 10000.0f;
+            r[i] = float(int(rng() % 20001) - 10000) / 10000.0f;
+            historyL.push_back(l[i]); historyR.push_back(r[i]);
+            const auto at = historyL.size() - 1;
+            el[i] = at >= size_t(d) ? historyL[at - d] : 0.0f;
+            er[i] = at >= size_t(d) ? historyR[at - d] : 0.0f;
+        }
+        p.processInPlace(l.data(), r.data(), n);
+        if (l != el || r != er) return false;
+    }
+    p.setDelaySamples(-1);
+    if (p.delaySamples() != 0) return false;
+    p.setDelaySamples(65536);
+    return p.delaySamples() == 65535;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--pdc-only") {
+        const bool ok = verifyDynamicPdcHistory();
+        std::cout << (ok ? "PDC_DYNAMIC_HISTORY_PASS\n" : "PDC_DYNAMIC_HISTORY_FAIL\n");
+        return ok ? 0 : 1;
+    }
     std::string synthPath;
     std::string fxPath;
     int blockSize = 256;

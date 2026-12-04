@@ -14,6 +14,7 @@ const exe = (n) => (isWin || crossWin ? `${n}.exe` : n);
 
 if (ifMissing && !crossWin && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-vst3-host')))
   && fs.existsSync(path.join(nativeDir, 'vst3', 'bundles', 'JMC_Reference_ChannelFX.vst3'))
+  && fs.existsSync(path.join(nativeDir, 'vst3', 'test-bundles', 'JMC_Latency_Test_Plugin.vst3'))
   && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-signal-engine')))
   && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-vst3-scanner')))
   && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-audio-engine')))) {

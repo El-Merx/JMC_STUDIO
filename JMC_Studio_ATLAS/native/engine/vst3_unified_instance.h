@@ -126,6 +126,8 @@ public:
     bool isLoaded() const noexcept { return activeForRt_.load(std::memory_order_acquire); }
     const UnifiedPluginMeta& meta() const noexcept { return meta_; }
     int32_t latencySamples() const noexcept { return latencySamples_.load(std::memory_order_acquire); }
+    // Process-wide notification generation. Graphs consume it at block boundaries.
+    static uint64_t latencyRevision() noexcept { return latencyRevision_.load(std::memory_order_acquire); }
 
     // State hydration (dispatched to Vst3UiThread):
     // Calls component->setState(stream), rewinds to 0, calls controller->setComponentState(stream),
@@ -237,6 +239,8 @@ private:
     std::atomic<bool> activeForRt_{false};
     std::atomic<bool> rtInProgress_{false};
     std::atomic<int32_t> latencySamples_{0};
+    static_assert(std::atomic<uint64_t>::is_always_lock_free, "RT latency revision must be lock-free");
+    inline static std::atomic<uint64_t> latencyRevision_{1};
     double sampleRate_ = 48000.0;
     int32_t maxBlockSize_ = 512;
     bool offlineMode_ = false;

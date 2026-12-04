@@ -22,6 +22,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
 import { createSignalLiveEngine } from '../server/signal-live-engine.mjs';
 
@@ -374,5 +375,76 @@ test('Canvas native rack routes bus and Master VST3, preserves dry monitoring on
     assert.ok(Math.abs(removed.masterPeakL / dry.masterPeakL - Math.SQRT2) < 0.03);
   } finally {
     await bridge.stop();
+  }
+});
+
+
+test('PDC dynamic: native delay history exact through zero, wrap, reset and changing delays', () => {
+  const bin = path.join(ROOT, 'native', 'bin', 'jmc-vst3-unified-test' + (process.platform === 'win32' ? '.exe' : ''));
+  const out = execFileSync(bin, ['--pdc-only'], { encoding: 'utf8', timeout: 30000 });
+  assert.match(out, /PDC_DYNAMIC_HISTORY_PASS/);
+});
+
+test('PDC dynamic: actual VST3 kLatencyChanged during play, bypass and offline impulse alignment', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-dynamic-pdc-'));
+  const ok = async result => {
+    const value = await result;
+    assert.equal(value.ok, true, JSON.stringify(value));
+    return value;
+  };
+  const fixture = path.join(ROOT, 'native', 'vst3', 'test-bundles', 'JMC_Latency_Test_Plugin.vst3');
+  const verify = async expected => {
+    let st;
+    for (let i = 0; i < 80; i++) {
+      st = await bridge.getStatus();
+      const t1 = st.tracks.find(t => t.trackId === 1);
+      const t2 = st.tracks.find(t => t.trackId === 2);
+      if (st.playing && st.maxGraphLatencySamples === expected &&
+          t1?.pdcDelaySamples === expected && t2?.latencySamples === expected &&
+          t2?.pdcDelaySamples === 0) return;
+      await wait(25);
+    }
+    assert.fail('Dynamic latency was not propagated: ' + JSON.stringify(st));
+  };
+  const restore = async normalized => {
+    // Reference PluginBase JMC1 state: magic, parameter count, normalized double.
+    const bytes = Buffer.alloc(16);
+    bytes.writeUInt32LE(0x434D4A31, 0);
+    bytes.writeUInt32LE(1, 4);
+    bytes.writeDoubleLE(normalized, 8);
+    await ok(bridge.applyPluginState({ trackId: 2, isInstrument: false, slot: 0, stateBase64: bytes.toString('base64') }));
+  };
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128, inputChannels: 2 }));
+    for (const trackId of [1, 2])
+      await ok(bridge.configureTrack({ trackId, kind: 'audio', monitorEnabled: false, gain: 1 }));
+    await ok(bridge.loadPlugin({ trackId: 2, isInstrument: false, slot: 0, path: fixture, classIndex: 0 }));
+    await ok(bridge.transportPlay());
+    await verify(0);
+    await restore(0.5);
+    await verify(64);
+    await restore(1);
+    await verify(128);
+    await ok(bridge.setInsertBypass({ trackId: 2, slot: 0, bypassed: true }));
+    await verify(0);
+    await ok(bridge.setInsertBypass({ trackId: 2, slot: 0, bypassed: false }));
+    await verify(128);
+    await restore(0);
+    await verify(0);
+    await restore(1);
+    await verify(128);
+    await ok(bridge.transportStop());
+    for (const trackId of [1, 2])
+      await ok(bridge.setClipImpulse({ trackId, startSample: 0, lengthSamples: 4800, impulseAt: 1000, amplitude: 0.25 }));
+    const outPath = path.join(tmpDir, 'aligned.wav');
+    await ok(bridge.renderOfflineWav({ outPath, startSec: 0, endSec: 0.1, pcm24: false }));
+    const wav = readMonoFloat32Wav(outPath);
+    const nonzero = Array.from(wav.samples.keys()).filter(i => Math.abs(wav.samples[i]) > 1e-6);
+    assert.deepEqual(nonzero, [1128, 1129, 1130, 1131], 'Both paths must meet at the same four impulse samples');
+  } finally {
+    await bridge.stop();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
