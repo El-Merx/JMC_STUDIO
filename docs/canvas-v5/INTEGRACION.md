@@ -12,7 +12,7 @@ El HTML aprobado se conserva byte por byte con SHA-256 `e50545e3482361feec561513
 
 ## T-04 y rendimiento
 
-Misma prueba de diez segundos, 48 kHz, 128 muestras, ocho canales de captura, dos instrumentos virtuales de referencia y un inserto VST3 de referencia. El límite sigue en cero XRuns; el p99 admisible sigue en 1,867 ms.
+Misma prueba de diez segundos, 48 kHz, 128 muestras, ocho canales de captura, dos instrumentos virtuales de referencia y un inserto VST3 de referencia. Se mantienen los límites de cero XRuns y de 1,867 ms para el p99.
 
 | Ejecución | XRuns | p99 | Resultado |
 |---|---:|---:|---|
@@ -37,7 +37,7 @@ Las cifras están dentro de la variación de las corridas de un mismo motor. [So
 
 ## Verificación pendiente
 
-- La primera CI Windows completó compilación MSVC, Node y Python. Falló el recorrido de Electron desde código fuente. Los endpoints de descarga del log y del artefacto respondieron HTTP 403. La segunda corrida añade el diagnóstico como anotación del job. [Primera ejecución Windows](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47255553643)
+- La primera CI Windows completó compilación MSVC, Node y Python. Falló el recorrido de Electron desde código fuente. Los endpoints de descarga del log y del artefacto respondieron HTTP 403. La segunda corrida confirmó mediante su anotación que la prueba medía la fila interior de 47 px. La comprobación ahora mide la cabecera completa de 48 px y se verificó localmente. [Segunda ejecución Windows](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47256367625) [Primera ejecución Windows](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47255553643)
 - Faltan la prueba física de MANTRA, ASIO/WASAPI, UMC1820 y cámara, la latencia de extremo a extremo y ampliar la comprobación de identidad de VSTi a presets, bypass y GUI nativa.
 - Las cadenas de bus y Máster se configuran para el render de mezcla existente. Falta conectarlas a la monitorización nativa en directo y conservar orden mixto DSP/VST3 entre grupos.
 - Falta completar y verificar el recorrido único de abrir, cargar plugins, grabar, reemplazar, editar, mezclar, guardar, reabrir y exportar en Windows. El acceso al Rack desde Edición A/V conserva el canal seleccionado.
