@@ -36,7 +36,8 @@ function slotLatency(
   let lat = SignalDspRack.totalLatencySamples(dsp);
   if (includeVstLatency) {
     for (const v of vst) {
-      if (v.enabled && !v.bypassed && !v.missingOnSystem && typeof v.latencySamples === 'number' && v.latencySamples > 0) {
+      if (v.enabled && !v.bypassed && !v.missingOnSystem && (v.dryWet ?? 100) > 0 &&
+          typeof v.latencySamples === 'number' && v.latencySamples > 0) {
         lat += Math.round(v.latencySamples);
       }
     }

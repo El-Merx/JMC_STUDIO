@@ -145,6 +145,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   const syncedNativeRacks = new Map();
   let masterRack;
   let nativeBusOwner = 0;
+  let nativeRackEpoch;
   let nativeBusSync = Promise.resolve();
 
   function syncNativeBuses() {
@@ -157,6 +158,11 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         syncedNativeRacks.clear();
       }
 
+      const epoch = deviceManager.getDeviceSession().sessionEpoch;
+      if (nativeRackEpoch !== epoch) {
+        nativeRackEpoch = epoch;
+        syncedNativeRacks.clear();
+      }
       const buses = [...groupBuses.values()];
       const desiredIds = new Set(buses.map(bus => bus.id));
       for (const id of syncedNativeBuses.keys()) {
@@ -184,10 +190,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       }
       for (const { id, rack } of [...buses, { id: 'master', rack: masterRack }]) {
         if (rack === undefined) continue;
-        const inserts = rack.map(slot => {
-          const canonical = typeof resolveVstInstance === 'function' ? resolveVstInstance(slot.id) : null;
-          return { ...slot, stateBase64: canonical?.stateBase64 ?? slot.stateBase64 };
-        });
+        const inserts = rack;
         const signature = JSON.stringify(inserts);
         if (syncedNativeRacks.get(id) === signature) continue;
         const response = await bridge.configureBusVstRack(id, inserts);

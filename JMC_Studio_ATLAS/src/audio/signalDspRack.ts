@@ -316,6 +316,8 @@ interface SlotRuntime {
   lastFbR: number;
   lookL?: Float32Array;
   lookR?: Float32Array;
+  dryLookL?: Float32Array;
+  dryLookR?: Float32Array;
   lookIdx: number;
 }
 
@@ -340,7 +342,7 @@ export class SignalDspRack {
   static totalLatencySamples(slots: readonly SignalDspSlot[]): number {
     let total = 0;
     for (const s of slots) {
-      if (!s.enabled) continue;
+      if (!s.enabled || (s.dryWet ?? 100) <= 0) continue;
       total += s.latencySamples ?? SIGNAL_DSP_CATALOG[s.type]?.latencySamples ?? 0;
     }
     return total;
@@ -381,6 +383,8 @@ export class SignalDspRack {
       const lat = SIGNAL_DSP_CATALOG.limiter.latencySamples;
       st.lookL = new Float32Array(lat);
       st.lookR = new Float32Array(lat);
+      st.dryLookL = new Float32Array(lat);
+      st.dryLookR = new Float32Array(lat);
     }
     this.states.set(slot.id, st);
     return st;
@@ -402,8 +406,22 @@ export class SignalDspRack {
       if (!slot.enabled) continue;
       const wet = Math.max(0, Math.min(1, (slot.dryWet ?? 100) / 100));
       if (wet <= 0) continue;
-      dryL.set(left.subarray(0, n));
-      dryR.set(right.subarray(0, n));
+      if (slot.type === 'limiter') {
+        const state = this.getState(slot);
+        const delayL = state.dryLookL!;
+        const delayR = state.dryLookR!;
+        let index = state.lookIdx;
+        for (let i = 0; i < n; i++) {
+          dryL[i] = delayL[index];
+          dryR[i] = delayR[index];
+          delayL[index] = left[i];
+          delayR[index] = right[i];
+          index = (index + 1) % delayL.length;
+        }
+      } else if (wet < 0.9999) {
+        dryL.set(left.subarray(0, n));
+        dryR.set(right.subarray(0, n));
+      }
       this.processSlot(slot, left, right, n, sidechain);
       if (wet < 0.9999) {
         const dry = 1 - wet;

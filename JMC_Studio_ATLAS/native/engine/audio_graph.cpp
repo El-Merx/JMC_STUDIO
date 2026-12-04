@@ -150,7 +150,9 @@ void AudioGraphEngine::rebuildBusOrderLocked() {
 static int32_t rackLatency(const std::vector<BusVstInsert>& inserts) {
     int32_t latency = 0;
     for (const auto& insert : inserts) {
-        if (!insert.spec.bypassed) latency += std::max(0, insert.plugin->latencySamples());
+        if (insert.spec.bypassed || insert.spec.wet <= 0) continue;
+        if (insert.dsp) latency += insert.dsp->latencySamples();
+        else latency += std::max(0, insert.plugin->latencySamples());
     }
     return latency;
 }
@@ -159,9 +161,20 @@ static void processBusRack(const std::vector<BusVstInsert>& inserts,
                            float* left, float* right, int32_t frames,
                            const TransportBlockInfo& transport) noexcept {
     for (const auto& insert : inserts) {
-        if (!insert.spec.bypassed) {
+        if (insert.spec.bypassed || insert.spec.wet <= 0) continue;
+        if (insert.dsp) insert.dsp->process(left, right, frames, insert.spec.wet);
+        else if (insert.dryMix && frames <= insert.blockSize) {
+            auto& dry = *insert.dryMix;
+            std::copy_n(left, frames, dry.left.data());
+            std::copy_n(right, frames, dry.right.data());
+            dry.delay.processInPlace(dry.left.data(), dry.right.data(), frames);
             insert.plugin->processBlock(left, right, left, right, frames, transport);
-        }
+            const auto wet = insert.spec.wet;
+            for (int32_t i = 0; i < frames; ++i) {
+                left[i] = static_cast<float>(left[i] * wet + dry.left[i] * (1.0 - wet));
+                right[i] = static_cast<float>(right[i] * wet + dry.right[i] * (1.0 - wet));
+            }
+        } else insert.plugin->processBlock(left, right, left, right, frames, transport);
     }
 }
 
@@ -595,8 +608,8 @@ bool AudioGraphEngine::unloadBusInsert(const std::string& busId, int slotIndex) 
 bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
                                           const std::vector<BusVstInsertSpec>& specs,
                                           std::string& errOut) {
-    if (specs.size() > 8) {
-        errOut = "El Rack nativo admite hasta ocho insertos VST3 por destino.";
+    if (std::count_if(specs.begin(), specs.end(), [](const auto& spec) { return spec.dspType.empty(); }) > 8) {
+        errOut = "El Rack nativo admite hasta ocho efectos VST3 por destino.";
         return false;
     }
 
@@ -613,16 +626,20 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
 
     // Control commands are serialized by engine_main. Prepare replacements away
     // from the callback and keep the old chain available if any plug-in fails.
+    const auto rate = sampleRate_.load();
+    const auto size = maxBlockSize_.load();
     const bool sameTopology = current->size() == specs.size() &&
-        std::equal(current->begin(), current->end(), specs.begin(), [](const auto& insert, const auto& spec) {
+        std::equal(current->begin(), current->end(), specs.begin(), [&](const auto& insert, const auto& spec) {
             const auto& old = insert.spec;
             return old.id == spec.id && old.path == spec.path && old.classIndex == spec.classIndex &&
-                   old.state == spec.state && old.bypassed == spec.bypassed;
+                   old.state == spec.state && old.bypassed == spec.bypassed &&
+                   old.dspType == spec.dspType && old.dspParams == spec.dspParams && old.wet == spec.wet &&
+                   insert.sampleRate == rate && insert.blockSize == size;
         });
     if (sameTopology) {
         for (size_t i = 0; i < specs.size(); ++i) {
             auto& slot = (*current)[i];
-            if (slot.spec.params == specs[i].params) continue;
+            if (!slot.plugin || slot.spec.params == specs[i].params) continue;
             if (!specs[i].bypassed) for (const auto& param : specs[i].params) {
                 if (!slot.plugin->enqueueParamPlain(param.first, param.second)) {
                     errOut = "Cola de parámetros VST3 llena.";
@@ -647,11 +664,19 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
         const auto match = std::find_if(current->begin(), current->end(), [&](const auto& insert) {
             const auto& old = insert.spec;
             return old.id == spec.id && old.path == spec.path &&
-                   old.classIndex == spec.classIndex && old.state == spec.state;
+                   old.classIndex == spec.classIndex && old.state == spec.state &&
+                   old.dspType == spec.dspType && insert.sampleRate == rate && insert.blockSize == size;
         });
         reuse.push_back(static_cast<size_t>(match - current->begin()));
         std::unique_ptr<Vst3UnifiedInstance> plugin;
-        if (match == current->end()) {
+        std::unique_ptr<NativeDspSlot> dsp;
+        if (!spec.dspType.empty() && !NativeDspSlot::supports(spec.dspType)) {
+            errOut = "Procesador JMC DSP desconocido.";
+            return false;
+        }
+        if (match == current->end() && !spec.dspType.empty()) {
+            dsp = std::make_unique<NativeDspSlot>(spec.dspType, rate, size, spec.dspParams);
+        } else if (match == current->end()) {
             plugin = std::make_unique<Vst3UnifiedInstance>(uiThread_);
             if (!plugin->load(spec.path, spec.classIndex, sampleRate_.load(), maxBlockSize_.load(), false, errOut)) {
                 return false;
@@ -670,13 +695,20 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
                 }
             }
         }
-        next.push_back({spec, std::move(plugin)});
+        std::unique_ptr<RackDryMix> dryMix;
+        if (spec.dspType.empty() && spec.wet > 0 && spec.wet < 0.999) {
+            if (match == current->end() || !match->dryMix) {
+                dryMix = std::make_unique<RackDryMix>(size);
+                dryMix->delay.setDelaySamples(plugin ? plugin->latencySamples() : match->plugin->latencySamples());
+            }
+        }
+        next.push_back({spec, std::move(plugin), std::move(dsp), std::move(dryMix), rate, size});
     }
 
     for (size_t i = 0; i < reuse.size(); ++i) {
         if (reuse[i] >= current->size() || specs[i].bypassed) continue;
         const auto& previous = (*current)[reuse[i]];
-        if (!previous.spec.bypassed && previous.spec.params == specs[i].params) continue;
+        if (!previous.plugin || (!previous.spec.bypassed && previous.spec.params == specs[i].params)) continue;
         for (const auto& param : specs[i].params) {
             if (!previous.plugin->enqueueParamPlain(param.first, param.second)) {
                 errOut = "Cola de parámetros VST3 llena.";
@@ -685,12 +717,23 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
         }
     }
 
+    std::vector<std::vector<std::pair<std::string, double>>> parameters;
+    parameters.reserve(specs.size());
+    for (const auto& spec : specs) parameters.push_back(spec.dspParams);
+
     structuralEditInProgress_.store(true, std::memory_order_seq_cst);
     while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
     {
         std::lock_guard<std::mutex> lock(graphMtx_);
         for (size_t i = 0; i < reuse.size(); ++i) {
-            if (reuse[i] < current->size()) next[i].plugin = std::move((*current)[reuse[i]].plugin);
+            if (reuse[i] >= current->size()) continue;
+            auto& old = (*current)[reuse[i]];
+            next[i].plugin = std::move(old.plugin);
+            next[i].dsp = std::move(old.dsp);
+            if (next[i].plugin && next[i].spec.wet > 0 && next[i].spec.wet < 0.999 && old.dryMix)
+                next[i].dryMix = std::move(old.dryMix);
+            if (next[i].dsp && old.spec.dspParams != next[i].spec.dspParams)
+                next[i].dsp->setParams(parameters[i]);
         }
         current->swap(next);
         recomputePdcLocked();
@@ -698,6 +741,17 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
     structuralEditInProgress_.store(false, std::memory_order_release);
     // Destruction of the retired instances may call the plug-in UI thread.
     return true;
+}
+
+BusVstInsert* AudioGraphEngine::findBusRackInsert(const std::string& busId, const std::string& instanceId) {
+    std::lock_guard<std::mutex> lock(graphMtx_);
+    auto* bus = findBusLocked(busId);
+    if (!bus && busId != "master") return nullptr;
+    auto& rack = busId == "master" ? masterRack_ : bus->rackInserts;
+    for (auto& insert : rack) {
+        if (insert.plugin && insert.spec.id == instanceId) return &insert;
+    }
+    return nullptr;
 }
 
 bool AudioGraphEngine::openPluginEditor(int32_t trackId, bool isInstrument, int slotIndex, const std::string& title, std::string& errOut) {
@@ -1233,6 +1287,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
+    const auto trackMixStart = profile ? callbackCpuNs() : 0;
     // 1. Evaluate all tracks -> sum into target Group Bus OR Master (NEVER both!)
     for (auto& t : tracks_) {
         float* liveL = t->scratchLiveL.data();
@@ -1471,6 +1526,16 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
+    if (trackMixStart) {
+        const auto elapsed = callbackCpuNs() - trackMixStart;
+        int64_t timed = 0;
+        for (const auto stage : {CallbackStage::input, CallbackStage::capture, CallbackStage::midi,
+                                CallbackStage::instrument, CallbackStage::trackFx, CallbackStage::pdc}) {
+            timed += profile->stageNs[static_cast<size_t>(stage)];
+        }
+        profile->stageNs[static_cast<size_t>(CallbackStage::trackMix)] = std::max<int64_t>(0, elapsed - timed);
+    }
+
     // 2. Evaluate Group Buses in topological order -> parent bus or Master
     bool anyBusSolo = false;
     for (const auto* b : busEvalOrder_) {
@@ -1529,6 +1594,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         processBusRack(masterRack_, outMasterL, outMasterR, numFrames, tr);
     }
 
+    const auto masterOutputStart = profile ? callbackCpuNs() : 0;
     // 3. Built-in C++ Metronome driven strictly by projectSamplePos (supports variable MIDI tempo/meter maps)
     if (!isOffline && isPlaying && metroEnabled_.load(std::memory_order_relaxed)) {
         const float mGain = metroGain_.load(std::memory_order_relaxed);
@@ -1648,6 +1714,10 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
     }
 
+    if (masterOutputStart) {
+        profile->stageNs[static_cast<size_t>(CallbackStage::masterOutput)] =
+            std::max<int64_t>(0, callbackCpuNs() - masterOutputStart);
+    }
     if (captureVsti) {
         const CallbackStageTimer timer(profile, CallbackStage::capture);
         const int32_t offset = scheduledRecIntraOffset;

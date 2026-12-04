@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import {
   hostBinaryPath,
   hostVersion,
@@ -181,7 +182,9 @@ export function vstHostApi(opts = {}) {
       const bridge = getActiveUnifiedBridge();
       if (bridge) {
         try {
-          const cap = await bridge.capturePluginState({
+          const cap = sess.busId
+            ? await bridge.captureRackState({ busId: sess.busId, instanceId })
+            : await bridge.capturePluginState({
             trackId: sess.trackId,
             isInstrument: sess.isInstrument,
             slot: sess.slot,
@@ -194,11 +197,11 @@ export function vstHostApi(opts = {}) {
             }
           }
         } catch { /* ignore */ }
-        await bridge.closeEditor({
-          trackId: sess.trackId,
-          isInstrument: sess.isInstrument,
-          slot: sess.slot,
-        }).catch(() => {});
+        if (sess.busId) {
+          await bridge.closeRackEditor({ busId: sess.busId, instanceId }).catch(() => {});
+        } else {
+          await bridge.closeEditor({ trackId: sess.trackId, isInstrument: sess.isInstrument, slot: sess.slot }).catch(() => {});
+        }
       }
       guiSessions.delete(instanceId);
       return { ok: true, closed: true, unified: true, stateSaved: Boolean(inst?.stateBase64) };
@@ -235,8 +238,10 @@ export function vstHostApi(opts = {}) {
     // Open the IPlugView directly on the SAME Vst3UnifiedInstance inside jmc-audio-engine.
     const unifiedBridge = getActiveUnifiedBridge();
     const numericTid = parseNumericTrackId(inst.trackId);
-    if (unifiedBridge && numericTid >= 0) {
-      const loaded = await ensureUnifiedPluginLoaded(inst, unifiedBridge);
+    const scope = String(inst.trackId ?? '');
+    const busId = scope === 'master' ? scope : scope.startsWith('bus:') ? scope.slice(4) : '';
+    if (unifiedBridge && (numericTid >= 0 || busId)) {
+      const loaded = busId ? { ok: true } : await ensureUnifiedPluginLoaded(inst, unifiedBridge);
       if (!loaded.ok) {
         return {
           ok: false,
@@ -247,12 +252,21 @@ export function vstHostApi(opts = {}) {
           message: `No se pudo cargar el plugin en el motor unificado: ${loaded.error}`,
         };
       }
-      const res = await unifiedBridge.openEditor({
-        trackId: loaded.trackId,
-        isInstrument: loaded.isInstrument,
-        slot: loaded.slot,
-        title: inst.name || path.basename(inst.pluginPath || 'ATLAS VST3'),
-      });
+      const title = inst.name || path.basename(inst.pluginPath || 'ATLAS VST3');
+      let res;
+      if (busId) {
+        const target = { busId, instanceId: inst.instanceId, title };
+        res = await unifiedBridge.openRackEditor(target);
+        // Insertion commits the React rack before its native sync request arrives.
+        for (let attempt = 0; res?.code === 'rack_insert_missing' && attempt < 10; attempt++) {
+          await wait(50);
+          res = await unifiedBridge.openRackEditor(target);
+        }
+      } else {
+        res = await unifiedBridge.openEditor({
+          trackId: loaded.trackId, isInstrument: loaded.isInstrument, slot: loaded.slot, title,
+        });
+      }
       if (!res?.ok) {
         return {
           ok: false,
@@ -267,6 +281,7 @@ export function vstHostApi(opts = {}) {
       const sess = {
         instanceId: inst.instanceId,
         unified: true,
+        busId,
         trackId: loaded.trackId,
         isInstrument: loaded.isInstrument,
         slot: loaded.slot,
@@ -668,6 +683,16 @@ export function vstHostApi(opts = {}) {
         const action = rest[1] || '';
         const inst = instances.get(id);
         if (!inst) return sendJson(res, 404, { ok: false, message: 'Instancia VST3 no encontrada.' });
+
+        if (action === 'rack-state' && req.method === 'GET') {
+          const scope = String(inst.trackId ?? '');
+          const busId = scope === 'master' ? scope : scope.startsWith('bus:') ? scope.slice(4) : '';
+          const bridge = getActiveUnifiedBridge();
+          if (!bridge || !busId) return sendJson(res, 200, { ok: true, stateBase64: null });
+          const captured = await bridge.captureRackState({ busId, instanceId: id });
+          if (!captured?.ok) return sendJson(res, captured?.code === 'rack_insert_missing' ? 404 : 409, captured);
+          return sendJson(res, 200, captured);
+        }
 
         if (!action && req.method === 'GET') {
           return sendJson(res, 200, { ok: true, instance: inst });

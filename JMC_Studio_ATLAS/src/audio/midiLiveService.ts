@@ -14,17 +14,27 @@ import type { MasterSettings, MixBusConfig, TrackState } from '../types/studio';
 import { faderToGain } from '../utils/audioMath';
 
 function nativeRackPayload(target: MasterSettings | MixBusConfig) {
-  const effects = target.inserts
-    ? target.inserts.filter(item => item.kind === 'vst3').map(item => item.vst)
-    : target.vstInserts ?? [];
-  return effects.filter(slot => !slot.isInstrument && slot.pluginPath).map(slot => ({
-    id: slot.instanceId,
-    path: slot.pluginPath,
-    classIndex: Number(slot.pluginUid?.split('#').pop()) || 0,
-    bypassed: !slot.enabled || Boolean(slot.bypassed),
-    stateBase64: slot.stateChunkBase64,
-    params: slot.parameters,
-  }));
+  const inserts = target.inserts ?? [
+    ...(target.dspChain ?? []).map(dsp => ({ id: dsp.id, kind: 'dsp' as const, dsp })),
+    ...(target.vstInserts ?? []).map(vst => ({ id: vst.instanceId, kind: 'vst3' as const, vst })),
+  ];
+  return inserts.flatMap<Record<string, unknown>>(item => {
+    if (item.kind === 'dsp') {
+      return [{ id: item.id, dspType: item.dsp.type, bypassed: !item.dsp.enabled,
+        wet: (item.dsp.dryWet ?? 100) / 100, params: item.dsp.params }];
+    }
+    const slot = item.vst;
+    if (slot.isInstrument || slot.missingOnSystem || !slot.pluginPath) return [];
+    return [{
+      id: slot.instanceId,
+      path: slot.pluginPath,
+      classIndex: Number(slot.pluginUid?.split('#').pop()) || 0,
+      bypassed: !slot.enabled || Boolean(slot.bypassed),
+      wet: (slot.dryWet ?? 100) / 100,
+      stateBase64: slot.stateChunkBase64,
+      params: slot.parameters,
+    }];
+  });
 }
 
 export interface LiveMidiPortSummary {

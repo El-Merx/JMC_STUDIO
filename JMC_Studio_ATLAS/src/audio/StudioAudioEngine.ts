@@ -1243,6 +1243,7 @@ export class StudioAudioEngine {
       buses,
       masterDsp,
       masterVst,
+      masterInserts: opts?.masterDsp || opts?.masterVst ? undefined : master?.inserts,
       masterVolume,
       compensateMasterLatency: true,
       signal: opts?.signal,
@@ -1287,8 +1288,6 @@ export class StudioAudioEngine {
     const safeDur = Math.max(0.1, duration);
     const rendered = await this.renderOfflineSignalMix(tracks, rangeStart, safeDur, {
       buses: master?.buses,
-      masterDsp: master?.dspChain,
-      masterVst: master?.vstInserts,
       masterVolume: 1, // Applied once downstream via this.masterGain (REV-02 fix)
     });
     this.stopSignalGraphPlayback();

@@ -9,10 +9,10 @@
 
 namespace jmc::engine {
 
-enum class CallbackStage : size_t { input, capture, midi, instrument, trackFx, pdc, buses, masterRack, count };
+enum class CallbackStage : size_t { input, capture, midi, instrument, trackFx, pdc, buses, masterRack, trackMix, masterOutput, count };
 inline constexpr size_t kCallbackStages = static_cast<size_t>(CallbackStage::count);
 inline constexpr std::array<const char*, kCallbackStages> kCallbackStageNames{
-    "input", "capture", "midi", "instrument", "trackFx", "pdc", "buses", "masterRack"
+    "input", "capture", "midi", "instrument", "trackFx", "pdc", "buses", "masterRack", "trackMix", "masterOutput"
 };
 
 inline int64_t callbackCpuNs() noexcept {

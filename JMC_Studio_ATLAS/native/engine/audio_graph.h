@@ -1,5 +1,6 @@
 #pragma once
 #include "callback_profile.h"
+#include "native_dsp_slot.h"
 /**
  * JMC Studio ATLAS 4.0 — Unified C++ Audio Graph Engine.
  *
@@ -212,11 +213,24 @@ struct BusVstInsertSpec {
     bool bypassed = false;
     std::string state;
     std::vector<std::pair<uint32_t, double>> params;
+    std::string dspType;
+    std::vector<std::pair<std::string, double>> dspParams;
+    double wet = 1.0;
+};
+
+struct RackDryMix {
+    std::vector<float> left, right;
+    PdcDelayLine delay;
+    explicit RackDryMix(int frames) : left(frames), right(frames) {}
 };
 
 struct BusVstInsert {
     BusVstInsertSpec spec;
     std::unique_ptr<Vst3UnifiedInstance> plugin;
+    std::unique_ptr<NativeDspSlot> dsp;
+    std::unique_ptr<RackDryMix> dryMix;
+    double sampleRate = 0;
+    int blockSize = 0;
 };
 
 struct EngineBus {
@@ -322,6 +336,7 @@ public:
     bool unloadBusInsert(const std::string& busId, int slotIndex);
     bool configureBusVstRack(const std::string& busId, const std::vector<BusVstInsertSpec>& specs, std::string& errOut);
 
+    BusVstInsert* findBusRackInsert(const std::string& busId, const std::string& instanceId);
     bool openPluginEditor(int32_t trackId, bool isInstrument, int slotIndex, const std::string& title, std::string& errOut);
     bool closePluginEditor(int32_t trackId, bool isInstrument, int slotIndex);
     bool setPluginParam(int32_t trackId, bool isInstrument, int slotIndex, uint32_t paramId, double normVal);

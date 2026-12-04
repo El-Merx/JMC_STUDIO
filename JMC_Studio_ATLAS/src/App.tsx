@@ -29,7 +29,7 @@ import { MidiPianoRollModal } from './components/MidiPianoRollModal';
 import { AtlasBrowserDock, type DragPluginPayload } from './components/AtlasBrowserDock';
 import { createDefaultDspSlot } from './audio/signalDspRack';
 import type { SignalDspProcessorType } from './types/studio';
-import { createVst3Instance, openVst3NativeGui } from './utils/vstHostClient';
+import { createVst3Instance, getVst3RackState, openVst3NativeGui, VstHostRequestError } from './utils/vstHostClient';
 import { AtlasBottomDock, type BottomDockTab } from './components/AtlasBottomDock';
 import { AtlasStatusBar } from './components/AtlasStatusBar';
 import { SystemWorkspace, type SystemSectionId } from './components/SystemWorkspace';
@@ -105,6 +105,7 @@ import {
   type MetronomeSettings,
   type TrackState,
   type TransportStatus,
+  type VstPluginSlot,
 } from './types/studio';
 import {
   computeEffectiveAudible,
@@ -3031,6 +3032,35 @@ export default function App() {
   const tileRerecord=useCallback((id:number)=>void tileActions.current.rerecord(id),[]);
   const tileDownload=useCallback((id:number)=>void tileActions.current.download(id),[]);
 
+  const snapshotMasterRack = async (settings: MasterSettings): Promise<MasterSettings> => {
+    if (!studioAudioEngine.isNativeUnifiedEngineActive()) return settings;
+    const snapshot = async <T extends Pick<MasterSettings, 'inserts' | 'vstInserts'>>(target: T): Promise<T> => {
+      const effects = target.inserts?.flatMap(item => item.kind === 'vst3' ? [item.vst] : []) ?? target.vstInserts ?? [];
+      const states = new Map(await Promise.all(effects.map(async slot => {
+        try {
+          const {stateBase64} = await getVst3RackState(slot.instanceId);
+          return [slot.instanceId, stateBase64] as const;
+        } catch (error) {
+          if (error instanceof VstHostRequestError && error.status === 404) return [slot.instanceId, null] as const;
+          throw error;
+        }
+      })));
+      const saveSlot = (slot: VstPluginSlot): VstPluginSlot => {
+        const state = states.get(slot.instanceId);
+        return state ? {...slot, stateChunkBase64: state, parameters: {}} : slot;
+      };
+      return {
+        ...target,
+        inserts: target.inserts?.map(item => item.kind === 'vst3' ? {...item, vst: saveSlot(item.vst)} : item),
+        vstInserts: target.vstInserts?.map(saveSlot),
+      };
+    };
+    const [saved, buses] = await Promise.all([
+      snapshot(settings), Promise.all((settings.buses ?? []).map(snapshot)),
+    ]);
+    return {...saved, buses};
+  };
+
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
       if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
@@ -3053,7 +3083,8 @@ export default function App() {
       exportAbortRef.current = controller;
       try {
       // Same master/track snapshot as the monitor; no separate MIDI gain or normalization.
-      await studioAudioEngine.ensureContextAsync();studioAudioEngine.updateMasterSettings(master);
+      await studioAudioEngine.ensureContextAsync();
+      studioAudioEngine.updateMasterSettings(await snapshotMasterRack(master));
       snapshot.forEach((track, idx) => {
         studioAudioEngine.updateTrackMix(
           track.id,
@@ -3127,7 +3158,7 @@ export default function App() {
           durationMode,
           fixedDurationSec,
           metronome,
-          master,
+          master: await snapshotMasterRack(master),
           exportVisual,
           tracks: tracks.map(snapshotTrack),
           loopRange, markers,

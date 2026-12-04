@@ -9,6 +9,7 @@
  */
 import type {
   AutomationLane,
+  ChannelInsertItem,
   MidiTrackClip,
   MixBusConfig,
   SignalDspSlot,
@@ -49,6 +50,7 @@ export interface OfflineMixOptions {
   masterVolume?: number;
   masterDsp?: readonly SignalDspSlot[];
   masterVst?: readonly VstPluginSlot[];
+  masterInserts?: readonly ChannelInsertItem[];
   compensateMasterLatency?: boolean;
   onProgress?: (fraction: number) => void;
   /** Optional streaming output sink for O(blockSize) long-session export. */
@@ -138,7 +140,7 @@ function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
 }
 
 function activeFxVstSlots(slots: readonly VstPluginSlot[] | undefined): VstPluginSlot[] {
-  return (slots ?? []).filter((v) => v.enabled && !v.bypassed && !v.missingOnSystem && !v.isInstrument);
+  return (slots ?? []).filter((v) => v.enabled && !v.bypassed && !v.missingOnSystem && !v.isInstrument && (v.dryWet ?? 100) > 0);
 }
 
 /**
@@ -384,9 +386,13 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const fs = opts.sampleRate || 48000;
   const totalFrames = Math.max(0, Math.floor(opts.totalFrames));
-  const buses = opts.buses ?? [];
-  const masterDsp = opts.masterDsp ?? [];
-  const masterVst = opts.masterVst ?? [];
+  const buses = (opts.buses ?? []).map(bus => bus.inserts ? {
+    ...bus,
+    dspChain: bus.inserts.flatMap(insert => insert.kind === 'dsp' ? [insert.dsp] : []),
+    vstInserts: bus.inserts.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []),
+  } : bus);
+  const masterDsp = opts.masterInserts?.flatMap(insert => insert.kind === 'dsp' ? [insert.dsp] : []) ?? opts.masterDsp ?? [];
+  const masterVst = opts.masterInserts?.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []) ?? opts.masterVst ?? [];
   const masterGain = opts.masterVolume ?? 1;
   const compensate = opts.compensateMasterLatency !== false;
   const anySolo = opts.tracks.some((t) => t.solo);
@@ -408,6 +414,8 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   if (!hasTrackVst && !hasBusVst && !hasMasterVst && !hasVsti) {
     return renderMixOffline({
       ...opts,
+      buses,
+      masterDsp,
       masterVst: [],
       onOutputBlock: opts.onOutputBlock
         ? (l, r, off) => {
@@ -765,27 +773,41 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     }
   }
 
-  // Evaluate each bus in topological order (Bus DSP -> Bus VST3 -> gain/pan -> PDC delay -> parent/master)
+  const processRack = async (
+    scope: string, left: Float32Array, right: Float32Array,
+    ordered: readonly ChannelInsertItem[] | undefined,
+    dsp: readonly SignalDspSlot[] = [], vst: readonly VstPluginSlot[] = [],
+  ) => {
+    const inserts = ordered ?? [
+      ...dsp.map(slot => ({ id: slot.id, kind: 'dsp' as const, dsp: slot })),
+      ...vst.map(slot => ({ id: slot.instanceId, kind: 'vst3' as const, vst: slot })),
+    ];
+    const rack = new SignalDspRack(fs);
+    for (const insert of inserts) {
+      opts.signal?.throwIfAborted();
+      if (insert.kind === 'dsp' && insert.dsp.enabled) {
+        for (let pos = 0; pos < renderFrames; pos += blockSize) {
+          const end = Math.min(pos + blockSize, renderFrames);
+          rack.processBlock(left.subarray(pos, end), right.subarray(pos, end), [insert.dsp]);
+        }
+      } else if (insert.kind === 'vst3' && opts.processVstChain && activeFxVstSlots([insert.vst]).length) {
+        const result = await opts.processVstChain(scope, [insert.vst], left, right, fs, opts.signal);
+        left = result.left;
+        right = result.right;
+      }
+    }
+    return { left, right };
+  };
+
+  // Evaluate each bus in topological order (ordered rack, gain/pan, PDC, parent).
   for (const nodeId of plan.order) {
     if (nodeId === 'master') continue;
     opts.signal?.throwIfAborted();
     const b = busMap.get(nodeId)!;
     if (b.muted) continue;
-    let bL = nodeBufL.get(nodeId)!;
-    let bR = nodeBufR.get(nodeId)!;
-    if (b.dspChain?.length) {
-      const rack = new SignalDspRack(fs);
-      for (let pos = 0; pos < renderFrames; pos += blockSize) {
-        const n = Math.min(blockSize, renderFrames - pos);
-        rack.processBlock(bL.subarray(pos, pos + n), bR.subarray(pos, pos + n), b.dspChain);
-      }
-    }
-    const busVst = activeFxVstSlots(b.vstInserts);
-    if (busVst.length > 0 && opts.processVstChain) {
-      const proc = await opts.processVstChain(`bus:${nodeId}`, busVst, bL, bR, fs, opts.signal);
-      bL = proc.left;
-      bR = proc.right;
-    }
+    const { left: bL, right: bR } = await processRack(
+      `bus:${nodeId}`, nodeBufL.get(nodeId)!, nodeBufR.get(nodeId)!, b.inserts, b.dspChain, b.vstInserts,
+    );
     const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
     const busGain = b.volume > 2 ? b.volume / 80 : b.volume;
     const gL = (busGain ?? 1) * pL;
@@ -801,22 +823,9 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     for (let i = 0; i < renderFrames; i++) { accL[i] += outTmpL[i]; accR[i] += outTmpR[i]; }
   }
 
-  // Master DSP -> Master VST3 -> Master Gain -> Latency trim + BS.1770 metering
-  let mL = nodeBufL.get('master')!;
-  let mR = nodeBufR.get('master')!;
-  if (masterDsp.length > 0) {
-    const masterRack = new SignalDspRack(fs);
-    for (let pos = 0; pos < renderFrames; pos += blockSize) {
-      const n = Math.min(blockSize, renderFrames - pos);
-      masterRack.processBlock(mL.subarray(pos, pos + n), mR.subarray(pos, pos + n), masterDsp);
-    }
-  }
-  const activeMasterVst = activeFxVstSlots(masterVst);
-  if (activeMasterVst.length > 0 && opts.processVstChain) {
-    const proc = await opts.processVstChain('master', activeMasterVst, mL, mR, fs, opts.signal);
-    mL = proc.left;
-    mR = proc.right;
-  }
+  const { left: mL, right: mR } = await processRack(
+    'master', nodeBufL.get('master')!, nodeBufR.get('master')!, opts.masterInserts, masterDsp, masterVst,
+  );
 
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);

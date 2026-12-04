@@ -276,3 +276,10 @@ export function getVst3Instance(instanceId: string) {
     `/api/vst3/instances/${encodeURIComponent(instanceId)}`
   );
 }
+
+
+export function getVst3RackState(instanceId: string) {
+  return jsonFetch<{ ok: boolean; stateBase64: string | null }>(
+    `/api/vst3/instances/${encodeURIComponent(instanceId)}/rack-state`
+  );
+}

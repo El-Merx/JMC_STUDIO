@@ -753,6 +753,17 @@ void Vst3UnifiedInstance::closeEditor() {
     });
 }
 
+uintptr_t Vst3UnifiedInstance::editorWindowHandle() {
+    uintptr_t handle = 0;
+#if defined(_WIN32)
+    uiThread_.invokeSync([&]() {
+        if (editorState_ && editorState_->hwnd && IsWindow(editorState_->hwnd))
+            handle = reinterpret_cast<uintptr_t>(editorState_->hwnd);
+    });
+#endif
+    return handle;
+}
+
 bool Vst3UnifiedInstance::openEditorOnUiThread(const std::string& windowTitle, std::string& errOut) {
     if (!controller_) {
         errOut = "El plugin no expone IEditController.";

@@ -960,7 +960,7 @@ export function MixerPanel(props: MixerPanelProps) {
     props.tracks[0];
   const isMasterTarget = targetScope === 'master';
   const targetBus = props.master.buses?.find(bus => targetScope === `bus:${bus.id}`);
-  const exportOnlyInserts = isMasterTarget || Boolean(targetBus);
+  const isGroupRack = isMasterTarget || Boolean(targetBus);
   const targetLabel = isMasterTarget ? 'Master' : targetBus?.name ?? channel?.name ?? 'Pista';
   const selectScope = props.onSelectScope;
 
@@ -985,7 +985,7 @@ export function MixerPanel(props: MixerPanelProps) {
       return await getVst3Instance(slot.instanceId);
     } catch (error) {
       if (!(error instanceof VstHostRequestError) || error.status !== 404) throw error;
-      const instanceId = await ensureVstSlotInstance(slot, 48000, null, false);
+      const instanceId = await ensureVstSlotInstance(slot, 48000, isGroupRack ? targetScope : null, false);
       return getVst3Instance(instanceId);
     }
   }
@@ -1350,7 +1350,7 @@ export function MixerPanel(props: MixerPanelProps) {
             return <option key={value} value={value}>{item.name}</option>;
           }))}
         </select></label>
-        {exportOnlyInserts && <small>VST3 en directo con motor nativo. Los procesadores JMC DSP de bus y Máster se aplican durante el render.</small>}
+        {isGroupRack && <small>VST3 y JMC DSP en directo con motor nativo.</small>}
       </div>}
 
       {/* U08: Interactive Bus Creator & Member Multi-Selector Modal */}
@@ -1748,8 +1748,7 @@ export function MixerPanel(props: MixerPanelProps) {
                 </header>
 
                 {props.rackOnly && <div className="canvas-insert-actions">
-                  {[-1, 1].map(delta => <button key={delta} type="button" disabled={props.locked || !targetInserts[index + delta] || (exportOnlyInserts && targetInserts[index + delta].kind !== item.kind)}
-                    title={exportOnlyInserts ? 'El render procesa DSP y VST3 en grupos separados' : undefined}
+                  {[-1, 1].map(delta => <button key={delta} type="button" disabled={props.locked || !targetInserts[index + delta]}
                     aria-label={delta < 0 ? `Mover ${title} a la izquierda` : `Mover ${title} a la derecha`} onClick={event => {
                       event.stopPropagation();
                       const next = [...targetInserts];

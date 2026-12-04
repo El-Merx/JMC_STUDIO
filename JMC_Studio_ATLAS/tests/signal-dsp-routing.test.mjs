@@ -78,6 +78,14 @@ test('HPF attenuates 60 Hz while passing 4 kHz; Limiter caps ceiling with 64-sam
   let pk = 0;
   for (let i = 100; i < hotL.length; i++) pk = Math.max(pk, Math.abs(hotL[i]));
   assert.ok(pk <= ceilLin + 1e-4, `limiter peak ${pk} <= ${ceilLin}`);
+  const parallelLimiter = createDefaultDspSlot('limiter');
+  parallelLimiter.dryWet = 50;
+  const impulseL = new Float32Array(128);
+  impulseL[0] = 0.25;
+  const impulseR = new Float32Array(impulseL);
+  rack.processBlock(impulseL, impulseR, [parallelLimiter]);
+  assert.equal(firstAbove(impulseL, 0.01), 64, 'limiter dry and wet signals share the look-ahead delay');
+  assert.equal(impulseL[64], 0.25);
 });
 
 test('BS.1770-4 LUFS, 4x True Peak, Phase Correlation and FFT Spectrum are accurate', () => {

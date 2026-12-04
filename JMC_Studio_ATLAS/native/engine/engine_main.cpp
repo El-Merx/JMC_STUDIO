@@ -15,6 +15,7 @@
 #include "win_audio_driver.h"
 #include "../vst3/common/json_min.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -596,18 +597,23 @@ int main(int argc, char** argv) {
         } else if (cmd == "configure_bus_vst_rack") {
             std::vector<BusVstInsertSpec> specs;
             const auto* inserts = jFind(msg, "inserts");
-            if (!inserts || !inserts->isArray() || inserts->arrVal.size() > 8) {
-                ack(false, "\"error\":\"Rack VST3 inválido o superior a ocho insertos.\"");
+            if (!inserts || !inserts->isArray()) {
+                ack(false, "\"error\":\"Rack de insertos inválido.\"");
                 continue;
             }
             for (const auto& insert : inserts->arrVal) {
                 BusVstInsertSpec spec{
                     jStr(insert, "id"), jStr(insert, "path"),
                     static_cast<int>(jNum(insert, "classIndex", 0)), jBool(insert, "bypassed"),
-                    jStr(insert, "stateBase64"), {},
+                    jStr(insert, "stateBase64"), {}, jStr(insert, "dspType"), {},
+                    std::clamp(jNum(insert, "wet", 1.0), 0.0, 1.0),
                 };
                 if (const auto* params = jFind(insert, "params"); params && params->isObject()) {
                     for (const auto& param : params->objVal) {
+                        if (!spec.dspType.empty()) {
+                            if (param.second.isNumber()) spec.dspParams.emplace_back(param.first, param.second.numVal);
+                            continue;
+                        }
                         if (!param.second.isNumber() || param.first.empty() ||
                             param.first.find_first_not_of("0123456789") != std::string::npos ||
                             param.first.size() > 10) continue;
@@ -652,6 +658,24 @@ int main(int argc, char** argv) {
             int slot = static_cast<int>(jNum(msg, "slot", 0));
             bool bypassed = jBool(msg, "bypassed", false);
             ack(graph.setInsertBypass(tid, slot, bypassed));
+        } else if (cmd == "open_rack_editor" || cmd == "close_rack_editor" || cmd == "capture_rack_state") {
+            auto* insert = graph.findBusRackInsert(jStr(msg, "busId"), jStr(msg, "instanceId"));
+            if (!insert) {
+                ack(false, "\"code\":\"rack_insert_missing\",\"error\":\"El inserto no existe en el grafo nativo.\"");
+            } else if (cmd == "open_rack_editor") {
+                std::string err;
+                const bool ok = insert->plugin->openEditor(jStr(msg, "title", "ATLAS VST3"), err);
+                ack(ok, ok ? ("\"hwnd\":\"" + std::to_string(insert->plugin->editorWindowHandle()) + "\"")
+                           : ("\"error\":\"" + jsonEsc(err) + "\""));
+            } else if (cmd == "close_rack_editor") {
+                insert->plugin->closeEditor();
+                ack(true);
+            } else {
+                std::string b64, err;
+                const bool ok = insert->plugin->captureStateBase64(b64, err);
+                ack(ok, ok ? ("\"stateBase64\":\"" + jsonEsc(b64) + "\"")
+                           : ("\"error\":\"" + jsonEsc(err) + "\""));
+            }
         } else if (cmd == "open_editor") {
             int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
             bool isInst = jBool(msg, "isInstrument", false);

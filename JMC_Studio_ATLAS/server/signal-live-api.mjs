@@ -27,11 +27,12 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstIn
 
   function validatedRack(inserts) {
     if (inserts === undefined) return undefined;
-    if (!Array.isArray(inserts) || inserts.length > 8) {
+    if (!Array.isArray(inserts) || inserts.filter(slot => !slot?.dspType).length > 8) {
       throw Object.assign(new Error('El Rack nativo admite hasta ocho efectos VST3 por destino.'), { statusCode: 400 });
     }
     const roots = inserts.length ? allowedVstRoots() : [];
     for (const slot of inserts) {
+      if (slot && typeof slot.dspType === 'string' && !slot.path) continue;
       if (!slot || typeof slot.path !== 'string' || !isAuthorizedVstPath(slot.path, roots) ||
           (process.env.JMC_ALLOW_FAULT_PLUGIN !== '1' && isQaFaultPlugin(slot.path))) {
         throw Object.assign(new Error('Ruta de efecto VST3 no autorizada.'), { statusCode: 403 });

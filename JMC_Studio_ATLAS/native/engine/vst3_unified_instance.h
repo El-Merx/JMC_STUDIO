@@ -142,6 +142,7 @@ public:
     // Editor window lifecycle on the SAME instance (Win32 HWND via IPlugView on Vst3UiThread)
     bool openEditor(const std::string& windowTitle, std::string& errOut);
     void closeEditor();
+    uintptr_t editorWindowHandle();
     bool isEditorOpen() const noexcept { return editorOpen_.load(std::memory_order_acquire); }
 
     // Called periodically on Vst3UiThread to apply RT outputParameterChanges to IEditController
