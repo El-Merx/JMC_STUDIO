@@ -4,6 +4,7 @@ import { memo, useMemo, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Circle,
+  CircleDot,
   Download,
   FlipHorizontal2,
   Maximize2,
@@ -173,8 +174,6 @@ function VideoTileInner({
           : 'ring-1 ring-[#2B303B] hover:ring-[#464E60]'
       }`}
     >
-      {onSelectTake && <button type="button" className="canvas-select-take" aria-pressed={!!isVisualSelected}
-        aria-label={`Seleccionar ${track.name}`} onClick={() => onSelectTake(track.id)}>Seleccionar</button>}
       {onInspectImage&&<button type="button" className="editor-pick-take" aria-label={`Editar imagen de ${track.name}`} aria-pressed={!!isVisualSelected} title={`Editar imagen de ${track.name}`} onClick={()=>onInspectImage(track.id)}><span>Editar imagen</span></button>}
       {/* Pulsing crimson outer glow frame while actively recording this tile */}
       {isTileRecording && (
@@ -287,6 +286,10 @@ function VideoTileInner({
       <div className="editor-preview-chrome absolute top-0 inset-x-0 z-20 flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-2 bg-gradient-to-b from-black/88 via-black/55 to-transparent">
         {/* Left: Track Number + Editable Name */}
         <div className="flex items-center gap-1.5 min-w-0">
+          {onSelectTake && <button type="button" className="canvas-select-take" aria-pressed={!!isVisualSelected}
+            aria-label={`Seleccionar ${track.name}`} title={`Seleccionar ${track.name}`} onClick={() => onSelectTake(track.id)}>
+            <CircleDot size={13} aria-hidden="true"/>
+          </button>}
           <span
             className="font-mono-tabular text-[11px] font-bold shrink-0"
             style={{ color: track.accentColor }}

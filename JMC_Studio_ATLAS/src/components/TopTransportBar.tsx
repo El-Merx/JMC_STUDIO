@@ -80,7 +80,7 @@ const WORKSPACE_NAV: { id: WorkspaceId; label: string; shortLabel: string; locke
   { id: 'home', label: 'Inicio', shortLabel: 'Inicio', lockedDuringRec: true },
   { id: 'record', label: 'Lienzo', shortLabel: 'Lienzo', lockedDuringRec: false },
   { id: 'mix', label: 'Mezcla', shortLabel: 'Mezcla', lockedDuringRec: false },
-  { id: 'edit', label: 'Edición', shortLabel: 'Estudio', lockedDuringRec: false },
+  { id: 'edit', label: 'Edición', shortLabel: 'Edición', lockedDuringRec: false },
   { id: 'rack', label: 'Rack DSP', shortLabel: 'Rack DSP', lockedDuringRec: false },
   { id: 'piano', label: 'Piano Roll', shortLabel: 'Piano Roll', lockedDuringRec: false },
   { id: 'smart', label: 'Smart Session', shortLabel: 'Smart', lockedDuringRec: true },

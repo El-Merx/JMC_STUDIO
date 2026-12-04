@@ -120,6 +120,10 @@ try {
   await wait('Boolean(document.querySelector(".jmc-editor-workspace")) && document.querySelector(".jmc-stage").hidden', 'Audio-only edit');
   await edit('A/V');
   await wait('!document.querySelector(".jmc-stage").hidden && Boolean(document.querySelector(".jmc-editor-workspace"))', 'Linked A/V edit');
+  assert.equal(await evaluate(`document.querySelector('.jmc-stage').getBoundingClientRect().bottom <= document.querySelector('.jmc-editor-workspace').getBoundingClientRect().top + 2`), true);
+  const monitorHeight = await evaluate(`document.querySelector('.jmc-stage').getBoundingClientRect().height`);
+  await evaluate(`document.querySelector('[aria-label="Ajustar vista previa"]').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowDown', bubbles:true}))`);
+  await wait(`document.querySelector('.jmc-stage').getBoundingClientRect().height > ${monitorHeight}`, 'Keyboard did not resize the A/V monitor');
   await edit('Video');
   await wait('!document.querySelector(".jmc-stage").hidden && !document.querySelector(".jmc-editor-workspace")', 'Video-only edit');
   assert.equal(await evaluate('window.__canvasStage === document.querySelector(`[data-testid="multitrack-stage"]`)'), true);

@@ -18,12 +18,12 @@
 .canvas-v5 .canvas-header .flagship-topbar {
   height: 100% !important; min-height: 0; max-height: none; flex-wrap: nowrap; display: flex; align-items: center; gap: 14px; padding: 0 12px;
 }
-.canvas-v5 .flagship-brand { gap: 8px; flex: none; }
+.canvas-v5 .canvas-header .flagship-brand { order: 0; gap: 8px; flex: none; }
 .canvas-v5 .flagship-brand-text, .canvas-project { display: flex; flex-direction: column; min-width: 0; }
 .canvas-brand-version, .canvas-project small { font-size: 9px; color: var(--muted); }
 .canvas-project strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.canvas-project { border-left: 1px solid var(--border); padding-left: 12px; flex: 1; }
-.canvas-v5 .flagship-topbar-right { margin-left: auto; flex: none; }
+.canvas-project { order: 1; border-left: 1px solid var(--border); padding-left: 12px; flex: 1; }
+.canvas-v5 .canvas-header .flagship-topbar-right { order: 2; margin-left: auto; flex: none; }
 .canvas-v5 .canvas-rail {
   grid-column: 1; grid-row: 2; overflow-y: auto; overflow-x: hidden;
   background: #191c1f; border-right: 1px solid #343a40;
@@ -52,8 +52,11 @@
 .canvas-v5 .studio-stage-bg { background: #141719; }
 .canvas-v5 .jmc-stage-frame { min-height: 100px; }
 .canvas-v5 .jmc-stage[hidden], .canvas-v5 [hidden].jmc-editor-workspace { display: none !important; }
-.canvas-v5[data-workspace=record] .jmc-stage { min-height: 0 !important; flex: 1 1 0 !important; }
-.canvas-v5[data-workspace=edit][data-editor-mode=sync] .jmc-stage { min-height: 160px; flex: 0 0 42% !important; }
+.canvas-v5[data-workspace=record] .jmc-stage { min-height: 0 !important; flex: 1 1 0 !important; grid-template-columns: minmax(0, 1fr) !important; }
+.canvas-v5[data-workspace=edit] .jmc-workarea { display: flex !important; flex-direction: column; }
+.canvas-v5[data-workspace=edit] .jmc-editor-workspace { flex: 1 1 0 !important; min-height: 150px; min-width: 0; }
+.canvas-v5[data-workspace=edit][data-editor-mode=sync] .jmc-stage { min-height: 140px; flex: 0 0 clamp(140px, var(--u1-preview, 42%), 58%) !important; }
+.canvas-v5[data-workspace=edit][data-editor-mode=video] .jmc-stage { min-height: 140px; flex: 1 1 0 !important; }
 .canvas-mixer-dock {
   flex: none; height: clamp(155px, 34vh, 300px); min-height: 145px; max-height: 52vh;
   overflow: auto; resize: vertical; border-top: 1px solid #343a40;
@@ -87,10 +90,11 @@
 .canvas-v5 .canvas-inspector::before { content: none !important; }
 .canvas-inspector .jmc-camera-tools { display: flex; flex-wrap: wrap; gap: 5px; }
 .canvas-select-take {
-  position: absolute; z-index: 12; right: 6px; top: 6px;
+  display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none;
   border: 1px solid #535b63; border-radius: 5px; background: #191c1fe8;
-  padding: 3px 6px; color: var(--text); font-size: 10px;
+  color: var(--text);
 }
+.canvas-select-take[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .canvas-linked-region { padding-top: 13px; }
 .canvas-linked-video {
   position: absolute; inset: 0 0 auto; height: 13px; background: #344356;

@@ -3971,7 +3971,7 @@ export default function App() {
                   track={track}
                   index={idx}
                   isArmed={track.id === armedTrackId}
-                  isVisualSelected={workspace==='edit'&&track.id===visualTrack?.id}
+                  isVisualSelected={track.id===(workspace==='edit'&&editMode==='video' ? visualTrack?.id : selectedTrackId)}
                   onInspectImage={workspace==='edit'&&editMode==='video'&&!fullPreview&&track.videoUrl?selectImageTake:undefined}
                   onSelectTake={workspace==='record' || workspace==='edit'&&editMode==='sync' ? id => {
                     setSelectedTrackId(id);
@@ -4005,8 +4005,7 @@ export default function App() {
         </div>
         {fullPreview&&<div className="editor-fullscreen-controls" onPointerEnter={()=>{window.clearTimeout(previewTimer.current);setPreviewControls(true);}} onPointerLeave={revealPreviewControls}><button type="button" aria-label={status==='playing'?'Pausar':'Reproducir'} onClick={()=>void handlePlayPause()} disabled={!hasAnyTakes}>{status==='playing'?<Pause size={18}/>:<Play size={18}/>}</button><span>{formatTimecode(currentTimeSec)} / {formatTimecode(totalDurationSec)}</span><input aria-label="Posición de reproducción" type="range" min={0} max={Math.max(0,totalDurationSec)} step={.01} value={Math.min(currentTimeSec,totalDurationSec)} onChange={e=>handleSeek(+e.target.value)} disabled={!hasAnyTakes}/><button type="button" onClick={()=>void toggleFullPreview()}><Minimize size={16}/> Salir (Esc)</button></div>}
       </main>
-
-
+      {workspace==='edit'&&editMode==='sync'&&!fullPreview&&<PanelGrip kind="preview"/>}
 
       {workspace==='edit' && editMode!=='video' && <div className="jmc-editor-workspace"><TrackTimeline clipInspector={clipInspectorHost} selectedTrackId={selectedTrackId} syncMode={editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onOpenRack={()=>switchWorkspace('rack')} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={setSelectedTrackId}
