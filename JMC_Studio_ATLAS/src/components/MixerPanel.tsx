@@ -44,8 +44,8 @@ interface MixerPanelProps {
   rackOnly?: boolean;
   inspectorOpen?: boolean;
   onCloseInspector?: () => void;
-  selectedTrackId?: number;
-  onSelectTrack?: (trackId: number) => void;
+  targetScope: string;
+  onSelectScope: (scope: string) => void;
   locked?: boolean;
   tracks: TrackState[];
   armedTrackId: number;
@@ -934,7 +934,6 @@ export function MixerPanel(props: MixerPanelProps) {
   });
   const [rackOpen, setRackOpen] = useState<boolean>(false);
   const { catalog, setCatalog } = usePluginCatalog();
-  const [targetScope, setTargetScope] = useState<string>(`track:${props.selectedTrackId ?? props.armedTrackId}`);
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
   const [selectedInsert, setSelectedInsert] = useState<{ scopeKey: string; id: string } | null>(null);
   const [vstLiveInfo, setVstLiveInfo] = useState<HostedVstInstance | null>(null);
@@ -946,6 +945,12 @@ export function MixerPanel(props: MixerPanelProps) {
     try { localStorage.setItem('jmc.atlas.consoleDensity.v350', density); } catch {}
   }, [density]);
 
+  const requestedScope = props.targetScope;
+  const targetScope = requestedScope === 'master' ||
+    props.tracks.some(track => `track:${track.id}` === requestedScope) ||
+    props.master.buses?.some(bus => `bus:${bus.id}` === requestedScope)
+    ? requestedScope
+    : `track:${props.armedTrackId}`;
   const targetTrackId = targetScope.startsWith('track:') ? Number(targetScope.slice(6)) : null;
   const channel =
     (targetTrackId != null ? props.tracks.find((t) => t.id === targetTrackId) : undefined) ??
@@ -955,10 +960,7 @@ export function MixerPanel(props: MixerPanelProps) {
   const targetBus = props.master.buses?.find(bus => targetScope === `bus:${bus.id}`);
   const exportOnlyInserts = isMasterTarget || Boolean(targetBus);
   const targetLabel = isMasterTarget ? 'Master' : targetBus?.name ?? channel?.name ?? 'Pista';
-  function selectScope(scope: string) {
-    setTargetScope(scope);
-    if (scope.startsWith('track:')) props.onSelectTrack?.(Number(scope.slice(6)));
-  }
+  const selectScope = props.onSelectScope;
 
   useEffect(() => {
     void fetch('/api/live/midi/ports', { headers: { 'x-jmc-studio': '1' } })
@@ -1074,7 +1076,7 @@ export function MixerPanel(props: MixerPanelProps) {
   }
 
   function handleFocusBrowser(scopeKey: string, slotLabel?: string) {
-    setTargetScope(scopeKey);
+    selectScope(scopeKey);
     setTargetSlotLabel(slotLabel || 'Inserto');
     if (!props.browserOpen && typeof props.onToggleBrowser === 'function') {
       props.onToggleBrowser();
@@ -1323,7 +1325,7 @@ export function MixerPanel(props: MixerPanelProps) {
           <option value="">Selecciona un efecto</option>
           {Object.entries(SIGNAL_DSP_CATALOG).map(([id, effect]) => <option key={id} value={id}>{effect.label}</option>)}
         </select></label>
-        <label>Añadir VST3 <select disabled={props.locked} value="" onChange={event => {
+        <label>Añadir VST3 <select data-testid="canvas-add-vst3" disabled={props.locked} value="" onChange={event => {
           if (!event.target.value) return;
           const [pluginPath, index] = JSON.parse(event.target.value) as [string, number];
           void handleBrowserInsertVst(pluginPath, index);

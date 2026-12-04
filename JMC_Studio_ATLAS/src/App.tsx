@@ -295,7 +295,16 @@ export default function App() {
     setSelectedTrackId(id);
     switchWorkspace('piano');
   };
-  const [selectedTrackId, setSelectedTrackId] = useState<number>(0);
+  const [selectedTrackId, setTrackSelection] = useState<number>(0);
+  const [rackScope, setRackScope] = useState('track:0');
+  const setSelectedTrackId = useCallback((id: number) => {
+    setTrackSelection(id);
+    setRackScope(`track:${id}`);
+  }, []);
+  const selectRackScope = (scope: string) => {
+    if (scope.startsWith('track:')) setSelectedTrackId(Number(scope.slice(6)));
+    else setRackScope(scope);
+  };
   const [workspaceLayouts, setWorkspaceLayouts] = useState<WorkspaceLayoutMap>(() => loadWorkspaceLayouts());
   const [viewportWidth, setViewportWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1440));
   const [atlasDockTab, setAtlasDockTab] = useState<BottomDockTab>('trace');
@@ -3998,7 +4007,7 @@ export default function App() {
 
 
 
-      {workspace==='edit' && editMode!=='video' && <div className="jmc-editor-workspace"><TrackTimeline clipInspector={clipInspectorHost} selectedTrackId={selectedTrackId} syncMode={editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onAssignVstToTrack={(tid,p,idx,name,isInst)=>void handleAssignVstToTrack(tid,p,idx,name,isInst)} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
+      {workspace==='edit' && editMode!=='video' && <div className="jmc-editor-workspace"><TrackTimeline clipInspector={clipInspectorHost} selectedTrackId={selectedTrackId} syncMode={editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onOpenRack={()=>switchWorkspace('rack')} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={setSelectedTrackId}
         clipLocked={status!=='stopped'&&status!=='paused'} onClips={(id,regions)=>{if(statusRef.current!=='stopped'&&statusRef.current!=='paused')return false;const t=tracks.find(t=>t.id===id);if(!t?.audioBuffer)return false;try{const next=regions===undefined?undefined:clipRegions(originalClipAudio(t.audioBuffer).duration,regions);renderClipAudio(t.audioBuffer,next);setTracks(prev=>prev.map(p=>p.id===id?{...p,clipRegions:next}:p));const el=videoElementsRef.current.get(id);if(el&&t.videoUrl){const p=visualPlan(playbackBaseOffsetRef.current,{...t,clipRegions:next});try{el.currentTime=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);}catch{}}return true;}catch(e){setBannerNotice(e instanceof Error?e.message:'No se pudo aplicar el clip.');return false;}}} onOffset={(id,ms)=>handleUpdateTrackMix(id,{syncOffsetMs:ms})} onUpdateMix={handleUpdateTrackMix} onAlign={async id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=activeTracksRef.current.find(x=>x.id===id);if(!t?.blob||!t.audioBuffer||t.audioOnly)return;const encoded=await studioAudioEngine.decodeAudioBlob(t.blob);const m=encoded?plausibleAvMatch(matchRecordedAudio(originalClipAudio(t.audioBuffer),encoded),t.trimStartSec||0):null;if(!m){setBannerNotice('No hay coincidencia clara o el desplazamiento difiere demasiado de la estimación. Conservé el ajuste anterior.');return;}if(!['stopped','paused'].includes(statusRef.current))return;setTracks(prev=>prev.map(x=>x.id===id&&x.blob===t.blob?{...x,trimStartSec:m.offsetSec,mix:{...x.mix,videoAdvanceMs:0}}:x));const el=videoElementsRef.current.get(id);if(el){const plan=visualPlan(playbackBaseOffsetRef.current,{...t,trimStartSec:m.offsetSec,mix:{...t.mix,videoAdvanceMs:0}});try{el.currentTime=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));}catch{}}setBannerNotice(`Imagen recalibrada: ${Math.round(m.offsetSec*1000)} ms. Comprueba la sincronía.`);}} mixDisabled={status==='exporting'} markers={markers} onMarkers={setMarkers} loopRange={loopRange} onLoop={setLoopRange}/></div>}
 
@@ -4009,8 +4018,8 @@ export default function App() {
           rackOnly={workspace==='rack'}
           inspectorOpen={workspace==='mix' && activePanels.inspector}
           onCloseInspector={() => toggleWorkspacePanel('inspector')}
-          selectedTrackId={selectedTrackId}
-          onSelectTrack={setSelectedTrackId}
+          targetScope={rackScope}
+          onSelectScope={selectRackScope}
           locked={status==='exporting'||status==='recording'||status==='counting_in'}
           tracks={activeTracks}
           armedTrackId={armedTrackId}
