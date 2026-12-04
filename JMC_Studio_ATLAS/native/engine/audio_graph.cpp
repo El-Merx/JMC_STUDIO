@@ -4,6 +4,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#if defined(__linux__)
+#include <time.h>
+#endif
 #include <filesystem>
 #include <unordered_set>
 
@@ -12,6 +16,10 @@ namespace jmc::engine {
 static constexpr double kPi = 3.14159265358979323846;
 
 AudioGraphEngine::AudioGraphEngine(Vst3UiThread& uiThread) : uiThread_(uiThread) {
+#if defined(__linux__)
+    const char* profile = std::getenv("JMC_PROFILE_CALLBACK_CPU");
+    profileCallbackCpu_ = profile && std::strcmp(profile, "1") == 0;
+#endif
     configureAudioFormat(48000.0, 512);
 }
 
@@ -1653,6 +1661,10 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
                                             float* const* hwOutputs,
                                             int32_t numHwOutputs,
                                             int32_t numFrames) noexcept {
+#if defined(__linux__)
+    timespec cpuStart{};
+    const bool measuringCpu = profileCallbackCpu_ && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuStart) == 0;
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t n = std::min<int32_t>(numFrames, maxBlockSize_.load(std::memory_order_relaxed));
 
@@ -1709,6 +1721,17 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
     const double periodMs = (static_cast<double>(n) / std::max(8000.0, sr)) * 1000.0;
     if (elapsedMs > periodMs) {
         xruns_.fetch_add(1, std::memory_order_relaxed);
+#if defined(__linux__)
+        timespec cpuEnd{};
+        if (measuringCpu && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuEnd) == 0) {
+            const double cpuMs = (cpuEnd.tv_sec - cpuStart.tv_sec) * 1000.0 +
+                                 (cpuEnd.tv_nsec - cpuStart.tv_nsec) / 1e6;
+            profiledXruns_.fetch_add(1, std::memory_order_relaxed);
+            if (cpuMs > periodMs) cpuDeadlineMisses_.fetch_add(1, std::memory_order_relaxed);
+            lastXrunWallMs_.store(elapsedMs, std::memory_order_relaxed);
+            lastXrunCpuMs_.store(cpuMs, std::memory_order_relaxed);
+        }
+#endif
     }
     rtCallbackActive_.store(false, std::memory_order_release);
 }
@@ -1848,6 +1871,10 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
     snap.callbacksSkipped = callbacksSkipped_.load(std::memory_order_relaxed);
     snap.truncatedFrames = truncatedFrames_.load(std::memory_order_relaxed);
     snap.xruns = xruns_.load(std::memory_order_relaxed);
+    snap.profiledXruns = profiledXruns_.load(std::memory_order_relaxed);
+    snap.cpuDeadlineMisses = cpuDeadlineMisses_.load(std::memory_order_relaxed);
+    snap.lastXrunWallMs = lastXrunWallMs_.load(std::memory_order_relaxed);
+    snap.lastXrunCpuMs = lastXrunCpuMs_.load(std::memory_order_relaxed);
     snap.lastBlockMs = lastBlockMs_.load(std::memory_order_relaxed);
 
     const size_t total = static_cast<size_t>(std::min<uint64_t>(snap.callbacksProcessed, kTimingRingSize));

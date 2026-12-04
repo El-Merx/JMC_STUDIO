@@ -260,6 +260,12 @@ test(`T-04: Realtime Stress (${T04_DURATION_SEC}s soak: 8 rec channels + 2 VSTi 
       sampleRate: 48000,
       blockSize: 128,
       xruns: st.xruns,
+      ...(process.env.JMC_PROFILE_CALLBACK_CPU === '1' ? {
+        profiledXruns: st.profiledXruns,
+        cpuDeadlineMisses: st.cpuDeadlineMisses,
+        lastXrunWallMs: st.lastXrunWallMs,
+        lastXrunCpuMs: st.lastXrunCpuMs,
+      } : {}),
       overruns: st.overruns,
       p99BlockMs: st.p99BlockMs,
       recordFrames: stopRec.files.map(file => file.framesWritten),

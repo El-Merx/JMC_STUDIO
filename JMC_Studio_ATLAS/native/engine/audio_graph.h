@@ -191,6 +191,10 @@ struct EngineTelemetrySnapshot {
     uint64_t callbacksSkipped = 0;
     uint64_t truncatedFrames = 0;
     uint64_t xruns = 0;
+    uint64_t profiledXruns = 0;
+    uint64_t cpuDeadlineMisses = 0;
+    double lastXrunWallMs = 0.0;
+    double lastXrunCpuMs = 0.0;
     uint64_t ringOverruns = 0;
     double lastBlockMs = 0.0;
     double p99BlockMs = 0.0;
@@ -480,6 +484,11 @@ private:
     std::atomic<uint64_t> callbacksSkipped_{0};
     std::atomic<uint64_t> truncatedFrames_{0};
     std::atomic<uint64_t> xruns_{0};
+    bool profileCallbackCpu_ = false;
+    std::atomic<uint64_t> profiledXruns_{0};
+    std::atomic<uint64_t> cpuDeadlineMisses_{0};
+    std::atomic<double> lastXrunWallMs_{0.0};
+    std::atomic<double> lastXrunCpuMs_{0.0};
     std::atomic<double> lastBlockMs_{0.0};
     static constexpr size_t kTimingRingSize = 512;
     static_assert(std::atomic<double>::is_always_lock_free, "RT timing requires lock-free atomic stores");

@@ -104,6 +104,10 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
        << ",\"callbacksSkipped\":" << s.callbacksSkipped
        << ",\"truncatedFrames\":" << s.truncatedFrames
        << ",\"xruns\":" << (s.xruns + drv.deviceXruns)
+       << ",\"profiledXruns\":" << s.profiledXruns
+       << ",\"cpuDeadlineMisses\":" << s.cpuDeadlineMisses
+       << ",\"lastXrunWallMs\":" << s.lastXrunWallMs
+       << ",\"lastXrunCpuMs\":" << s.lastXrunCpuMs
        << ",\"overruns\":" << s.ringOverruns
        << ",\"lastBlockMs\":" << s.lastBlockMs
        << ",\"p99BlockMs\":" << s.p99BlockMs
