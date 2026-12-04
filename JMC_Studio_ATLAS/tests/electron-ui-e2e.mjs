@@ -669,6 +669,8 @@ try {
   // Select Track 1 before inserting FX. Canvas preserves the earlier MIDI selection.
   await cdp.eval(`document.querySelector('[data-testid="mixer-strip-0"]')?.click(); true;`);
   await waitUntil(cdp, `document.querySelector('[data-testid="mixer-strip-0"]')?.dataset.selected === 'true'`, 'Track 1 selected for test FX');
+  const initialInsertCount = await cdp.eval(`Number(document.querySelector('[data-testid="mixer-strip-0"] .jmc-channel-inserts')?.textContent.match(/Insertos \\((\\d+)\\)/)?.[1] ?? -1)`);
+  if (initialInsertCount < 0) throw new Error('Initial insert count missing');
   await cdp.eval(`(() => {
     const dock = document.querySelector('aside[aria-label="JMC Browser Universal"]');
     const fxRow = [...dock.querySelectorAll('[data-testid]')].find(el => (el.getAttribute('data-testid') || '').includes('ChannelFX'));
@@ -697,7 +699,7 @@ try {
   })()`);
   await waitUntil(
     cdp,
-    `document.querySelector('.jmc-channel-inserts')?.textContent?.includes('Insertos (2)')`,
+    `document.querySelector('[data-testid="mixer-strip-0"] .jmc-channel-inserts')?.textContent?.includes('Insertos (${initialInsertCount+2})')`,
     'Both VST3 and DSP inserts mounted in exact order on Track 1'
   );
   const inspectorAfterDsp = await cdp.eval(`Boolean(document.querySelector('.atlas-mix-inspector'))`);
@@ -706,6 +708,15 @@ try {
   // Verify explicit Inspector toggle works on demand, horizontal DSP rack opens with both inserts, and closes cleanly
   await cdp.eval(`document.querySelector('[data-testid="toggle-dsp-rack"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-dsp-rack"]'))`, 'Ableton-style horizontal DSP rack opens on explicit user click');
+  // Engineering branch preloads seven native FX; verify the actual parameter controls.
+  if (initialInsertCount >= 7) {
+    const eq = '[data-testid="signal-dsp-rack"] [aria-label="midQ · Parametric EQ"]';
+    await waitUntil(cdp,`document.querySelector(${JSON.stringify(eq)})?.getAttribute('aria-valuemax')==='8'`,'Catalog-backed EQ Q knob');
+    await cdp.eval(`document.querySelector(${JSON.stringify(eq)}).dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true,cancelable:true}))`);
+    await waitUntil(cdp,`document.querySelector(${JSON.stringify(eq)})?.getAttribute('aria-valuenow')==='8'`,'EQ knob reaches catalog maximum');
+    await cdp.eval(`document.querySelector(${JSON.stringify(eq)}).closest('.canvas-dsp-editor').querySelector('button').click()`);
+    await waitUntil(cdp,`document.querySelector(${JSON.stringify(eq)})?.getAttribute('aria-valuenow')==='1.2'`,'EQ knob default reset');
+  }
   fs.writeFileSync(path.join(evidenceDir, 'e2e-352-mix-rack-browser.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await cdp.eval(`document.querySelector('[data-testid="toggle-dsp-rack"]')?.click(); true;`);
   await waitUntil(cdp, `!document.querySelector('[data-testid="signal-dsp-rack"]')`, 'Horizontal DSP rack closes cleanly');

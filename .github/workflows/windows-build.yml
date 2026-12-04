@@ -191,7 +191,7 @@ jobs:
           node --import tsx experiments/benchmark.mjs ../ci-evidence/benchmark-smoke --smoke 2>&1 | Tee-Object -FilePath ../ci-evidence/benchmark-smoke.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Canvas V5 Electron integration from source
-        if: (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5'
+        if: (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.3-performance-audio-fidelity'
         shell: pwsh
         run: |
           $appDir = Join-Path $env:GITHUB_WORKSPACE 'JMC_Studio_ATLAS\desktop'

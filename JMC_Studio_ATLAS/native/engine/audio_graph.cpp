@@ -1394,31 +1394,6 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 t->invalidInputError.store(inputInvalid, std::memory_order_relaxed);
             }
 
-            // Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
-            if (isPlaying && t->trackId != excludedPlaybackTrack && !t->audioClips.empty()) {
-                uint64_t readThisBlock = 0;
-                for (const auto& clip : t->audioClips) {
-                    const int64_t bufLen = static_cast<int64_t>(clip.left.size());
-                    const int64_t avail = std::max<int64_t>(0, bufLen - clip.trimStartSample);
-                    const int64_t clipLen = (clip.lengthSamples > 0) ? std::min(clip.lengthSamples, avail) : avail;
-                    const int64_t clipEnd = clip.startSample + clipLen;
-                    if (clipLen <= 0 || clipEnd <= blockStart || clip.startSample >= blockEnd) continue;
-                    const int64_t overlapStart = std::max(blockStart, clip.startSample);
-                    const int64_t overlapEnd = std::min(blockEnd, clipEnd);
-                    const float cg = clip.gain;
-                    for (int64_t s = overlapStart; s < overlapEnd; ++s) {
-                        const size_t dstIdx = static_cast<size_t>(s - blockStart);
-                        const size_t srcIdx = static_cast<size_t>((s - clip.startSample) + clip.trimStartSample);
-                        chL[dstIdx] += clip.left[srcIdx] * cg;
-                        chR[dstIdx] += clip.right[srcIdx] * cg;
-                    }
-                    readThisBlock += static_cast<uint64_t>(overlapEnd - overlapStart);
-                }
-                if (!isOffline && readThisBlock > 0) {
-                    t->clipSamplesRead.fetch_add(readThisBlock, std::memory_order_relaxed);
-                }
-            }
-
             // Forward MIDI events to Audio FX inserts that accept MIDI input (e.g. Neural DSP MANTRA)
             // without converting the audio track into an instrument track.
             {
@@ -1475,6 +1450,34 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                         vstiRecordR_[i] += chR[i];
                     }
                 }
+            }
+        }
+
+        // Recorded PCM belongs to the track independently of its input/source kind.
+        // Sum after the VSTi capture tap, so a digital instrument take remains DRY and
+        // never captures an older backing clip. Both sources then share the same FX.
+        // Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
+        if (isPlaying && t->trackId != excludedPlaybackTrack && !t->audioClips.empty()) {
+            uint64_t readThisBlock = 0;
+            for (const auto& clip : t->audioClips) {
+                const int64_t bufLen = static_cast<int64_t>(clip.left.size());
+                const int64_t avail = std::max<int64_t>(0, bufLen - clip.trimStartSample);
+                const int64_t clipLen = (clip.lengthSamples > 0) ? std::min(clip.lengthSamples, avail) : avail;
+                const int64_t clipEnd = clip.startSample + clipLen;
+                if (clipLen <= 0 || clipEnd <= blockStart || clip.startSample >= blockEnd) continue;
+                const int64_t overlapStart = std::max(blockStart, clip.startSample);
+                const int64_t overlapEnd = std::min(blockEnd, clipEnd);
+                const float cg = clip.gain;
+                for (int64_t s = overlapStart; s < overlapEnd; ++s) {
+                    const size_t dstIdx = static_cast<size_t>(s - blockStart);
+                    const size_t srcIdx = static_cast<size_t>((s - clip.startSample) + clip.trimStartSample);
+                    chL[dstIdx] += clip.left[srcIdx] * cg;
+                    chR[dstIdx] += clip.right[srcIdx] * cg;
+                }
+                readThisBlock += static_cast<uint64_t>(overlapEnd - overlapStart);
+            }
+            if (!isOffline && readThisBlock > 0) {
+                t->clipSamplesRead.fetch_add(readThisBlock, std::memory_order_relaxed);
             }
         }
 

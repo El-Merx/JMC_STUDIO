@@ -615,3 +615,29 @@ test('Low latency bypasses a delayed insert only on live input and keeps it in t
     await fsp.rm(directory, { recursive: true, force: true });
   }
 });
+
+test('Native hybrid track: recorded PCM and real VSTi both reach the master with monitor off', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-hybrid-source-'));
+  const ok = async command => {
+    const result = await command;
+    assert.equal(result.ok, true, JSON.stringify(result));
+  };
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:128}));
+    await ok(bridge.configureTrack({trackId:1,kind:'instrument',monitorEnabled:false,gain:1}));
+    await ok(bridge.loadPlugin({trackId:1,isInstrument:true,path:SYNTH_BUNDLE,classIndex:0}));
+    await ok(bridge.setClipImpulse({trackId:1,startSample:0,lengthSamples:24000,impulseAt:1000,amplitude:0.5}));
+    await ok(bridge.setClipMidi({trackId:1,notes:[{startSample:9600,endSample:19200,channel:0,pitch:60,velocity:0.8}]}));
+    const outPath=path.join(directory,'hybrid.wav');
+    await ok(bridge.renderOfflineWav({outPath,startSec:0,endSec:0.5}));
+    const {samples}=readMonoFloat32Wav(outPath);
+    assert.ok(Math.abs(samples[1000])>0.2,'Recorded source must survive on an instrument channel');
+    const midi=samples.subarray(11000,18000);
+    assert.ok(midi.some(sample=>Math.abs(sample)>0.001),'Real VSTi must also reach the master');
+  } finally {
+    await bridge.stop();
+    await fsp.rm(directory,{recursive:true,force:true});
+  }
+});
