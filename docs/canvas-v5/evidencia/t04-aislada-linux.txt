@@ -1,0 +1,10 @@
+✔ T-04: Realtime Stress (10s soak: 8 rec channels + 2 VSTi + 1 VST3 insert @ 128 smp / 48 kHz) (10092.848067ms)
+ℹ {"sampleRate":48000,"blockSize":128,"xruns":0,"overruns":0,"p99BlockMs":0.081971,"recordFrames":[480000,480000,480000,480000,480000,480000,480000,480000]}
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 11368.843282

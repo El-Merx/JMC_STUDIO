@@ -1,0 +1,31 @@
+Canvas geometry 1366 768 1 {
+  top: 0,
+  rail: 78,
+  main: 78,
+  floor: 694,
+  transport: 694,
+  bottom: 744,
+  play: true,
+  width: 1288
+}
+Canvas geometry 1093 614 1.25 {
+  top: 0,
+  rail: 63,
+  main: 63,
+  floor: 540,
+  transport: 540,
+  bottom: 590,
+  play: true,
+  width: 1030
+}
+Canvas geometry 911 512 1.5 {
+  top: 0,
+  rail: 63,
+  main: 63,
+  floor: 438,
+  transport: 438,
+  bottom: 488,
+  play: true,
+  width: 848
+}
+Canvas navigation and mount continuity passed.
