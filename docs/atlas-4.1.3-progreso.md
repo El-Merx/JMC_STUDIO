@@ -91,3 +91,5 @@ La corrida de ocho tomas registró menos búsquedas y cuadros descartados. La de
 
 - La ejecución de `8e0f255` completó MSVC, las regresiones y las tres corridas originales de T‑04 en Linux y Windows. GitHub marcó como omitidos el armado y la subida del instalador. [Resultados](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47437440737)
 - `8b38d53` conserva el canal MIDI de cada nota y el remapeo explícito de pista. El pedal se aplica por canal y puerto de origen. Pasaron las pruebas de exportación con el VSTi real y el caso de dos canales con sustain independiente. [CI de la revisión publicada](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47438465541)
+- La última regresión local de Node ejecutó 263 casos. Pasaron 262 y falló T‑04 con 2 xruns, cero overruns y p99 de 0,270 ms. Se conservó el umbral de cero xruns.
+- La prueba de impulso, con el monitor apagado, cubre los 20 procesadores del rack C++. Todos produjeron señal finita y modificaron la salida al activarse con su señal de prueba. La suite existente verifica por separado los 20 procesadores del render JavaScript.

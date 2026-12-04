@@ -456,7 +456,7 @@ test('Capture ring: native contiguous copy preserves PCM, overrun count, wrap an
   assert.match(out, /CAPTURE_RING_PASS/);
 });
 
-test('Track DSP: reverb processes recorded clips with input monitor off', async () => {
+test('Track DSP: all native processors affect recorded clips with input monitor off', async () => {
   const bridge = createUnifiedEngineBridge();
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-track-dsp-'));
   try {
@@ -490,6 +490,50 @@ test('Track DSP: reverb processes recorded clips with input monitor off', async 
     assert.equal(predelay.findIndex(sample => Math.abs(sample) > 0.0001), firstReflection + 960);
     await ok(bridge.sendCommand({ cmd: 'configure_track_dsp_rack', trackId: 1, inserts: [] }));
     assert.deepEqual(await bounce('bypass'), dry);
+    for (const [dspType, params] of [
+      ['parametric_eq', { midFreq: 1200, midGain: 12, midQ: 1.2 }],
+      ['compressor', { threshold: -48, ratio: 20, attackMs: 0.5 }],
+      ['delay', { timeMs: 20, feedback: 0, pingPong: 0 }],
+      ['noise_gate', { threshold: -6, rangeDb: -80, releaseMs: 15 }],
+      ['de_esser', { freq: 6500, threshold: -42, amount: 18 }],
+      ['limiter', { ceilingDb: -6, driveDb: 12 }],
+      ['graphic_eq', { b1k: 9 }],
+      ['hpf', { freq: 180 }],
+      ['lpf', { freq: 1800 }],
+      ['expander', { threshold: -4, ratio: 6 }],
+      ['chorus', { depthMs: 7 }],
+      ['flanger', { depthMs: 4 }],
+      ['phaser', { feedback: 0.6 }],
+      ['saturation', { drive: 12 }],
+      ['distortion', { drive: 20 }],
+      ['transient_shaper', { attack: 90 }],
+      ['phase_control', { invertL: 1 }],
+      ['gain', { gainDb: -6 }],
+    ]) {
+      await ok(bridge.sendCommand({
+        cmd: 'configure_track_dsp_rack', trackId: 1,
+        inserts: [{ id: dspType, dspType, params, wet: 1 }],
+      }));
+      const processed = await bounce(dspType);
+      assert.ok(processed.every(Number.isFinite), `${dspType} must produce finite samples`);
+      assert.ok(processed.some((sample, frame) => Math.abs(sample - dry[frame]) > 0.0001), `${dspType} must affect the recorded impulse`);
+    }
+
+    const asymmetric = await fsp.readFile(path.join(directory, 'dry.wav'));
+    for (let offset = 48; offset < asymmetric.length; offset += 8) asymmetric.writeFloatLE(0, offset);
+    const inputPath = path.join(directory, 'asymmetric.wav');
+    await fsp.writeFile(inputPath, asymmetric);
+    await ok(bridge.loadAudioClip({ trackId: 1, clipId: 'asymmetric', wavPath: inputPath, startSample: 0, clearExisting: true }));
+    await ok(bridge.sendCommand({ cmd: 'configure_track_dsp_rack', trackId: 1, inserts: [] }));
+    const leftOnly = await bounce('left-only');
+    await ok(bridge.sendCommand({
+      cmd: 'configure_track_dsp_rack', trackId: 1,
+      inserts: [{ id: 'width', dspType: 'stereo_width', params: { width: 0 }, wet: 1 }],
+    }));
+    const narrowed = await bounce('narrowed');
+    assert.ok(leftOnly[1000] > 0.1);
+    assert.ok(Math.abs(narrowed[1000] / leftOnly[1000] - 0.5) < 0.01);
+
   } finally {
     await bridge.stop();
     await fsp.rm(directory, { recursive: true, force: true });
