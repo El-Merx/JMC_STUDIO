@@ -63,6 +63,7 @@ export function startNativeRecording(opts: {
   arm: number[];
   vstiTrackId?: number;
   projectStartSec?: number;
+  excludePlaybackTrackId?: number;
   sampleRate?: number;
   block?: number;
   format?: 'float32' | 'pcm24';

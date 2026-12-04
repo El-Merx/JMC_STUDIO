@@ -1454,7 +1454,7 @@ export default function App() {
       anchorAudioTime: number,
       excludeTrackId: number | null
     ) => {
-      const current = activeTracksRef.current;
+      const current = activeTracksRef.current.filter(track => track.id !== excludeTrackId);
       const nowAudio = studioAudioEngine.getAudioCurrentTime();
 
       current.forEach((track, idx) => {
@@ -1935,6 +1935,9 @@ export default function App() {
         }
         nativeVideoStreamRef.current = null;
 
+        if ((stopped.result?.overrunFrames ?? 0) > 0) {
+          throw Error('La grabación perdió muestras. Se conservó la toma anterior.');
+        }
         const channels = stopped.result?.files ?? [];
         const recordedAt = Date.now();
         const startOffsetSec = recordFromRef.current;
@@ -2546,6 +2549,7 @@ export default function App() {
                     arm: vstiTrackId === undefined ? hwArmZeroBased : [],
                     vstiTrackId,
                     projectStartSec: recordFromRef.current,
+                    excludePlaybackTrackId: targetId,
                     sampleRate,
                     block: bufferFrames,
                     format,

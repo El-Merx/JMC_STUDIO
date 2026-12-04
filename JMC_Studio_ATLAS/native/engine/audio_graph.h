@@ -347,7 +347,8 @@ public:
                           std::string& errOut,
                           int64_t targetDeviceSamplePos = -1,
                           bool preserveRaw = false,
-                          int32_t vstiTrackId = -2); // -2: physical, -1: all VSTi, >= 0: track ID
+                          int32_t vstiTrackId = -2, // -2: physical, -1: all VSTi, >= 0: track ID
+                          int32_t excludePlaybackTrackId = -1);
     std::vector<FinishedRecordingInfo> stopRecording(std::vector<RecordedMidiEvent>* outMidiEvents = nullptr);
 
     // Hardware loopback impulse calibration
@@ -440,6 +441,7 @@ private:
     std::atomic<int32_t> compensatedLatencySamples_{0};
     std::atomic<int32_t> maxGraphLatencySamples_{0};
     std::atomic<int32_t> recordingVstiTrackId_{-2};
+    std::atomic<int32_t> recordingExcludedPlaybackTrackId_{-1};
     SpscAudioRing vstiRecordRing_;
     std::vector<float> vstiRecordL_, vstiRecordR_;
     AsyncMultitrackDiskWriter diskWriter_;

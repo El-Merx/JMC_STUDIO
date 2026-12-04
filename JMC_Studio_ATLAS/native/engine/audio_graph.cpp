@@ -898,7 +898,8 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos,
                                         std::string& errOut,
                                         int64_t targetDeviceSamplePos,
                                         bool preserveRaw,
-                                        int32_t vstiTrackId) {
+                                        int32_t vstiTrackId,
+                                        int32_t excludePlaybackTrackId) {
     if (vstiTrackId >= -1 &&
         (recording_.load(std::memory_order_acquire) || recordingScheduled_.load(std::memory_order_acquire))) {
         errOut = "Ya existe una grabacion activa.";
@@ -973,6 +974,7 @@ bool AudioGraphEngine::startRecordingAt(int64_t targetSamplePos,
     }
 
     recordingVstiTrackId_.store(vstiTrackId, std::memory_order_release);
+    recordingExcludedPlaybackTrackId_.store(excludePlaybackTrackId, std::memory_order_relaxed);
     recStartSamplePos_.store(startPos, std::memory_order_release);
     const int64_t currentDevPos = deviceSamplePos_.load(std::memory_order_acquire);
     if (targetDeviceSamplePos > currentDevPos) {
@@ -1057,6 +1059,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     const int64_t recStart = recStartSamplePos_.load(std::memory_order_relaxed);
     const int32_t vstiTrackId = recordingVstiTrackId_.load(std::memory_order_acquire);
     const bool captureVsti = isRec && vstiTrackId >= -1;
+    const auto excludedPlaybackTrack = isRec ? recordingExcludedPlaybackTrackId_.load(std::memory_order_relaxed) : -1;
     if (captureVsti) {
         std::fill_n(vstiRecordL_.data(), numFrames, 0.0f);
         std::fill_n(vstiRecordR_.data(), numFrames, 0.0f);
@@ -1081,7 +1084,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
 
     bool anyTrackSolo = false;
     for (const auto& t : tracks_) {
-        if (t->solo.load(std::memory_order_relaxed)) {
+        if (t->trackId != excludedPlaybackTrack && t->solo.load(std::memory_order_relaxed)) {
             anyTrackSolo = true;
             break;
         }
@@ -1152,7 +1155,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
 
             // Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
-            if (isPlaying && !t->audioClips.empty()) {
+            if (isPlaying && t->trackId != excludedPlaybackTrack && !t->audioClips.empty()) {
                 uint64_t readThisBlock = 0;
                 for (const auto& clip : t->audioClips) {
                     const int64_t bufLen = static_cast<int64_t>(clip.left.size());
@@ -1205,7 +1208,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 }
             }
 
-            if (isPlaying && t->instrument && t->instrument->isLoaded()) {
+            if (isPlaying && t->trackId != excludedPlaybackTrack && t->instrument && t->instrument->isLoaded()) {
                 auto event = std::lower_bound(t->midiTimeline.begin(), t->midiTimeline.end(), blockStart,
                     [](const MidiClipControl& entry, int64_t start) { return entry.samplePos < start; });
                 for (; event != t->midiTimeline.end() && event->samplePos < blockEnd; ++event) {

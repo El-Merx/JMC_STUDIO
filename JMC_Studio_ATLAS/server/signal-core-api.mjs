@@ -72,6 +72,11 @@ export function signalCoreApi({ deviceManager = null } = {}) {
             !Number.isSafeInteger(Math.round(projectStartSec * 192000)))) {
           return sendJson(res, 400, { ok: false, message: 'Posición de grabación inválida.' });
         }
+        const excludePlaybackTrackId = body.excludePlaybackTrackId;
+        if (excludePlaybackTrackId !== undefined && (!Number.isInteger(excludePlaybackTrackId) ||
+            excludePlaybackTrackId < 0 || excludePlaybackTrackId > 0x7fffffff)) {
+          return sendJson(res, 400, { ok: false, message: 'Pista excluida inválida.' });
+        }
         const vstiTrackId = body.vstiTrackId;
         const captureVsti = vstiTrackId !== undefined;
         if (captureVsti && (!Number.isInteger(vstiTrackId) || vstiTrackId < -1 || vstiTrackId > 0x7fffffff)) {
@@ -120,6 +125,7 @@ export function signalCoreApi({ deviceManager = null } = {}) {
             format,
             vstiTrackId,
             projectStartSec,
+            excludePlaybackTrackId,
           });
           if (!dRec.ok) {
             await cleanupSession(sess);

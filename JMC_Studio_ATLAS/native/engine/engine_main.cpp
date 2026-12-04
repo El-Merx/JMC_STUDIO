@@ -786,8 +786,13 @@ int main(int argc, char** argv) {
                 ack(false, "\"error\":\"Identificador VSTi invalido.\"");
                 continue;
             }
+            const double excluded = jNum(msg, "excludePlaybackTrackId", -1);
+            if (!(excluded >= -1 && excluded <= INT32_MAX && std::floor(excluded) == excluded)) {
+                ack(false, "\"error\":\"Identificador de pista excluida inválido.\"");
+                continue;
+            }
             bool ok = graph.startRecordingAt(targetPos, outDir, err, targetDevPos, preserveRaw,
-                                             static_cast<int32_t>(vstiTrackId));
+                                             static_cast<int32_t>(vstiTrackId), static_cast<int32_t>(excluded));
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "stop_recording") {
             std::vector<RecordedMidiEvent> midiEvents;

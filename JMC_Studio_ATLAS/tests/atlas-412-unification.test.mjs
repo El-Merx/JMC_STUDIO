@@ -319,3 +319,35 @@ test('the native take can be excluded and replaced without touching adjacent PCM
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('overdub excludes the target PCM and its Solo gate while preserving the native monitor', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-overdub-solo-'));
+  const bridge = createUnifiedEngineBridge();
+  const wavPath = path.join(dir, 'backing.wav');
+  writeSineWav(wavPath, 48000, 1);
+  try {
+    await bridge.start();
+    assert.ok((await bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128 })).ok);
+    assert.ok((await bridge.configureTrack({ trackId: 0, kind: 'audio', solo: true,
+      inputEnabled: true, monitorEnabled: true, recArmed: true, chL: 0 })).ok);
+    assert.ok((await bridge.configureTrack({ trackId: 1, kind: 'audio' })).ok);
+    for (const trackId of [0, 1]) {
+      assert.ok((await bridge.loadAudioClip({ trackId, wavPath, clearExisting: true })).ok);
+    }
+    assert.ok((await bridge.startRecordingAt(0, dir, { excludePlaybackTrackId: 0 })).ok);
+    await new Promise(resolve => setTimeout(resolve, 70));
+    const during = await bridge.getStatus();
+    const camera = during.tracks.find(track => track.trackId === 0);
+    const neighbour = during.tracks.find(track => track.trackId === 1);
+    assert.equal(during.recording, true);
+    assert.equal(camera.solo, true);
+    assert.equal(camera.monitorEnabled, true);
+    assert.equal(camera.clipSamplesRead, 0);
+    assert.ok(neighbour.clipSamplesRead > 0);
+    assert.ok(during.masterPeakL > 0.01);
+    assert.ok((await bridge.stopRecording()).ok);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
