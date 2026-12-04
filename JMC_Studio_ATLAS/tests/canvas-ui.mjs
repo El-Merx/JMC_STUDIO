@@ -108,6 +108,12 @@ try {
   assert.equal(await evaluate('window.__canvasStage === document.querySelector(`[data-testid="multitrack-stage"]`)'), true);
   await view('mix');
   await wait('document.querySelectorAll(`[data-testid="signal-console"]`).length === 1', 'Single mixer');
+  await click('[data-testid="status-toggle-trace"]');
+  await wait('Boolean(document.querySelector(`[data-testid="signal-trace-panel"]`))', 'SIGNAL TRACE did not open in Mezcla');
+  assert.equal(await evaluate('document.querySelectorAll(`[data-testid="dock-tab-mixer_quick"]`).length'), 0);
+  await click('[data-testid="status-toggle-trace"]');
+  await wait('!document.querySelector(`[data-testid="signal-trace-panel"]`)', 'SIGNAL TRACE remained mounted');
+
   await click('[data-testid="mixer-add-instrument"]');
   await wait('Boolean(document.querySelector(`[data-signal-kind="midi"]`))', 'New instrument channel missing');
   await click('[data-signal-kind="midi"]');

@@ -267,6 +267,7 @@ export default function App() {
     if(smartBusyRef.current||statusRef.current==='exporting')return;
     if((mode==='home'||mode==='smart'||mode==='export'||mode==='system')&&['recording','counting_in'].includes(statusRef.current))return;
     if(mode!=='edit'&&document.fullscreenElement===stageRef.current&&stageRef.current)void document.exitFullscreen().catch(()=>{});
+    if (mode==='piano' && workspace!=='piano') previousPianoWorkspace.current=workspace;
     setWorkspace(mode);
     setReferenceOpen(mode==='smart');setExportModalOpen(mode==='export');
 
@@ -290,7 +291,6 @@ export default function App() {
   const [pianoRollTrackId, setPianoRollTrackId] = useState<number | null>(null);
   const previousPianoWorkspace = useRef<WorkspaceId>('edit');
   const openPianoRoll = (id: number) => {
-    if (workspace !== 'piano') previousPianoWorkspace.current = workspace;
     setPianoRollTrackId(id);
     setSelectedTrackId(id);
     switchWorkspace('piano');
@@ -322,6 +322,7 @@ export default function App() {
     () => resolveEffectivePanelState(workspace, workspaceLayouts[workspace], viewportWidth),
     [workspace, workspaceLayouts, viewportWidth]
   );
+  const canToggleToolDock = activeWorkspacePolicy.allowDock && !(workspace==='edit' && editMode==='video');
   const recordInspector = activePanels.inspector;
   const [clipInspectorHost, setClipInspectorHost] = useState<HTMLDivElement | null>(null);
   const imageInspector = activePanels.inspector;
@@ -4202,8 +4203,9 @@ export default function App() {
       />
       </div>
       <AtlasBottomDock
-        open={activePanels.dock && !mixerOpen && !(workspace==='edit' && editMode==='video')}
-        activeTab={atlasDockTab}
+        open={activePanels.dock && canToggleToolDock}
+        allowQuickMixer={!mixerOpen}
+        activeTab={mixerOpen && atlasDockTab==='mixer_quick' ? 'trace' : atlasDockTab}
         onToggleOpen={() => toggleWorkspacePanel('dock')}
         onSelectTab={setAtlasDockTab}
         tracks={activeTracks}
@@ -4299,9 +4301,12 @@ export default function App() {
         audioOutputLatencyMs={audioDiag.outputLatencyMs}
         audioLatencySource={audioDiag.outputLatencyMs !== null ? 'AudioContext base+salida' : 'AudioContext base'}
         sampleRateHz={audioDiag.sampleRate}
-        dockOpen={activePanels.dock}
-        canToggleDock={activeWorkspacePolicy.allowDock}
-        onToggleDock={() => toggleWorkspacePanel('dock')}
+        dockOpen={activePanels.dock && canToggleToolDock}
+        canToggleDock={canToggleToolDock}
+        onToggleDock={() => {
+          if (!activePanels.dock) setAtlasDockTab('trace');
+          toggleWorkspacePanel('dock');
+        }}
         onOpenStorage={() => openSystemSection('storage')}
         onBackupNow={() => {
           setProjectsStatusMsg(null);

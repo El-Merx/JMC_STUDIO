@@ -11,6 +11,7 @@ export type BottomDockTab = 'trace' | 'midi' | 'mixer_quick';
 
 interface AtlasBottomDockProps {
   open: boolean;
+  allowQuickMixer: boolean;
   activeTab: BottomDockTab;
   onToggleOpen: () => void;
   onSelectTab: (tab: BottomDockTab) => void;
@@ -23,6 +24,7 @@ interface AtlasBottomDockProps {
 
 export function AtlasBottomDock({
   open,
+  allowQuickMixer,
   activeTab,
   onToggleOpen,
   onSelectTab,
@@ -49,7 +51,7 @@ export function AtlasBottomDock({
             { id: 'trace' as BottomDockTab, label: 'SIGNAL TRACE', icon: Activity },
             { id: 'midi' as BottomDockTab, label: `MIDI / VSTi (${midiTracks.length})`, icon: Music2 },
             { id: 'mixer_quick' as BottomDockTab, label: 'Mezcla Rápida', icon: SlidersHorizontal },
-          ].map((t) => {
+          ].filter(tab => allowQuickMixer || tab.id !== 'mixer_quick').map((t) => {
             const Icon = t.icon;
             const active = activeTab === t.id;
             return (
