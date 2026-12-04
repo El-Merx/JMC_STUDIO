@@ -119,6 +119,29 @@ async function waitUntil(cdp, jsCheck, label, timeoutMs = 20000) {
   throw new Error(`Timeout waiting for: ${label}`);
 }
 
+// CDP can acknowledge a viewport override before Blink has committed its media
+// queries and layout. Require three stable animation frames at the requested
+// viewport; do not relax any subsequent geometry assertions.
+async function setViewport(cdp, width, height) {
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+  await waitUntil(cdp, `(async () => {
+    const frames = [];
+    for (let i=0; i<3; i++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const root=document.querySelector('.canvas-v5');
+      if (!root) return false;
+      const rect=root.getBoundingClientRect();
+      frames.push({w:innerWidth,h:innerHeight,cw:document.documentElement.clientWidth,ch:document.documentElement.clientHeight,
+        rootW:Math.round(rect.width),rootH:Math.round(rect.height),
+        compact:matchMedia('(max-width: 1060px), (max-height: 650px)').matches});
+    }
+    const last=frames[2];
+    return frames.every(f=>JSON.stringify(f)===JSON.stringify(last)) &&
+      last.w===${width} && last.h===${height} && last.cw===${width} && last.ch===${height} &&
+      last.compact===(${width}<=1060||${height}<=650) ? last : false;
+  })()`, 'Viewport and CSS media queries settled at '+width+'x'+height);
+}
+
 const report = {
   startedAt: new Date().toISOString(),
   electronExe,
@@ -163,12 +186,7 @@ try {
   await cdp.send('Runtime.enable');
 
   // Set realistic desktop viewport 1366x768 (Section 13) for visual verification
-  await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width: 1366,
-    height: 768,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
+  await setViewport(cdp, 1366, 768);
 
   // 1. Verify Home screen + ATLAS 3.5.3 Flagship Glass Shell (Unified 56px Topbar, 7-workspace pill nav, full-width workspace, 28px Status Bar)
   const homeInfo = await waitUntil(
@@ -215,6 +233,8 @@ try {
         statusTop: Math.round(str.top),
         transportBottom: Math.round(trr.bottom),
         statusBarH: Math.round(str.height),
+        statusBottom: Math.round(str.bottom),
+        rootHeight: Math.round(document.querySelector('.canvas-v5').getBoundingClientRect().height),
         shellLeft: Math.round(sr.left),
         shellRight: Math.round(sr.right),
         homeHeight: Math.round(rect.height),
@@ -239,6 +259,8 @@ try {
     Math.abs(homeInfo.statusBarH - 24) > 2 ||
     Math.abs(homeInfo.shellLeft - homeInfo.railRight) > 2 ||
     Math.abs(homeInfo.statusTop - homeInfo.transportBottom) > 2 ||
+    Math.abs(homeInfo.statusBottom - homeInfo.viewportH) > 2 ||
+    Math.abs(homeInfo.rootHeight - homeInfo.viewportH) > 2 ||
     homeInfo.transportTop < homeInfo.viewportH - 115 || homeInfo.titleTop !== 0
   ) {
     throw new Error('3.5.3 Flagship Glass Shell / F01 / F02 regression detected: ' + JSON.stringify(homeInfo));
@@ -247,7 +269,7 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-353-home.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   // F01: Also verify 1024x600 compact desktop viewport keeps all 9 nav buttons unclipped & AUTO visible
-  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 600, deviceScaleFactor: 1, mobile: false });
+  await setViewport(cdp, 1024, 600);
   const compactNav = await waitUntil(cdp, `(() => {
     const nav = document.querySelector('[data-testid="atlas-top-nav"]');
     const btns = [...(nav?.querySelectorAll('[data-testid^=nav-ws-]') || [])];
@@ -256,13 +278,15 @@ try {
     const clipped = btns.filter(b => { const r = b.getBoundingClientRect(); return r.right > window.innerWidth || r.right > nr.right + 1 || r.width < 20; }).map(b => b.textContent?.trim());
     const autoBtn = document.querySelector('[data-testid="metronome-auto-toggle"]');
     const ar = autoBtn?.getBoundingClientRect();
-    return { viewportW: window.innerWidth, clipped, overflowPx: Math.round(nav.scrollWidth - nav.clientWidth), autoVisible: Boolean(ar && ar.width > 30) };
+    return { viewportW: window.innerWidth, viewportH: window.innerHeight, clipped, overflowPx: Math.round(nav.scrollWidth - nav.clientWidth), autoVisible: Boolean(ar && ar.width > 30),
+      statusBottom: Math.round(document.querySelector('[data-testid="atlas-status-bar"]').getBoundingClientRect().bottom) };
   })()`, 'F01 1024x600 zero-clipping check');
-  if (compactNav.clipped.length > 0 || compactNav.overflowPx > 2 || !compactNav.autoVisible) {
+  if (compactNav.viewportW!==1024 || compactNav.viewportH!==600 || Math.abs(compactNav.statusBottom-600)>2 ||
+      compactNav.clipped.length > 0 || compactNav.overflowPx > 2 || !compactNav.autoVisible) {
     throw new Error('F01 1024x600 clipping regression: ' + JSON.stringify(compactNav));
   }
   fs.writeFileSync(path.join(evidenceDir, 'e2e-353-home-1024x600.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
-  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await setViewport(cdp, 1366, 768);
 
   // Verify Flagship Glass theme cycle (Obsidian Mint -> AI Violet -> Studio Gold -> Obsidian Mint)
   await cdp.eval(`document.querySelector('[data-testid="cycle-flagship-theme"]')?.click(); true;`);

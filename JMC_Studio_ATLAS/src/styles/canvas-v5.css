@@ -1,4 +1,9 @@
 /* Canvas V5 shell. The existing workspace children keep their transport and engine bindings. */
+/* Use the actual layout viewport, not a potentially stale dynamic viewport unit
+   during Electron window resizing or DevTools device-metrics emulation. */
+html:has(#root > .canvas-v5), body:has(#root > .canvas-v5), #root:has(> .canvas-v5) {
+  height: 100%; min-height: 0; overflow: hidden;
+}
 .jmc-app.jmc-workspace-layout.atlas-precision-shell.flagship-shell.canvas-v5 {
   --bg: #121416;
   --panel: #202428;
@@ -7,6 +12,7 @@
   --text: #eef0f1;
   --muted: #a1a9b1;
   font-family: "Segoe UI", system-ui, sans-serif;
+  height: 100% !important; min-height: 0;
   background: var(--bg);
   grid-template-columns: 78px minmax(0, 1fr) !important;
   grid-template-rows: 48px minmax(0, 1fr) minmax(50px, auto) 24px !important;
