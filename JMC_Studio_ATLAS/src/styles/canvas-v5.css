@@ -208,3 +208,15 @@ html:has(#root > .canvas-v5), body:has(#root > .canvas-v5), #root:has(> .canvas-
 .canvas-v5 .flagship-quick-card { background:#191c1f; border-color:#343a40; box-shadow:none; }
 .canvas-v5 .flagship-quick-ico { color:var(--accent); }
 @media(max-width:1100px) { .canvas-context-muted { display:none; } .canvas-transport-field { max-width:125px; } .canvas-v5 .canvas-contextbar { padding:5px 8px; gap:5px; } }
+
+/* SIGNAL FX: compact controls use the processor catalog, not generic slider limits. */
+.canvas-v5 .canvas-dsp-editor { display:flex; flex-direction:column; gap:7px; min-width:0; }
+.canvas-v5 .canvas-dsp-knob-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px 5px; }
+.canvas-v5 .canvas-dsp-knob { display:flex; align-items:center; flex-direction:column; min-width:0; gap:2px; font-size:10px; color:var(--muted); }
+.canvas-v5 .canvas-dsp-knob small { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:9px; }
+.canvas-v5 .canvas-dsp-knob [role=slider] { cursor:ns-resize; touch-action:none; display:grid; place-items:center; border-radius:6px; }
+.canvas-v5 .canvas-dsp-knob [role=slider]:focus-visible { outline:2px solid var(--accent,#e8c58a); outline-offset:2px; }
+.canvas-v5 .canvas-dsp-knob [aria-disabled=true] { cursor:default; }
+.canvas-v5 .canvas-dsp-knob output { font:10px Consolas,monospace; color:var(--accent,#e8c58a); white-space:nowrap; }
+.canvas-v5 .canvas-context-rack .flagship-dsp-device.bypassed:has(.canvas-dsp-editor) { opacity:1; border-top-color:#65717b; }
+.canvas-v5 .canvas-context-rack .flagship-dsp-device.bypassed .flagship-dsp-device-h { opacity:.58; }

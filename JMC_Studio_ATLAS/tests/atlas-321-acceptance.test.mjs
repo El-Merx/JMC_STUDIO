@@ -448,3 +448,14 @@ test('Export preserves MIDI channels, sustain isolation, and explicit channel re
   assert.deepEqual(notes.map(note => [note.channel, note.durationSec]), [[0, 0.25], [9, 0.5]]);
   assert.deepEqual(expandMidiClipForVsti(clip, 0, 1, 3).map(note => note.channel), [2, 2]);
 });
+
+test('Export legacy channel EQ uses real SIGNAL parametric gain keys', () => {
+  const sampleRate = 48000;
+  const totalFrames = sampleRate;
+  const left = Float32Array.from({length:totalFrames}, (_, i) => .05*Math.sin(2*Math.PI*40*i/sampleRate));
+  const track = {id:1,name:'Voice',muted:false,solo:false,volume:1,pan:0,outputBusId:'master',auxSends:[],dspSlots:[],vstSlots:[],left,right:left};
+  const plain = renderMixOffline({sampleRate,totalFrames,tracks:[track]});
+  const boosted = renderMixOffline({sampleRate,totalFrames,tracks:[{...track,legacyEq:{lowDb:12,midDb:0,highDb:0}}]});
+  const ratio = rms(boosted.left,12000) / rms(plain.left,12000);
+  assert.ok(ratio > 2.5 && ratio < 4.2, '12 dB low shelf must affect exported PCM; ratio='+ratio);
+});

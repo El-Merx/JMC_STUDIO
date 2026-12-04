@@ -141,9 +141,9 @@ function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
       enabled: true,
       dryWet: 100,
       params: {
-        lowGainDb: t.legacyEq.lowDb,
-        midGainDb: t.legacyEq.midDb,
-        highGainDb: t.legacyEq.highDb,
+        lowGain: t.legacyEq.lowDb,
+        midGain: t.legacyEq.midDb,
+        highGain: t.legacyEq.highDb,
         lowFreq: 160,
         midFreq: 1000,
         highFreq: 4200,

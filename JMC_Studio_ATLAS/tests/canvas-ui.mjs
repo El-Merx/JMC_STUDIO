@@ -179,6 +179,18 @@ try {
   assert.equal(await evaluate('Boolean(document.querySelector("[data-testid=nav-ws-rack]"))'),false);
   const defaultCount = await evaluate("document.querySelectorAll('.canvas-context-rack .flagship-dsp-device').length");
   assert.equal(defaultCount, 7, 'New instrument strip starts with the seven native processors');
+  const eqKnobs = await evaluate(`[...document.querySelectorAll('.canvas-context-rack .flagship-dsp-device')].find(n=>n.querySelector('header strong')?.textContent==='Parametric EQ').querySelectorAll('[role=slider]').length`);
+  assert.equal(eqKnobs,8,'All seven EQ controls and dry/wet must be available');
+  const reverb = `.canvas-context-rack [aria-label="roomSize · Algorithmic Reverb"]`;
+  const room = await evaluate(`(() => {const n=document.querySelector(${JSON.stringify(reverb)});return [n.getAttribute('aria-valuemin'),n.getAttribute('aria-valuemax')]})()`);
+  assert.deepEqual(room,['0.1','0.98'],'Reverb uses the catalog range');
+  await evaluate(`document.querySelector(${JSON.stringify(reverb)}).dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true,cancelable:true}))`);
+  await wait(`document.querySelector(${JSON.stringify(reverb)}).getAttribute('aria-valuenow')==='0.98'`,'Reverb knob writes real channel parameter');
+  const mixKnob = `.canvas-context-rack [aria-label="dryWet · Algorithmic Reverb"]`;
+  await evaluate(`document.querySelector(${JSON.stringify(mixKnob)}).dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}))`);
+  await wait(`document.querySelector(${JSON.stringify(mixKnob)}).getAttribute('aria-valuenow')==='0'`,'Reverb wet setting changes');
+  await evaluate(`document.querySelector(${JSON.stringify(reverb)}).closest('.canvas-dsp-editor').querySelector('button').click()`);
+  await wait(`document.querySelector(${JSON.stringify(reverb)}).getAttribute('aria-valuenow')==='0.6' && document.querySelector(${JSON.stringify(mixKnob)}).getAttribute('aria-valuenow')==='30'`,'Reverb defaults restored');
   for (const option of [1, 2]) {
     await evaluate(`(() => {
       const field = document.querySelector('[data-testid="canvas-add-dsp"]');

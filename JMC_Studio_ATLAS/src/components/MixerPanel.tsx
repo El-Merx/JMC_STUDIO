@@ -10,7 +10,7 @@ import { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
 import { ensureVstSlotInstance } from '../audio/vstGraphBridge';
-import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
+import { SIGNAL_DSP_CATALOG, createDefaultDspSlot, type DspParamSpec } from '../audio/signalDspRack';
 import {
   createVst3Instance,
   deleteVst3Instance,
@@ -31,6 +31,7 @@ import type {
   MixBusConfig,
   ReverbRoomType,
   SignalDspProcessorType,
+  SignalDspSlot,
   TrackState,
   VstPluginSlot,
 } from '../types/studio';
@@ -119,6 +120,68 @@ function PanKnobVisual({ pan }: { pan: number }) {
       </g>
     </svg>
   );
+}
+
+/** Catalog-backed knob: pointer drag, keyboard, and double-click reset share the same value path. */
+function DspKnob({ spec, value, disabled, onChange, title }: {
+  spec: DspParamSpec; value: number; disabled?: boolean; onChange: (value: number) => void; title: string;
+}) {
+  const current = Math.min(spec.max, Math.max(spec.min, Number.isFinite(value) ? value : spec.defaultValue));
+  const drag = useRef<{ y: number; value: number } | null>(null);
+  const precision = Math.min(6, Math.max(0, ...[spec.min, spec.step, spec.defaultValue].map(n => (String(n).split('.')[1] || '').length)));
+  const set = (n: number) => {
+    const next = Math.min(spec.max, Math.max(spec.min, spec.min + Math.round((n - spec.min) / spec.step) * spec.step));
+    onChange(Number(next.toFixed(precision)));
+  };
+  const angle = -135 + 270 * (current - spec.min) / (spec.max - spec.min);
+  return <div className="canvas-dsp-knob" onClick={event => event.stopPropagation()}>
+    <small title={spec.label}>{spec.label}</small>
+    <div role="slider" tabIndex={disabled ? -1 : 0} aria-disabled={Boolean(disabled)}
+      aria-label={spec.key + ' · ' + title} aria-valuemin={spec.min} aria-valuemax={spec.max}
+      aria-valuenow={current} aria-valuetext={current.toFixed(precision) + (spec.unit ? ' ' + spec.unit : '')}
+      data-param-key={spec.key} title={spec.label + ' · arrastra verticalmente; doble clic para restablecer'}
+      onPointerDown={event => { if (disabled || event.button !== 0) return; event.preventDefault(); event.stopPropagation(); event.currentTarget.focus(); event.currentTarget.setPointerCapture(event.pointerId); drag.current = { y: event.clientY, value: current }; }}
+      onPointerMove={event => { if (!disabled && drag.current) set(drag.current.value + (drag.current.y - event.clientY) * (spec.max - spec.min) / (event.shiftKey ? 800 : 150)); }}
+      onPointerUp={() => { drag.current = null; }}
+      onPointerCancel={() => { drag.current = null; }}
+      onLostPointerCapture={() => { drag.current = null; }}
+      onDoubleClick={event => { event.stopPropagation(); if (!disabled) onChange(spec.defaultValue); }}
+      onKeyDown={event => { if (disabled) return; let next: number;
+        switch(event.key) {
+          case 'ArrowUp': case 'ArrowRight': next = current + spec.step; break;
+          case 'ArrowDown': case 'ArrowLeft': next = current - spec.step; break;
+          case 'PageUp': next = current + spec.step * 10; break;
+          case 'PageDown': next = current - spec.step * 10; break;
+          case 'Home': next = spec.min; break;
+          case 'End': next = spec.max; break;
+          default: return;
+        }
+        event.preventDefault(); event.stopPropagation(); set(next);
+      }}>
+      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+        <path d="M8 32 A17 17 0 1 1 32 32" fill="none" stroke="#485057" strokeWidth="2.5" strokeLinecap="round"/>
+        <circle cx="20" cy="20" r="12" fill="#191c1f" stroke="#65717b"/>
+        <g transform={'rotate(' + angle + ' 20 20)'}><line x1="20" y1="9" x2="20" y2="15" stroke="var(--accent,#e8c58a)" strokeWidth="2.5" strokeLinecap="round"/></g>
+      </svg>
+    </div>
+    <output>{current.toFixed(precision)}{spec.unit ? ' ' + spec.unit : ''}</output>
+  </div>;
+}
+
+function DspKnobPanel({ slot, disabled, onParam, onWet, onReset }: {
+  slot: SignalDspSlot; disabled?: boolean; onParam: (key: string, value: number) => void;
+  onWet: (value: number) => void; onReset: () => void;
+}) {
+  const meta = SIGNAL_DSP_CATALOG[slot.type];
+  if (!meta) return null;
+  const wet: DspParamSpec = { key: 'dryWet', label: 'Mix', min: 0, max: 100, step: 1, defaultValue: createDefaultDspSlot(slot.type).dryWet, unit: '%' };
+  return <div className="canvas-dsp-editor" onClick={event => event.stopPropagation()}>
+    <div className="canvas-dsp-knob-grid">
+      {meta.params.map(spec => <DspKnob key={spec.key} spec={spec} value={Number(slot.params[spec.key] ?? spec.defaultValue)} disabled={disabled} title={meta.label} onChange={v=>onParam(spec.key,v)}/>)}
+      <DspKnob spec={wet} value={slot.dryWet ?? 100} disabled={disabled} title={meta.label} onChange={onWet}/>
+    </div>
+    <button type="button" className="flagship-btn sm" disabled={disabled} onClick={onReset}>Restablecer parámetros</button>
+  </div>;
 }
 
 function SignalConsoleStrips({
@@ -1110,6 +1173,19 @@ export function MixerPanel(props: MixerPanelProps) {
     commitTargetInserts(targetScope, next);
   }
 
+  function updateDspWet(slotId: string, value: number) {
+    commitTargetInserts(targetScope, targetInserts.map(it => it.id === slotId && it.kind === 'dsp'
+      ? { ...it, dsp: { ...it.dsp, dryWet: value } } : it));
+  }
+
+  function resetDspParams(slotId: string) {
+    commitTargetInserts(targetScope, targetInserts.map(it => {
+      if (it.id !== slotId || it.kind !== 'dsp') return it;
+      const defaults = createDefaultDspSlot(it.dsp.type, it.dsp.id);
+      return { ...it, dsp: { ...it.dsp, params: defaults.params, dryWet: defaults.dryWet, presetName: undefined } };
+    }));
+  }
+
   async function updateVstParam(instanceId: string, paramId: string, val: number) {
     try {
       const res = await updateVst3Instance(instanceId, { params: { [paramId]: val } });
@@ -1516,24 +1592,10 @@ export function MixerPanel(props: MixerPanelProps) {
                 {activeInsert && activeInsert.kind === 'dsp' && (
                   <section aria-label="Parámetros del inserto JMC DSP">
                     <h3>JMC DSP · {SIGNAL_DSP_CATALOG[activeInsert.dsp.type]?.label || activeInsert.dsp.type}</h3>
-                    {Object.entries(activeInsert.dsp.params).map(([pk, pv]) => (
-                      <label key={pk}>
-                        <span>
-                          {pk}
-                          <output>{Number(pv).toFixed(2)}</output>
-                        </span>
-                        <input
-                          type="range"
-                          aria-label={`${pk} · ${activeInsert.dsp.type}`}
-                          min={pk.toLowerCase().includes('freq') ? 20 : pk.toLowerCase().includes('gain') || pk.toLowerCase().includes('thresh') ? -36 : 0}
-                          max={pk.toLowerCase().includes('freq') ? 20000 : pk.toLowerCase().includes('gain') ? 24 : pk.toLowerCase().includes('ratio') ? 20 : 100}
-                          step={pk.toLowerCase().includes('freq') ? 10 : 0.5}
-                          value={Number(pv)}
-                          disabled={props.locked}
-                          onChange={(e) => updateDspParam(activeInsert.id, pk, Number(e.target.value))}
-                        />
-                      </label>
-                    ))}
+                    <DspKnobPanel slot={activeInsert.dsp} disabled={props.locked}
+                      onParam={(key,value)=>updateDspParam(activeInsert.id,key,value)}
+                      onWet={value=>updateDspWet(activeInsert.id,value)}
+                      onReset={()=>resetDspParams(activeInsert.id)}/>
                   </section>
                 )}
 
@@ -1772,27 +1834,10 @@ export function MixerPanel(props: MixerPanelProps) {
                   }}>Quitar</button>
                 </div>}
                 {isDsp ? (
-                  <div className="flagship-dsp-params">
-                    {Object.entries(item.dsp.params).slice(0, 4).map(([pk, pv]) => (
-                      <label key={pk} className="flagship-dsp-param" onClick={(e) => e.stopPropagation()}>
-                        <span>
-                          <em>{pk}</em>
-                          <output className="mono">{Number(pv).toFixed(1)}</output>
-                        </span>
-                        <input
-                          type="range"
-                          className="flagship-slider"
-                          aria-label={`${pk} · ${title}`}
-                          min={pk.toLowerCase().includes('freq') ? 20 : pk.toLowerCase().includes('gain') || pk.toLowerCase().includes('thresh') ? -36 : 0}
-                          max={pk.toLowerCase().includes('freq') ? 20000 : pk.toLowerCase().includes('gain') ? 24 : pk.toLowerCase().includes('ratio') ? 20 : 100}
-                          step={pk.toLowerCase().includes('freq') ? 10 : 0.5}
-                          value={Number(pv)}
-                          disabled={props.locked}
-                          onChange={(e) => updateDspParam(item.id, pk, Number(e.target.value))}
-                        />
-                      </label>
-                    ))}
-                  </div>
+                  <DspKnobPanel slot={item.dsp} disabled={props.locked}
+                    onParam={(key,value)=>updateDspParam(item.id,key,value)}
+                    onWet={value=>updateDspWet(item.id,value)}
+                    onReset={()=>resetDspParams(item.id)}/>
                 ) : (
                   <div className="flagship-dsp-vst-body" onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center justify-between gap-2">
