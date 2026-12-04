@@ -34,11 +34,24 @@ public:
     void processInPlace(float* L, float* R, int32_t numSamples) noexcept {
         if (delaySamples_ <= 0 || !L || !R || numSamples <= 0) return;
         int32_t readPos = (writePos_ - delaySamples_) & kMask;
+        const int32_t cursorGap = std::min(delaySamples_, kMaxDelaySamples - delaySamples_);
+        // Copying four short spans per segment costs more than scalar access
+        // when the read and write cursors are nearly adjacent.
+        if (cursorGap < 16) {
+            for (int32_t i = 0; i < numSamples; ++i) {
+                bufL_[writePos_] = L[i];
+                bufR_[writePos_] = R[i];
+                L[i] = bufL_[readPos];
+                R[i] = bufR_[readPos];
+                writePos_ = (writePos_ + 1) & kMask;
+                readPos = (readPos + 1) & kMask;
+            }
+            return;
+        }
         int32_t offset = 0;
         while (offset < numSamples) {
             // Each span ends before either cursor wraps or the ranges overlap.
-            const int32_t span = std::min({numSamples - offset, delaySamples_,
-                                           kMaxDelaySamples - delaySamples_,
+            const int32_t span = std::min({numSamples - offset, cursorGap,
                                            kMaxDelaySamples - writePos_, kMaxDelaySamples - readPos});
             const auto bytes = static_cast<size_t>(span) * sizeof(float);
             std::memcpy(bufL_.data() + writePos_, L + offset, bytes);
