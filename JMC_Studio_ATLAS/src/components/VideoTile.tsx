@@ -27,6 +27,7 @@ interface VideoTileProps {
   isArmed: boolean;
   isVisualSelected?: boolean;
   onInspectImage?: (id:number)=>void;
+  onSelectTake?: (id: number) => void;
   isRecording: boolean;
   isCountingIn: boolean;
   isForceLivePreview: boolean;
@@ -57,6 +58,7 @@ function VideoTileInner({
   isArmed,
   isVisualSelected=false,
   onInspectImage,
+  onSelectTake,
   isRecording,
   isCountingIn,
   isForceLivePreview,
@@ -171,6 +173,8 @@ function VideoTileInner({
           : 'ring-1 ring-[#2B303B] hover:ring-[#464E60]'
       }`}
     >
+      {onSelectTake && <button type="button" className="canvas-select-take" aria-pressed={!!isVisualSelected}
+        aria-label={`Seleccionar ${track.name}`} onClick={() => onSelectTake(track.id)}>Seleccionar</button>}
       {onInspectImage&&<button type="button" className="editor-pick-take" aria-label={`Editar imagen de ${track.name}`} aria-pressed={!!isVisualSelected} title={`Editar imagen de ${track.name}`} onClick={()=>onInspectImage(track.id)}><span>Editar imagen</span></button>}
       {/* Pulsing crimson outer glow frame while actively recording this tile */}
       {isTileRecording && (

@@ -384,13 +384,12 @@ export function MidiPianoRollModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+      className="canvas-piano flex min-h-0 flex-1"
       data-testid="midi-piano-roll-modal"
-      role="dialog"
-      aria-modal="true"
+      role="region"
       aria-label={`Piano Roll MIDI de ${track.name}`}
     >
-      <div className="w-full max-w-5xl max-h-[90vh] flex flex-col rounded-xl bg-zinc-950 border border-zinc-800 shadow-2xl overflow-hidden text-zinc-100">
+      <div className="w-full min-h-0 flex flex-col rounded-xl bg-zinc-950 border border-zinc-800 shadow-2xl overflow-hidden text-zinc-100">
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-2.5 bg-zinc-900 border-b border-zinc-800 gap-2 flex-wrap">
           <div className="flex items-center gap-2">

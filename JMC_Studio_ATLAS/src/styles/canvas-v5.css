@@ -1,0 +1,101 @@
+/* Canvas V5 shell. The existing workspace children keep their transport and engine bindings. */
+.jmc-app.flagship-shell.canvas-v5 {
+  --bg: #121416;
+  --panel: #202428;
+  --surface: #202428;
+  --border: #343a40;
+  --text: #eef0f1;
+  --muted: #a1a9b1;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: var(--bg);
+  grid-template-columns: 78px minmax(0, 1fr) !important;
+  grid-template-rows: 48px minmax(0, 1fr) minmax(50px, auto) 24px !important;
+}
+.jmc-app.canvas-v5[data-theme="atlas"] { --accent: #e8c58a; }
+.jmc-app.flagship-shell.canvas-v5 .atlas-shell-body { grid-column: 2 !important; }
+.jmc-app.flagship-shell.canvas-v5 .atlas-status-bar { grid-row: 4 !important; }
+.canvas-v5 .canvas-header { height: 48px; background: #191c1f; }
+.canvas-v5 .canvas-header .flagship-topbar {
+  height: 100%; min-height: 0; display: flex; align-items: center; gap: 14px; padding: 0 12px;
+}
+.canvas-v5 .flagship-brand { gap: 8px; flex: none; }
+.canvas-v5 .flagship-brand-text, .canvas-project { display: flex; flex-direction: column; min-width: 0; }
+.canvas-brand-version, .canvas-project small { font-size: 9px; color: var(--muted); }
+.canvas-project strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.canvas-project { border-left: 1px solid var(--border); padding-left: 12px; flex: 1; }
+.canvas-v5 .flagship-topbar-right { margin-left: auto; flex: none; }
+.canvas-v5 .canvas-rail {
+  grid-column: 1; grid-row: 2; overflow-y: auto; overflow-x: hidden;
+  background: #191c1f; border-right: 1px solid #343a40;
+  display: flex; flex-direction: column; padding: 7px 5px; gap: 3px;
+}
+.canvas-rail button {
+  width: 100%; min-height: 43px; display: flex; align-items: center; justify-content: center;
+  flex-direction: column; gap: 3px; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: var(--muted); cursor: pointer; font-size: 10px; line-height: 1.05;
+}
+.canvas-rail button:hover { background: #292e33; color: var(--text); }
+.canvas-rail button[aria-pressed=true] { background: #373027; color: var(--accent); border-color: #716044; }
+.canvas-rail button:disabled { opacity: .4; cursor: not-allowed; }
+.canvas-rail-tools { margin-top: auto; border-top: 1px solid #343a40; padding-top: 5px; }
+.canvas-v5 .canvas-transport {
+  grid-column: 1 / -1; grid-row: 3; align-self: stretch;
+  display: flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: 7px;
+  position: relative; z-index: 30; width: auto; padding: 6px 10px; min-height: 48px;
+  border-radius: 0; border: 0; border-top: 1px solid #343a40; background: #191c1f;
+}
+.canvas-v5 .canvas-transport .flagship-popover { top: auto !important; bottom: calc(100% + 6px); }
+.canvas-v5 .canvas-transport .flagship-select { max-width: 145px; }
+.canvas-v5 .atlas-shell-main, .canvas-v5 .jmc-workarea { min-width: 0; min-height: 0; }
+.canvas-v5 .jmc-workarea { overflow: auto; }
+.canvas-v5 .studio-stage-bg { background: #141719; }
+.canvas-v5 .jmc-stage-frame { min-height: 100px; }
+.canvas-v5 .jmc-stage[hidden], .canvas-v5 [hidden].jmc-editor-workspace { display: none !important; }
+.canvas-v5[data-workspace=record] .jmc-stage { min-height: 0 !important; flex: 1 1 0 !important; }
+.canvas-v5[data-workspace=edit][data-editor-mode=sync] .jmc-stage { min-height: 160px; flex: 0 0 42% !important; }
+.canvas-mixer-dock {
+  flex: none; height: clamp(155px, 34vh, 300px); min-height: 145px; max-height: 52vh;
+  overflow: auto; resize: vertical; border-top: 1px solid #343a40;
+}
+.canvas-console, .canvas-piano-workspace { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; min-width: 0; overflow: auto; }
+.canvas-piano-workspace > label, .canvas-rack-tools { padding: 9px 12px; border-bottom: 1px solid #343a40; }
+.canvas-rack-tools, .canvas-insert-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.canvas-rack-tools label { display: flex; align-items: center; gap: 5px; }
+.canvas-v5 .canvas-rack-tools select, .canvas-v5 .canvas-piano-workspace select {
+  max-width: 220px; background: #202428; border: 1px solid #343a40; border-radius: 6px; padding: 5px;
+}
+.canvas-v5 .canvas-rack-only .flagship-dsp-rack { flex: 1; padding: 12px; min-height: 190px; align-items: start; }
+.canvas-insert-actions button { border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; }
+.canvas-empty { margin: 16px; color: var(--muted); }
+.canvas-v5 :where(button, select, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 1060px), (max-height: 650px) {
+  .jmc-app.flagship-shell.canvas-v5 { grid-template-columns: 63px minmax(0, 1fr) !important; }
+  .canvas-rail button { min-height: 37px; }
+  .canvas-v5 .canvas-header .flagship-topbar { gap: 7px; padding-inline: 6px; }
+  .canvas-v5 .canvas-transport { gap: 4px; }
+}
+.canvas-v5 .canvas-inspector {
+  flex: 0 0 clamp(225px, 23vw, 315px); min-height: 0; min-width: 0; overflow: auto;
+  display: flex; flex-direction: column; align-items: stretch; gap: 10px;
+  background: #202428; border-left: 1px solid #343a40; padding: 12px; position: relative;
+}
+.canvas-inspector h2 { font-size: 15px; margin: 0; }
+.canvas-inspector label { display: flex; flex-direction: column; gap: 4px; }
+.canvas-inspector select { max-width: 100%; }
+.canvas-v5 .canvas-inspector.jmc-camera-actions > :is(label, div, span) { width: 100%; }
+.canvas-v5 .canvas-inspector::before { content: none !important; }
+.canvas-inspector .jmc-camera-tools { display: flex; flex-wrap: wrap; gap: 5px; }
+.canvas-select-take {
+  position: absolute; z-index: 12; right: 6px; top: 6px;
+  border: 1px solid #535b63; border-radius: 5px; background: #191c1fe8;
+  padding: 3px 6px; color: var(--text); font-size: 10px;
+}
+.canvas-linked-region { padding-top: 13px; }
+.canvas-linked-video {
+  position: absolute; inset: 0 0 auto; height: 13px; background: #344356;
+  color: #d6e6fa; padding-left: 5px; font: 9px/13px "Segoe UI", sans-serif; pointer-events: none;
+}
+@media (max-width: 960px) {
+  .canvas-v5 .atlas-shell-body { position: relative; }
+  .canvas-v5 .canvas-inspector { position: absolute; z-index: 15; inset: 0 0 0 auto; width: min(290px, 42%); }
+}

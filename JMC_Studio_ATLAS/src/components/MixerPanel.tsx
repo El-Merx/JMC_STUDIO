@@ -41,6 +41,9 @@ import { VuMeter } from './VuMeter';
 import { JMC_PLUGIN_DRAG_MIME, type DragPluginPayload } from './AtlasBrowserDock';
 
 interface MixerPanelProps {
+  rackOnly?: boolean;
+  selectedTrackId?: number;
+  onSelectTrack?: (trackId: number) => void;
   locked?: boolean;
   tracks: TrackState[];
   armedTrackId: number;
@@ -931,7 +934,7 @@ export function MixerPanel(props: MixerPanelProps) {
   const [rightDock, setRightDock] = useState<RightDockMode>('closed');
   const [rackOpen, setRackOpen] = useState<boolean>(false);
   const { catalog, setCatalog } = usePluginCatalog();
-  const [targetScope, setTargetScope] = useState<string>(`track:${props.armedTrackId}`);
+  const [targetScope, setTargetScope] = useState<string>(`track:${props.selectedTrackId ?? props.armedTrackId}`);
   const [targetSlotLabel, setTargetSlotLabel] = useState<string>('Inserto');
   const [selectedInsert, setSelectedInsert] = useState<{ scopeKey: string; id: string } | null>(null);
   const [vstLiveInfo, setVstLiveInfo] = useState<HostedVstInstance | null>(null);
@@ -949,7 +952,12 @@ export function MixerPanel(props: MixerPanelProps) {
     props.tracks.find((t) => t.id === props.armedTrackId) ??
     props.tracks[0];
   const isMasterTarget = targetScope === 'master';
-  const targetLabel = isMasterTarget ? 'Master' : channel?.name || 'Pista 1';
+  const targetBus = props.master.buses?.find(bus => targetScope === `bus:${bus.id}`);
+  const targetLabel = isMasterTarget ? 'Master' : targetBus?.name ?? channel?.name ?? 'Pista';
+  function selectScope(scope: string) {
+    setTargetScope(scope);
+    if (scope.startsWith('track:')) props.onSelectTrack?.(Number(scope.slice(6)));
+  }
 
   useEffect(() => {
     void fetch('/api/live/midi/ports', { headers: { 'x-jmc-studio': '1' } })
@@ -960,7 +968,7 @@ export function MixerPanel(props: MixerPanelProps) {
       .catch(() => {});
   }, []);
 
-  const targetMix = isMasterTarget ? props.master : channel?.mix;
+  const targetMix = isMasterTarget ? props.master : targetBus ?? channel?.mix;
   const targetInserts = targetMix ? resolveOrderedInserts(targetMix) : [];
   const activeInsert: ChannelInsertItem | null =
     (selectedInsert && selectedInsert.scopeKey === targetScope
@@ -984,6 +992,9 @@ export function MixerPanel(props: MixerPanelProps) {
     } else if (scopeKey.startsWith('track:')) {
       const tid = Number(scopeKey.slice(6));
       props.onUpdateTrackMix(tid, split);
+    } else if (scopeKey.startsWith('bus:')) {
+      const busId = scopeKey.slice(4);
+      props.onUpdateMaster({ buses: (props.master.buses ?? []).map(bus => bus.id === busId ? { ...bus, ...split } : bus) });
     }
   }
 
@@ -1003,7 +1014,7 @@ export function MixerPanel(props: MixerPanelProps) {
     try {
       const res = await createVst3Instance({ pluginPath, classIndex, trackId: targetScope });
       const i = res.instance;
-      if (targetScope === 'master' && i.instrument) {
+      if (!targetScope.startsWith('track:') && i.instrument) {
         await deleteVst3Instance(i.instanceId).catch(() => {});
         setErrorMsg('Los instrumentos VSTi solo se insertan en pistas MIDI/Instrumento, no en el bus Master.');
         return;
@@ -1056,7 +1067,7 @@ export function MixerPanel(props: MixerPanelProps) {
   }
 
   function handleSelectInsert(scopeKey: string, item: ChannelInsertItem) {
-    setTargetScope(scopeKey);
+    selectScope(scopeKey);
     setSelectedInsert({ scopeKey, id: item.id });
     // S11: Selecting an insert updates the Inspector target silently without auto-opening it.
   }
@@ -1205,8 +1216,8 @@ export function MixerPanel(props: MixerPanelProps) {
   const buses = props.master.buses ?? [];
 
   return (
-    <div className="jmc-pro-mixer signal-console-root" data-console-density={density} data-testid="signal-console">
-      <nav className="jmc-fx-nav" aria-label="Herramientas de consola">
+    <div className={`jmc-pro-mixer signal-console-root ${props.rackOnly ? "canvas-rack-only" : ""}`} data-console-density={density} data-testid={props.rackOnly ? "canvas-rack" : "signal-console"}>
+      {!props.rackOnly && <nav className="jmc-fx-nav" aria-label="Herramientas de consola">
         <span className="font-mono text-[11px] text-[#A7B2C2]">
           <strong className="text-[#52D9C7]">SIGNAL CONSOLE</strong> · Destino: {targetLabel}
         </span>
@@ -1304,7 +1315,31 @@ export function MixerPanel(props: MixerPanelProps) {
         >
           {rightDock === 'inspector' ? 'Ocultar Inspector' : 'Inspector'}
         </button>
-      </nav>
+      </nav>}
+      {props.rackOnly && <div className="canvas-rack-tools">
+        <label>Destino <select value={targetScope} onChange={event => selectScope(event.target.value)}>
+          {props.tracks.map(track => <option key={track.id} value={`track:${track.id}`}>{track.name}</option>)}
+          {buses.map(bus => <option key={bus.id} value={`bus:${bus.id}`}>Bus · {bus.name}</option>)}
+          <option value="master">Máster</option>
+        </select></label>
+        <label>Añadir DSP <select disabled={props.locked} value="" onChange={event => {
+          if (event.target.value) handleBrowserInsertDsp(event.target.value as SignalDspProcessorType);
+        }}>
+          <option value="">Selecciona un efecto</option>
+          {Object.entries(SIGNAL_DSP_CATALOG).map(([id, effect]) => <option key={id} value={id}>{effect.label}</option>)}
+        </select></label>
+        <label>Añadir VST3 <select disabled={props.locked} value="" onChange={event => {
+          if (!event.target.value) return;
+          const [pluginPath, index] = JSON.parse(event.target.value) as [string, number];
+          void handleBrowserInsertVst(pluginPath, index);
+        }}>
+          <option value="">Selecciona un efecto</option>
+          {catalog?.plugins.flatMap(plugin => (plugin.classes ?? []).filter(item => !item.instrument).map(item => {
+            const value = JSON.stringify([plugin.path, item.index]);
+            return <option key={value} value={value}>{item.name}</option>;
+          }))}
+        </select></label>
+      </div>}
 
       {/* U08: Interactive Bus Creator & Member Multi-Selector Modal */}
       {busModal && (
@@ -1416,7 +1451,7 @@ export function MixerPanel(props: MixerPanelProps) {
         </div>
       )}
 
-      <div className="jmc-console-view flex items-stretch">
+      {!props.rackOnly && <div className="jmc-console-view flex items-stretch">
         <div className="flex-1 min-w-0 flex flex-col">
           <SignalConsoleStrips
             {...props}
@@ -1424,7 +1459,7 @@ export function MixerPanel(props: MixerPanelProps) {
             catalog={catalog}
             targetScope={targetScope}
             selectedInsertId={activeInsert?.id ?? null}
-            onSelectScope={(s) => setTargetScope(s)}
+            onSelectScope={selectScope}
             onSelectInsert={handleSelectInsert}
             onFocusBrowser={handleFocusBrowser}
             onEditBus={openEditBusModal}
@@ -1647,10 +1682,10 @@ export function MixerPanel(props: MixerPanelProps) {
             )}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* SECTION 06: Collapsible Ableton-Style Horizontal DSP Rack (Real Inserts Only) */}
-      {rackOpen && (
+      {(rackOpen || props.rackOnly) && (
         <section
           className="flagship-dsp-rack"
           data-testid="signal-dsp-rack"
@@ -1664,7 +1699,7 @@ export function MixerPanel(props: MixerPanelProps) {
             <small className="mono">
               {targetInserts.length} {targetInserts.length === 1 ? 'dispositivo' : 'dispositivos'}
             </small>
-            {!isMasterTarget && channel?.mix.vstiInstrument && (
+            {!isMasterTarget && !targetBus && channel?.mix.vstiInstrument && (
               <button
                 type="button"
                 className="flagship-btn sm on mt-1"
@@ -1677,7 +1712,7 @@ export function MixerPanel(props: MixerPanelProps) {
             )}
           </div>
 
-          {targetInserts.map((item) => {
+          {targetInserts.map((item, index) => {
             const isDsp = item.kind === 'dsp';
             const isActive = isDsp ? item.dsp.enabled : !item.vst.bypassed && item.vst.enabled;
             const title = isDsp
@@ -1720,6 +1755,20 @@ export function MixerPanel(props: MixerPanelProps) {
                   <span className="flagship-tag-pill mono">{badge}</span>
                 </header>
 
+                {props.rackOnly && <div className="canvas-insert-actions">
+                  {[-1, 1].map(delta => <button key={delta} type="button" disabled={props.locked || index + delta < 0 || index + delta >= targetInserts.length}
+                    aria-label={delta < 0 ? `Mover ${title} a la izquierda` : `Mover ${title} a la derecha`} onClick={event => {
+                      event.stopPropagation();
+                      const next = [...targetInserts];
+                      [next[index], next[index + delta]] = [next[index + delta], next[index]];
+                      commitTargetInserts(targetScope, next);
+                    }}>{delta < 0 ? '←' : '→'}</button>)}
+                  <button type="button" disabled={props.locked} onClick={event => {
+                    event.stopPropagation();
+                    commitTargetInserts(targetScope, targetInserts.filter(insert => insert.id !== item.id));
+                    if (item.kind === 'vst3') void deleteVst3Instance(item.vst.instanceId).catch(error => setErrorMsg(String(error)));
+                  }}>Quitar</button>
+                </div>}
                 {isDsp ? (
                   <div className="flagship-dsp-params">
                     {Object.entries(item.dsp.params).slice(0, 4).map(([pk, pv]) => (
@@ -1793,7 +1842,7 @@ export function MixerPanel(props: MixerPanelProps) {
             );
           })}
 
-          <button
+          {!props.rackOnly && <button
             type="button"
             disabled={props.locked}
             className="flagship-dsp-add"
@@ -1802,7 +1851,7 @@ export function MixerPanel(props: MixerPanelProps) {
           >
             <span className="text-lg leading-none">+</span>
             <b>Añadir Efecto / VST</b>
-          </button>
+          </button>}
         </section>
       )}
     </div>

@@ -1,17 +1,10 @@
-/**
- * JMC STUDIO · ATLAS 3.5.2 — FLAGSHIP GLASS UNIFIED TOPBAR (Section 02).
- * Structural realization of Concept06:
- *   - Unified 56px topbar (brand + segmented 7-workspace pill nav + OLED floating transport + right actions).
- *   - No permanent left sidebar: 100% horizontal viewport dedicated to the active studio workspace.
- *   - Compact secondary utility row only when contextual workspace panels or metronome extras need room,
- *     guaranteeing Play / Stop / REC and all 7 real workspaces stay visible at 1366x768, 1920x1080, and 800x540.
- */
 import type { MidiMeterBeat } from '../utils/tempoAnalysis';
 import { useState, useRef } from 'react';
 import versionInfo from '../../version.json';
 import { tapTempo } from '../utils/musicClient';
 import {
   Circle,
+  House, Video, PanelsTopLeft, Piano, AudioLines, Sparkles, Settings, Library, PanelRight, PanelBottom,
   Download,
   FolderOpen,
   Keyboard,
@@ -62,6 +55,7 @@ interface TopTransportBarProps {
   savedProjectsCount: number;
   toolbarOpen: boolean;
   mixerOpen: boolean;
+  canToggleMixer: boolean;
   projectName?: string;
   versionLabel?: string;
   onRewindToStart: () => void;
@@ -77,11 +71,17 @@ interface TopTransportBarProps {
   onOpenExport: () => void;
 }
 
+const workspaceIcons = {
+  home: House, record: Video, edit: PanelsTopLeft, mix: SlidersHorizontal,
+  rack: AudioLines, piano: Piano, smart: Sparkles, export: Download, system: Settings,
+};
 const WORKSPACE_NAV: { id: WorkspaceId; label: string; shortLabel: string; lockedDuringRec: boolean }[] = [
   { id: 'home', label: 'Inicio', shortLabel: 'Inicio', lockedDuringRec: true },
-  { id: 'record', label: 'Grabación', shortLabel: 'Grabar', lockedDuringRec: false },
+  { id: 'record', label: 'Lienzo', shortLabel: 'Lienzo', lockedDuringRec: false },
   { id: 'mix', label: 'Mezcla', shortLabel: 'Mezcla', lockedDuringRec: false },
   { id: 'edit', label: 'Edición', shortLabel: 'Estudio', lockedDuringRec: false },
+  { id: 'rack', label: 'Rack DSP', shortLabel: 'Rack DSP', lockedDuringRec: false },
+  { id: 'piano', label: 'Piano Roll', shortLabel: 'Piano Roll', lockedDuringRec: false },
   { id: 'smart', label: 'Smart Session', shortLabel: 'Smart', lockedDuringRec: true },
   { id: 'export', label: 'Exportación', shortLabel: 'Exportar', lockedDuringRec: true },
   { id: 'system', label: 'Sistema', shortLabel: 'Sistema', lockedDuringRec: true },
@@ -135,6 +135,9 @@ export function TopTransportBar({
   onRecordToggle,
   onToggleLoop,
   onToggleToolbar,
+  onToggleMixer,
+  mixerOpen,
+  canToggleMixer,
   onUpdateMetronome,
   onOpenProjects,
   onOpenHardware,
@@ -174,7 +177,8 @@ export function TopTransportBar({
   const hasContextPanels = panelPolicy.allowBrowser || panelPolicy.allowDock || panelPolicy.allowInspector;
 
   return (
-    <header className="studio-topbar-shell flagship-topbar-shell relative w-full shrink-0">
+    <>
+    <header className="studio-topbar-shell flagship-topbar-shell canvas-header relative w-full shrink-0">
       {/* UNIFIED FLAGSHIP TOPBAR (56px primary band) */}
       <div className="flagship-topbar atlas-title-bar" data-testid="atlas-title-bar">
         {/* 1. Brand (Official JMC Studio Logo + ATLAS) */}
@@ -190,13 +194,114 @@ export function TopTransportBar({
           </span>
           <span className="flagship-brand-text">
             <strong className="atlas-title-name">ATLAS</strong>
-            <span className="atlas-version-chip">{versionLabel}</span>
+            <small className="canvas-brand-version">JMC STUDIO / CANVAS V5</small>
           </span>
         </button>
 
-        {/* 2. Segmented Pill Navigation (All 7 Real Workspaces) */}
+        <div className="canvas-project"><strong>{projectName}</strong><small>{WORKSPACE_NAV.find(view => view.id === workspace)?.label}</small></div>
+        {/* 4. Right Actions: Context Panels, Hardware, Sessions, Theme, Export CTA */}
+        <div className="flagship-topbar-right">
+          {hasContextPanels && onResetLayout && <button type="button" data-testid="reset-atlas-layout"
+            onClick={onResetLayout} className="flagship-btn icon sm" aria-label="Restaurar distribución"><RotateCcw size={14}/></button>}
+          {workspace === 'record' && (
+            <button
+              type="button"
+              onClick={onToggleToolbar}
+              aria-expanded={toolbarOpen}
+              aria-label={toolbarOpen ? 'Ocultar barra de cuadrícula y herramientas' : 'Mostrar barra de cuadrícula y herramientas'}
+              title="Mostrar/ocultar barra de cuadrícula en Grabación"
+              className={`flagship-btn icon sm ${toolbarOpen ? 'on' : ''}`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenHardware}
+            title={hardwareLabel ? `Dispositivos · ${hardwareLabel}` : 'Cámara, interfaz de audio, MIDI y calibración'}
+            className="flagship-hw-pill"
+          >
+            <span className="flagship-dot" aria-hidden="true" />
+            <SlidersHorizontal className="w-3 h-3 shrink-0 hidden xl:block" aria-hidden="true" />
+            <span className="hw-txt">Dispositivos</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenProjects}
+            title={`Sesiones guardadas (${savedProjectsCount})`}
+            className="flagship-btn sm"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+            <span className="hidden xl:inline">Sesiones</span>
+            {savedProjectsCount > 0 && (
+              <span className="mono text-[10px] text-[var(--accent)]">({savedProjectsCount})</span>
+            )}
+          </button>
+
+          {onCycleFlagshipTheme && (
+            <button
+              type="button"
+              data-testid="cycle-flagship-theme"
+              onClick={onCycleFlagshipTheme}
+              title={`Cambiar acento Flagship Glass (actual: ${activeThemeName})`}
+              aria-label={`Cambiar tema de color (${activeThemeName})`}
+              className="flagship-btn icon sm"
+            >
+              ◐
+            </button>
+          )}
+
+          {/* Keyboard Shortcuts Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShortcutsOpen((v) => !v)}
+              aria-expanded={shortcutsOpen}
+              aria-label="Ver atajos de teclado"
+              title="Atajos de teclado de estudio"
+              className={`flagship-btn icon sm ${shortcutsOpen ? 'on' : ''}`}
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+            </button>
+            {shortcutsOpen && (
+              <div
+                role="region"
+                aria-label="Lista de atajos de teclado"
+                className="flagship-popover right-0 top-9 w-64"
+              >
+                <div className="flagship-popover-h">
+                  <span>Atajos de estudio</span>
+                  <button type="button" onClick={() => setShortcutsOpen(false)}>Cerrar</button>
+                </div>
+                <ul className="p-2.5 space-y-1.5 text-xs">
+                  {SHORTCUTS.map((s) => (
+                    <li key={s.key} className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text)] text-xs">{s.desc}</span>
+                      <kbd className="px-1.5 py-0.5 rounded bg-[#080a0f] border border-white/10 mono text-[10px] font-bold text-[var(--accent)] whitespace-nowrap">
+                        {s.key}
+                      </kbd>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenExport}
+            className="flagship-btn cta sm"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">Exportar</span>
+          </button>
+        </div>
+      </div>
+    </header>
         <nav
-          className="flagship-pill-group jmc-workspace-tabs"
+          className="canvas-rail"
           data-testid="atlas-top-nav"
           aria-label="Espacios de trabajo"
         >
@@ -206,6 +311,7 @@ export function TopTransportBar({
               smartBusy ||
               (lockedDuringRec && isRecordingOrCounting);
             const active = workspace === id;
+            const Icon = workspaceIcons[id];
             return (
               <button
                 key={id}
@@ -217,16 +323,28 @@ export function TopTransportBar({
                 onClick={() => onSwitchWorkspace(id)}
                 className={active ? 'on accent-pill' : ''}
               >
-                <span className="hidden 2xl:inline">{label}</span>
-                <span className="2xl:hidden">{shortLabel}</span>
+                <Icon size={17} aria-hidden="true" />
+                <span>{shortLabel}</span>
               </button>
             );
           })}
+          <div className="canvas-rail-tools">
+            {onTogglePanel && panelPolicy.allowBrowser && (
+              <button type="button" data-testid="toggle-atlas-browser" aria-pressed={activePanels.browser}
+                onClick={() => onTogglePanel('browser')} title="Browser universal"><Library size={17} aria-hidden="true" />Browser</button>
+            )}
+            {onTogglePanel && panelPolicy.allowInspector && (
+              <button type="button" data-testid="toggle-atlas-inspector" aria-pressed={activePanels.inspector}
+                onClick={() => onTogglePanel('inspector')} title="Inspector contextual"><PanelRight size={17} aria-hidden="true" />Inspector</button>
+            )}
+            {onTogglePanel && panelPolicy.allowDock && (
+              <button type="button" data-testid="toggle-atlas-dock" aria-pressed={activePanels.dock}
+                onClick={() => onTogglePanel('dock')} title="Dock de herramientas"><PanelBottom size={17} aria-hidden="true" />Dock</button>
+            )}
+          </div>
         </nav>
-
-        {/* 3. Floating OLED Transport (Always accessible) */}
-        <div
-          className="flagship-transport-oled jmc-transport"
+    <footer
+          className="flagship-transport-oled jmc-transport canvas-transport"
           data-testid="atlas-transport-bar"
           role="group"
           aria-label="Controles de transporte"
@@ -508,158 +626,10 @@ export function TopTransportBar({
               </div>
             )}
           </div>
-        </div>
-
-        {/* 4. Right Actions: Context Panels, Hardware, Sessions, Theme, Export CTA */}
-        <div className="flagship-topbar-right">
-          {hasContextPanels && onTogglePanel && (
-            <div className="flagship-context-panels" aria-label="Paneles del espacio de trabajo">
-              {panelPolicy.allowBrowser && (
-                <button
-                  type="button"
-                  data-testid="toggle-atlas-browser"
-                  aria-pressed={activePanels.browser}
-                  onClick={() => onTogglePanel('browser')}
-                  title="Mostrar/ocultar JMC Browser"
-                  className={`flagship-btn icon sm ${activePanels.browser ? 'on' : ''}`}
-                >
-                  ◧
-                </button>
-              )}
-              {panelPolicy.allowDock && (
-                <button
-                  type="button"
-                  data-testid="toggle-atlas-dock"
-                  aria-pressed={activePanels.dock}
-                  onClick={() => onTogglePanel('dock')}
-                  title="Mostrar/ocultar Dock SIGNAL TRACE / MIDI"
-                  className={`flagship-btn icon sm ${activePanels.dock ? 'on' : ''}`}
-                >
-                  ◫
-                </button>
-              )}
-              {panelPolicy.allowInspector && (
-                <button
-                  type="button"
-                  data-testid="toggle-atlas-inspector"
-                  aria-pressed={activePanels.inspector}
-                  onClick={() => onTogglePanel('inspector')}
-                  title="Mostrar/ocultar Smart Inspector derecho"
-                  className={`flagship-btn icon sm ${activePanels.inspector ? 'on' : ''}`}
-                >
-                  ◨
-                </button>
-              )}
-              {onResetLayout && (
-                <button
-                  type="button"
-                  data-testid="reset-atlas-layout"
-                  onClick={onResetLayout}
-                  title="Restaurar distribución del espacio actual"
-                  className="flagship-btn icon sm"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-          )}
-
-          {workspace === 'record' && (
-            <button
-              type="button"
-              onClick={onToggleToolbar}
-              aria-expanded={toolbarOpen}
-              aria-label={toolbarOpen ? 'Ocultar barra de cuadrícula y herramientas' : 'Mostrar barra de cuadrícula y herramientas'}
-              title="Mostrar/ocultar barra de cuadrícula en Grabación"
-              className={`flagship-btn icon sm ${toolbarOpen ? 'on' : ''}`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={onOpenHardware}
-            title={hardwareLabel ? `Dispositivos · ${hardwareLabel}` : 'Cámara, interfaz de audio, MIDI y calibración'}
-            className="flagship-hw-pill"
-          >
-            <span className="flagship-dot" aria-hidden="true" />
-            <SlidersHorizontal className="w-3 h-3 shrink-0 hidden xl:block" aria-hidden="true" />
-            <span className="hw-txt">Dispositivos</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenProjects}
-            title={`Sesiones guardadas (${savedProjectsCount})`}
-            className="flagship-btn sm"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
-            <span className="hidden xl:inline">Sesiones</span>
-            {savedProjectsCount > 0 && (
-              <span className="mono text-[10px] text-[var(--accent)]">({savedProjectsCount})</span>
-            )}
-          </button>
-
-          {onCycleFlagshipTheme && (
-            <button
-              type="button"
-              data-testid="cycle-flagship-theme"
-              onClick={onCycleFlagshipTheme}
-              title={`Cambiar acento Flagship Glass (actual: ${activeThemeName})`}
-              aria-label={`Cambiar tema de color (${activeThemeName})`}
-              className="flagship-btn icon sm"
-            >
-              ◐
-            </button>
-          )}
-
-          {/* Keyboard Shortcuts Popover */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setShortcutsOpen((v) => !v)}
-              aria-expanded={shortcutsOpen}
-              aria-label="Ver atajos de teclado"
-              title="Atajos de teclado de estudio"
-              className={`flagship-btn icon sm ${shortcutsOpen ? 'on' : ''}`}
-            >
-              <Keyboard className="w-3.5 h-3.5" />
-            </button>
-            {shortcutsOpen && (
-              <div
-                role="region"
-                aria-label="Lista de atajos de teclado"
-                className="flagship-popover right-0 top-9 w-64"
-              >
-                <div className="flagship-popover-h">
-                  <span>Atajos de estudio</span>
-                  <button type="button" onClick={() => setShortcutsOpen(false)}>Cerrar</button>
-                </div>
-                <ul className="p-2.5 space-y-1.5 text-xs">
-                  {SHORTCUTS.map((s) => (
-                    <li key={s.key} className="flex items-center justify-between gap-2">
-                      <span className="text-[var(--text)] text-xs">{s.desc}</span>
-                      <kbd className="px-1.5 py-0.5 rounded bg-[#080a0f] border border-white/10 mono text-[10px] font-bold text-[var(--accent)] whitespace-nowrap">
-                        {s.key}
-                      </kbd>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={onOpenExport}
-            className="flagship-btn cta sm"
-          >
-            <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline">Exportar</span>
-          </button>
-        </div>
-      </div>
-    </header>
+              {canToggleMixer && (
+        <button type="button" className="flagship-btn sm" aria-pressed={mixerOpen} onClick={onToggleMixer}>Mezclador</button>
+      )}
+</footer>
+    </>
   );
 }

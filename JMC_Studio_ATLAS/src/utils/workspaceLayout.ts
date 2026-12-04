@@ -4,7 +4,7 @@
  * (56px / 184px), responsive safety guards, and clean persistence.
  */
 
-export type WorkspaceId = 'home' | 'record' | 'mix' | 'edit' | 'smart' | 'export' | 'system';
+export type WorkspaceId = 'home' | 'record' | 'mix' | 'edit' | 'smart' | 'export' | 'system' | 'piano' | 'rack';
 
 export interface WorkspacePanelState {
   browser: boolean;
@@ -35,10 +35,10 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
   },
   record: {
     id: 'record',
-    label: 'Grabación',
-    defaults: { browser: false, inspector: false, dock: false },
+    label: 'Lienzo',
+    defaults: { browser: false, inspector: true, dock: false },
     allowBrowser: true,
-    allowInspector: false, // Grabación owns its dedicated INSPECTOR DE TOMA
+    allowInspector: true,
     allowDock: true,
   },
   mix: {
@@ -56,6 +56,16 @@ export const WORKSPACE_LAYOUT_POLICIES: Record<WorkspaceId, WorkspaceLayoutPolic
     allowBrowser: true,
     allowInspector: true,
     allowDock: true,
+  },
+  piano: {
+    id: 'piano', label: 'Piano Roll',
+    defaults: { browser: false, inspector: false, dock: false },
+    allowBrowser: true, allowInspector: false, allowDock: false,
+  },
+  rack: {
+    id: 'rack', label: 'Rack DSP',
+    defaults: { browser: false, inspector: false, dock: false },
+    allowBrowser: true, allowInspector: false, allowDock: false,
   },
   smart: {
     id: 'smart',
@@ -91,6 +101,8 @@ export function createDefaultWorkspaceLayouts(): WorkspaceLayoutMap {
     record: { ...WORKSPACE_LAYOUT_POLICIES.record.defaults },
     mix: { ...WORKSPACE_LAYOUT_POLICIES.mix.defaults },
     edit: { ...WORKSPACE_LAYOUT_POLICIES.edit.defaults },
+    piano: { ...WORKSPACE_LAYOUT_POLICIES.piano.defaults },
+    rack: { ...WORKSPACE_LAYOUT_POLICIES.rack.defaults },
     smart: { ...WORKSPACE_LAYOUT_POLICIES.smart.defaults },
     export: { ...WORKSPACE_LAYOUT_POLICIES.export.defaults },
     system: { ...WORKSPACE_LAYOUT_POLICIES.system.defaults },
@@ -120,7 +132,7 @@ export function loadWorkspaceLayouts(): WorkspaceLayoutMap {
     for (const id of Object.keys(WORKSPACE_LAYOUT_POLICIES) as WorkspaceId[]) {
       if (parsed && parsed[id]) {
         // S11: Inspector always starts hidden on startup/load; user toggles it explicitly.
-        result[id] = sanitizeWorkspacePanelState(id, { ...parsed[id], inspector: false });
+        result[id] = sanitizeWorkspacePanelState(id, parsed[id]);
       }
     }
     return result;
@@ -170,7 +182,7 @@ export function resolveEffectivePanelState(
 ): WorkspacePanelState {
   const clean = sanitizeWorkspacePanelState(workspace, saved);
   if (viewportWidth < 1024) {
-    return { browser: false, inspector: false, dock: clean.dock };
+    return { ...clean, inspector: clean.inspector && !clean.browser };
   }
   if (viewportWidth < 1240 && clean.browser && clean.inspector) {
     return { browser: clean.browser, inspector: false, dock: clean.dock };

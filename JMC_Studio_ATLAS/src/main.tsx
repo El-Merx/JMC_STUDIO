@@ -7,3 +7,5 @@ import './index.css';
 import './styles/atlas-flagship.css';
 
 createRoot(document.getElementById('root')!).render(<AtlasErrorBoundary><App /></AtlasErrorBoundary>);
+
+import "./styles/canvas-v5.css";
