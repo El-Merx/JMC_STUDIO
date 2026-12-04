@@ -145,7 +145,15 @@ jobs:
         run: |
           $appDir = Join-Path $env:GITHUB_WORKSPACE 'JMC_Studio_ATLAS\desktop'
           node JMC_Studio_ATLAS/tests/electron-ui-e2e.mjs --electron $env:JMC_BENCH_ELECTRON --app $appDir --evidence ci-evidence 2>&1 | Tee-Object -FilePath ci-evidence/canvas-source-e2e.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) {
+            $exitCode = $LASTEXITCODE
+            $errorLine = Select-String -Path ci-evidence/canvas-source-e2e.log -Pattern 'FAILED:|^ERROR:' | Select-Object -Last 1
+            if ($errorLine) {
+              $message = $errorLine.Line.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Output "::error title=Canvas Electron integration::$message"
+            }
+            exit $exitCode
+          }
       - name: Assemble and verify precompiled payload (ATLAS 4.1.2)
         if: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' || (github.event_name == 'workflow_dispatch' && inputs.package_installer) }}
         shell: pwsh

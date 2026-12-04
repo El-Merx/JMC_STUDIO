@@ -43,8 +43,9 @@ test('Phase 6 CERTIFY TOOL: --backend synthetic explicit self-test writes PASS J
       [scriptPath, '--backend', 'synthetic', '--sample-rate', '48000', '--buffer', '256', '--t04-seconds', '1', '--report', reportFile],
       { cwd: rootDir, encoding: 'utf8', timeout: 20000 }
     );
-    assert.equal(res.status, 0, `Expected exit 0 for explicit synthetic run, got ${res.status}: ${res.stdout}\n${res.stderr}`);
-    const rep = JSON.parse(await fs.readFile(reportFile, 'utf8'));
+    const report = await fs.readFile(reportFile, 'utf8').catch(() => '');
+    assert.equal(res.status, 0, `Expected exit 0 for explicit synthetic run, got ${res.status}: ${res.stdout}\n${res.stderr}\n${report}`);
+    const rep = JSON.parse(report);
     assert.equal(rep.verdict, 'PASS');
     assert.equal(rep.physicalValidated, false, 'Synthetic run MUST NEVER claim physicalValidated=true');
     assert.equal(rep.commercialPluginsValidated, false);
