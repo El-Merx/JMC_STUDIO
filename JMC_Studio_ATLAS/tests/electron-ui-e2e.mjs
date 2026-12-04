@@ -561,7 +561,9 @@ try {
   );
   if (scanInfo.hasFault) throw new Error('QA Fault plugin leaked into JMC Browser!');
 
-  // Insert a VST3 ChannelFX + JMC DSP Parametric EQ into Track 1 from the single JMC Browser
+  // Select Track 1 before inserting FX. Canvas preserves the earlier MIDI selection.
+  await cdp.eval(`document.querySelector('[data-testid="mixer-strip-0"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('[data-testid="mixer-strip-0"]')?.dataset.selected === 'true'`, 'Track 1 selected for test FX');
   await cdp.eval(`(() => {
     const dock = document.querySelector('aside[aria-label="JMC Browser Universal"]');
     const fxRow = [...dock.querySelectorAll('[data-testid]')].find(el => (el.getAttribute('data-testid') || '').includes('ChannelFX'));

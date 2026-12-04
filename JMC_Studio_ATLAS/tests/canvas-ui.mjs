@@ -162,6 +162,11 @@ try {
     await click(polySynth);
     instrumentId = await wait(`fetch('/api/vst3/instances', {headers: {'x-jmc-studio': '1'}})
       .then(response => response.json()).then(data => data.instances.find(instance => instance.instrument && !${JSON.stringify(originalIds)}.includes(instance.instanceId))?.instanceId)`, 'Real VSTi instance not created');
+    await click('[data-testid="mixer-strip-0"]');
+    await evaluate(`[...document.querySelectorAll('[data-testid="atlas-browser-dock"] button')].find(node => node.textContent === 'FX').click()`);
+    await evaluate(`[...document.querySelectorAll('[data-testid*="ChannelFX"][data-testid^="browser-vst3-"] button')].find(node => node.textContent.trim() === '+').click()`);
+    await wait(`document.querySelector('[data-testid="mixer-strip-0"] .jmc-channel-inserts')?.textContent.includes('ChannelFX')`, 'Browser FX was not inserted into the selected channel');
+    await click('[data-signal-kind="midi"]');
   }
   await view('rack');
   await wait('document.querySelector(`[data-testid="signal-dsp-rack"]`) && !document.querySelector(".jmc-console-view")', 'Dedicated rack');
