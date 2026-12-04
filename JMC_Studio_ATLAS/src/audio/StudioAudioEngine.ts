@@ -1067,7 +1067,10 @@ export class StudioAudioEngine {
       (t) =>
         (t.mix.dspChain?.some((s) => s.enabled) ?? false) ||
         (t.mix.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false) ||
-        Boolean(t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed && t.midiClip?.notes?.length) ||
+        Boolean(t.midiClip?.notes?.length && (
+          (t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed) ||
+          t.mix.vstInserts?.some(v => v.isInstrument && v.enabled && !v.bypassed)
+        )) ||
         (t.mix.auxSends?.some((a) => a.enabled) ?? false) ||
         Boolean(t.mix.busId && t.mix.busId !== 'master') ||
         (t.clipRegions?.length ?? 0) > 0 ||
@@ -1186,7 +1189,7 @@ export class StudioAudioEngine {
     const planned = sessionPlaybackPlan(prepared, rangeStart);
     const offlineSources: OfflineTrackSource[] = [];
 
-    for (const { track, buffer, plan } of planned) {
+    for (const { track, buffer, plan, audible } of planned) {
       const hasVstiMidi = Boolean(
         track.midiClip?.notes?.length &&
           (track.mix.vstiInstrument ||
@@ -1209,7 +1212,7 @@ export class StudioAudioEngine {
       offlineSources.push({
         id: track.id,
         name: track.name,
-        muted: track.mix.muted,
+        muted: !audible,
         solo: track.mix.solo,
         volume: faderToGain(track.mix.volume),
         pan: track.mix.pan,
@@ -1225,6 +1228,7 @@ export class StudioAudioEngine {
             : undefined,
         automationLanes: track.automationLanes,
         midiClip: track.midiClip,
+        midiStartSec: track.startSec,
         vstiInstrument: track.mix.vstiInstrument ?? null,
       });
     }
@@ -1239,6 +1243,7 @@ export class StudioAudioEngine {
     const rendered = await renderMixOfflineAsync({
       sampleRate: sr,
       totalFrames,
+      rangeStartSec: rangeStart,
       tracks: offlineSources,
       buses,
       masterDsp,

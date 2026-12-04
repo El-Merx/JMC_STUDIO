@@ -5,7 +5,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,7 @@ import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMix
 import {
   encodeStereoFloat32Wav,
   decodeWavToStereoFloat32,
-  expandMidiClipForVsti,
+  renderVstiTrackViaHost,
 } from '../src/audio/vstGraphBridge.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -71,7 +71,7 @@ function peakIndex(buf) {
   return { idx, peak: best };
 }
 
-test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI (no WAV), and DSP/Routing warnings', async () => {
+test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI (no WAV), and DSP/Routing warnings', async (t) => {
   const port = 34210 + Math.floor(Math.random() * 500);
   const srv = await startLiveServer(port);
   const H = { 'x-jmc-studio': '1' };
@@ -143,22 +143,10 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
       return { left: curL, right: curR, appliedLatencySamples: totalLat };
     };
 
-    const renderVstiTrack = async (track, totalFrames, sr) => {
-      const notes = expandMidiClipForVsti(track.midiClip, 0, totalFrames / sr);
-      const r = await fetch(`${srv.baseUrl}/api/vst3/instances/${synthInst.instanceId}/render`, {
-        method: 'POST',
-        headers: { ...H, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ midiNotes: notes, durationSec: totalFrames / sr, sampleRate: sr }),
-      });
-      assert.equal(r.status, 200);
-      const dec = decodeWavToStereoFloat32(await r.arrayBuffer());
-      const outL = new Float32Array(totalFrames);
-      const outR = new Float32Array(totalFrames);
-      const n = Math.min(totalFrames, dec.left.length);
-      outL.set(dec.left.subarray(0, n));
-      outR.set(dec.right.subarray(0, n));
-      return { left: outL, right: outR };
-    };
+    const nodeFetch = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', (url, options) =>
+      nodeFetch(typeof url === 'string' && url.startsWith('/api/') ? srv.baseUrl + url : url, options)
+    );
 
     // 3. A01: Sine tone + impulse through ChannelFX (-6.02 dB, 64-sample PDC) in parallel with dry impulse track
     const sr = 48000;
@@ -261,43 +249,128 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
 
     // 4. A02: VSTi-only MIDI track (NO WAV, NO camera) with custom non-demo notes + Sustain CC64
     const midiFrames = 48000; // 1.0 s
+    const instrument = {
+      id: 9, name: 'SynthLead', muted: false, solo: false, volume: 1, pan: 0,
+      outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [],
+      vstiInstrument: {
+        instanceId: synthInst.instanceId,
+        pluginUid: `${synthClass.path}#${synthClass.index}`,
+        pluginName: synthInst.name,
+        pluginPath: synthClass.path,
+        isInstrument: true,
+        enabled: true,
+        bypassed: false,
+        latencySamples: 0,
+        parameters: {},
+      },
+      midiClip: {
+        name: 'Custom Lead',
+        ppq: 480,
+        notes: [
+          { id: 'n1', pitch: 69, startSec: 0.2, durationSec: 0.2, velocity: 110, channel: 0 }, // A4 440 Hz
+        ],
+        controls: [
+          { id: 'cc1', type: 'cc', timeSec: 0.15, controller: 64, value: 127, channel: 0 }, // Sustain DOWN
+          { id: 'cc2', type: 'cc', timeSec: 0.75, controller: 64, value: 0, channel: 0 },   // Sustain UP at 0.75s
+        ],
+      },
+    };
     const resVsti = await renderMixOfflineAsync({
       sampleRate: sr,
       totalFrames: midiFrames,
-      tracks: [
-        {
-          id: 9, name: 'SynthLead', muted: false, solo: false, volume: 1, pan: 0,
-          outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [],
-          vstiInstrument: {
-            instanceId: synthInst.instanceId,
-            pluginUid: `${synthClass.path}#${synthClass.index}`,
-            pluginName: synthInst.name,
-            pluginPath: synthClass.path,
-            isInstrument: true,
-            enabled: true,
-            bypassed: false,
-            latencySamples: 0,
-            parameters: {},
-          },
-          midiClip: {
-            name: 'Custom Lead',
-            ppq: 480,
-            notes: [
-              { id: 'n1', pitch: 69, startSec: 0.2, durationSec: 0.2, velocity: 110, channel: 0 }, // A4 440 Hz
-            ],
-            controls: [
-              { id: 'cc1', type: 'cc', timeSec: 0.15, controller: 64, value: 127, channel: 0 }, // Sustain DOWN
-              { id: 'cc2', type: 'cc', timeSec: 0.75, controller: 64, value: 0, channel: 0 },   // Sustain UP at 0.75s
-            ],
-          },
-        },
-      ],
-      renderVstiTrack,
+      tracks: [instrument],
+      renderVstiTrack: renderVstiTrackViaHost,
     });
     const silenceBefore = rms(resVsti.left, 0, 8000);       // 0.00 - 0.16s: silent
     const sustainedTone = rms(resVsti.left, 24000, 32000);  // 0.50 - 0.66s: sustained by CC64!
     assert.ok(silenceBefore < 1e-4, `Expected silence before note onset, got ${silenceBefore}`);
     assert.ok(sustainedTone > 0.02, `Expected real sustained VSTi audio via CC64, got ${sustainedTone}`);
+
+    // The note begins 0.4s into this range (track at 0.7s, note at 0.2s, range from 0.5s).
+    // A constant recording in the same track must survive the instrument render.
+    const rangedTrack = {
+      ...instrument,
+      midiStartSec: 0.7,
+      readBlock: (_start, frames, left, right) => {
+        left.fill(0.1, 0, frames);
+        right.fill(0.1, 0, frames);
+      },
+    };
+    const rangeStart = 0.5;
+    const ranged = await renderMixOfflineAsync({
+      sampleRate: sr,
+      totalFrames: midiFrames,
+      tracks: [rangedTrack],
+      renderVstiTrack: (track, frames, rate, signal) =>
+        renderVstiTrackViaHost(track, frames, rate, signal, rangeStart),
+    });
+    const recordedLevel = ranged.left[0];
+    assert.ok(recordedLevel > 0.05, 'The recorded input must reach the master');
+    const instrumentOnly = ranged.left.map(sample => sample - recordedLevel);
+    assert.ok(rms(instrumentOnly, 0, Math.round(sr * 0.39)) < 1e-5);
+    assert.ok(rms(instrumentOnly, Math.round(sr * 0.45), Math.round(sr * 0.65)) > 0.02);
+    await assert.rejects(
+      renderVstiTrackViaHost({
+        ...rangedTrack,
+        vstiInstrument: { ...instrument.vstiInstrument, missingOnSystem: true },
+      }, midiFrames, sr, undefined, rangeStart),
+      /falta el instrumento/
+    );
+
+    const automated = await renderMixOfflineAsync({
+      sampleRate: sr,
+      totalFrames: 512,
+      rangeStartSec: 1,
+      tracks: [{
+        ...rangedTrack,
+        midiClip: undefined,
+        automationLanes: [{
+          target: 'volume',
+          enabled: true,
+          points: [{ timeSec: 0, value: 1 }, { timeSec: 1, value: 0 }],
+        }],
+      }],
+      masterVst: [vstSlot],
+      processVstChain,
+    });
+    assert.equal(rms(automated.left), 0, 'Master VST rendering must use automation at the range start');
+
+    const ffmpeg = process.env.JMC_FFMPEG || 'ffmpeg';
+    assert.equal(spawnSync(ffmpeg, ['-version'], { stdio: 'ignore' }).status, 0);
+    const nativeRender = '/api/native-render';
+    const request = async (route, method, body) => {
+      const response = await fetch(route, { method, headers: H, body });
+      assert.ok(response.ok, `${method} ${route}: ${response.status}`);
+      return response;
+    };
+    const width = 320, height = 240, fps = 30;
+    for (const mix of [resVsti, ranged]) {
+      const { id } = await (await request(nativeRender, 'POST', JSON.stringify({
+        width, height, fps, count: fps, videoRate: 1500000, audioRate: 192000, encoder: 'cpu',
+      }))).json();
+      const job = `${nativeRender}/${id}`;
+      try {
+        await request(`${job}/audio`, 'PUT', encodeStereoFloat32Wav(mix.left, mix.right, sr));
+        for (let start = 0; start < fps; start += 4) {
+          const count = Math.min(4, fps - start);
+          await request(`${job}/video?start=${start}&count=${count}`, 'POST', Buffer.alloc(width * height * count * 4));
+        }
+        await request(`${job}/finish`, 'POST');
+        const download = await request(`${job}/download`, 'GET');
+        const decoded = spawnSync(ffmpeg, ['-v', 'error', '-i', 'pipe:0', '-vn', '-f', 'f32le', '-ac', '1', '-ar', String(sr), 'pipe:1'], {
+          input: Buffer.from(await download.arrayBuffer()),
+          timeout: 10000,
+        });
+        assert.equal(decoded.status, 0, decoded.stderr.toString());
+        const samples = new Float32Array(decoded.stdout.buffer, decoded.stdout.byteOffset, decoded.stdout.length / 4);
+        assert.ok(samples.length >= sr * 0.64);
+        const segment = samples.subarray(Math.round(sr * 0.52), Math.round(sr * 0.64));
+        const mean = segment.reduce((sum, value) => sum + value, 0) / segment.length;
+        assert.ok(rms(segment.map(value => value - mean)) > 0.02, 'MP4 audio must contain audible VSTi output');
+      } finally {
+        await request(job, 'DELETE');
+      }
+    }
   } finally {
     await srv.close();
   }

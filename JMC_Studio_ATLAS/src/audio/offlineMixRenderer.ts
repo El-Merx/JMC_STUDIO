@@ -38,12 +38,14 @@ export interface OfflineTrackSource extends TrackRouteInput {
   automationLanes?: readonly AutomationLane[];
   /** Optional MIDI clip & VSTi slot for virtual instrument synthesis. */
   midiClip?: MidiTrackClip;
+  midiStartSec?: number;
   vstiInstrument?: VstPluginSlot | null;
 }
 
 export interface OfflineMixOptions {
   sampleRate: number;
   totalFrames: number;
+  rangeStartSec?: number;
   blockSize?: number;
   tracks: readonly OfflineTrackSource[];
   buses?: readonly MixBusConfig[];
@@ -115,6 +117,18 @@ function readTrackSource(
     outL[i] = idx < srcLen ? srcL![idx] : 0;
     outR[i] = idx < srcLen ? srcR![idx] : 0;
   }
+}
+
+function automatedTrackMix(track: OfflineTrackSource, timeSec: number) {
+  let volume = track.volume;
+  let pan = track.pan;
+  for (const lane of track.automationLanes ?? []) {
+    const value = evaluateAutomation(lane, timeSec);
+    if (value === null) continue;
+    if (lane.target === 'volume') volume = value > 2 ? value / 80 : value;
+    if (lane.target === 'pan') pan = Math.max(-1, Math.min(1, value));
+  }
+  return { volume, pan };
 }
 
 function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
@@ -228,7 +242,7 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
       busAccumR.get(key)!.fill(0, 0, n);
     }
 
-    const blockTimeSec = pos / fs;
+    const blockTimeSec = (opts.rangeStartSec ?? 0) + pos / fs;
 
     // 1. Process each active track -> destination bus / master + aux sends
     for (const t of activeTracks) {
@@ -251,22 +265,8 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
         trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
       }
 
-      let trackVol = t.volume;
-      let trackPan = t.pan;
-      if (t.automationLanes?.length) {
-        for (const lane of t.automationLanes) {
-          if (!lane.enabled || !lane.points.length) continue;
-          if (lane.target === 'volume') {
-            const v = evaluateAutomation(lane, blockTimeSec);
-            if (v !== null) trackVol = v > 2 ? v / 80 : v;
-          } else if (lane.target === 'pan') {
-            const v = evaluateAutomation(lane, blockTimeSec);
-            if (v !== null) trackPan = Math.max(-1, Math.min(1, v));
-          }
-        }
-      }
-
-      const [panL, panR] = equalPowerPanGains(trackPan);
+      const { volume: trackVol, pan } = automatedTrackMix(t, blockTimeSec);
+      const [panL, panR] = equalPowerPanGains(pan);
       const gainL = trackVol * panL;
       const gainR = trackVol * panR;
 
@@ -452,7 +452,15 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     if (trackHasVsti && opts.renderVstiTrack) {
       const synth = await opts.renderVstiTrack(t, totalFrames, fs, opts.signal);
       if (synth) {
-        if (!workL || !workR) {
+        if (t.readBlock) {
+          workL = new Float32Array(totalFrames);
+          workR = new Float32Array(totalFrames);
+          t.readBlock(0, totalFrames, workL, workR);
+          for (let i = 0; i < totalFrames; i++) {
+            workL[i] += synth.left[i] ?? 0;
+            workR[i] += synth.right[i] ?? 0;
+          }
+        } else if (!workL || !workR) {
           workL = synth.left;
           workR = synth.right;
         } else {
@@ -577,7 +585,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         busAccumL.get(key)!.fill(0, 0, n);
         busAccumR.get(key)!.fill(0, 0, n);
       }
-      const blockTimeSec = pos / fs;
+      const blockTimeSec = (opts.rangeStartSec ?? 0) + pos / fs;
 
       for (const t of activeTracks) {
         readTrackSource(t, pos, n, blkL, blkR);
@@ -596,21 +604,8 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         if (effDsp.length > 0) {
           trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
         }
-        let trackVol = t.volume;
-        let trackPan = t.pan;
-        if (t.automationLanes?.length) {
-          for (const lane of t.automationLanes) {
-            if (!lane.enabled || !lane.points.length) continue;
-            if (lane.target === 'volume') {
-              const v = evaluateAutomation(lane, blockTimeSec);
-              if (v !== null) trackVol = v > 2 ? v / 80 : v;
-            } else if (lane.target === 'pan') {
-              const v = evaluateAutomation(lane, blockTimeSec);
-              if (v !== null) trackPan = Math.max(-1, Math.min(1, v));
-            }
-          }
-        }
-        const [panL, panR] = equalPowerPanGains(trackPan);
+        const { volume: trackVol, pan } = automatedTrackMix(t, blockTimeSec);
+        const [panL, panR] = equalPowerPanGains(pan);
         const gainL = trackVol * panL;
         const gainR = trackVol * panR;
 
@@ -749,9 +744,11 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         }
       }
       if (effDsp.length > 0) rack.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
-      const [panL, panR] = equalPowerPanGains(t.pan);
-      const gainL = t.volume * panL;
-      const gainR = t.volume * panR;
+      const blockTimeSec = (opts.rangeStartSec ?? 0) + pos / fs;
+      const { volume: trackVol, pan } = automatedTrackMix(t, blockTimeSec);
+      const [panL, panR] = equalPowerPanGains(pan);
+      const gainL = trackVol * panL;
+      const gainR = trackVol * panR;
 
       (t.auxSends ?? []).forEach((send, idx) => {
         if (!send.enabled || !busMap.has(send.busId) || send.level <= 0) return;
@@ -761,7 +758,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         const accL = nodeBufL.get(send.busId)!;
         const accR = nodeBufR.get(send.busId)!;
         const sendNorm = send.level > 1 ? send.level / 100 : send.level;
-        const lvl = sendNorm * (send.preFader ? 1 : t.volume);
+        const lvl = sendNorm * (send.preFader ? 1 : trackVol);
         for (let i = 0; i < n; i++) { accL[pos + i] += dlyL[i] * lvl; accR[pos + i] += dlyR[i] * lvl; }
       });
 

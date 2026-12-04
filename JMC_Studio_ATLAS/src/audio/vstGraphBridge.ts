@@ -281,18 +281,21 @@ export async function renderVstiTrackViaHost(
   if (!track.midiClip?.notes?.length) return null;
   const vsti =
     track.vstiInstrument ??
-    track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed && !v.missingOnSystem) ??
+    track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed) ??
     null;
-  if (!vsti || !vsti.enabled || vsti.bypassed || vsti.missingOnSystem) return null;
+  if (!vsti || !vsti.enabled || vsti.bypassed) return null;
 
-  const durationSec = Math.max(0.05, totalFrames / sampleRate);
-  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec, durationSec);
+  const durationSec = totalFrames / sampleRate;
+  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec - (track.midiStartSec ?? 0), durationSec);
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
+  if (vsti.missingOnSystem) {
+    throw new Error(`No se puede exportar "${track.name}": falta el instrumento "${vsti.pluginName}".`);
+  }
 
   const instanceId = await ensureVstSlotInstance(vsti, sampleRate, track.id);
-  const rendered = await renderVst3Midi(instanceId, notes, durationSec, sampleRate, signal);
+  const rendered = await renderVst3Midi(instanceId, notes, Math.max(0.05, durationSec), sampleRate, signal);
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);
