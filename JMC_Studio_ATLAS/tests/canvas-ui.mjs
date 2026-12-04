@@ -13,9 +13,14 @@ await new Promise((resolve, reject) => {
 const pending = new Map();
 const errors = [];
 let sequence = 0;
+let acceptTakeDelete = false;
 socket.addEventListener('message', ({data}) => {
   const message = JSON.parse(data);
   if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails);
+  if (message.method === 'Page.javascriptDialogOpening' && acceptTakeDelete && message.params.type === 'confirm') {
+    acceptTakeDelete = false;
+    void send('Page.handleJavaScriptDialog', {accept: true});
+  }
   const request = pending.get(message.id);
   if (!request) return;
   pending.delete(message.id);
@@ -52,6 +57,7 @@ const edit = async name => {
 };
 try {
   await send('Runtime.enable');
+  await send('Page.enable');
   await send('Storage.clearDataForOrigin', {origin: new URL(base).origin, storageTypes: 'all'});
   await send('Page.navigate', {url: base});
   await wait('document.querySelector(".canvas-v5") !== null', 'React did not mount');
@@ -90,7 +96,18 @@ try {
     await send('DOM.setFileInputFiles', {nodeId, files: [process.env.JMC_CANVAS_FIXTURE]});
     await wait('Boolean(document.querySelector(`[data-testid="video-tile-0"][data-has-take="true"] video`))', 'Fixture video did not load');
     await evaluate('void (window.__canvasVideo = document.querySelector(`[data-testid="video-tile-0"] video`))');
+    const rehearsalOptions = await evaluate(`[...document.querySelector('[aria-label="Preconteo de ensayo"]').options].map(option => option.value)`);
+    assert.deepEqual(rehearsalOptions, ['off', 'countdown_321', '1_bar', '2_bars']);
+    const recordingCountIn = await evaluate(`document.querySelector('[aria-label="Preconteo de grabación de toma"]').value`);
+    await evaluate(`(() => {
+      const control = document.querySelector('[aria-label="Preconteo de ensayo"]');
+      control.value = 'countdown_321';
+      control.dispatchEvent(new Event('change', {bubbles: true}));
+    })()`);
+    assert.equal(await evaluate(`document.querySelector('[aria-label="Preconteo de grabación de toma"]').value`), recordingCountIn);
     await click('.canvas-transport button[aria-label^="Reproducir"]');
+    await wait(`Boolean(document.querySelector('output[aria-label="Pulso del preconteo de ensayo"]'))`, 'Rehearsal countdown did not run');
+    assert.equal(await evaluate(`document.querySelector('.canvas-v5').dataset.transport`), 'stopped');
     const start = await wait('window.__canvasVideo.currentTime > 0.15 && window.__canvasVideo.currentTime', 'Fixture never started');
     await view('mix');
     await wait(`window.__canvasVideo.currentTime > ${start + .15}`, 'Media clock did not advance after leaving Canvas');
@@ -106,6 +123,16 @@ try {
   await edit('Video');
   await wait('!document.querySelector(".jmc-stage").hidden && !document.querySelector(".jmc-editor-workspace")', 'Video-only edit');
   assert.equal(await evaluate('window.__canvasStage === document.querySelector(`[data-testid="multitrack-stage"]`)'), true);
+  if (process.env.JMC_CANVAS_FIXTURE) {
+    await view('record');
+    await click('[data-testid="video-tile-0"] .canvas-select-take');
+    acceptTakeDelete = true;
+    await evaluate(`[...document.querySelectorAll('[aria-label="Inspector de toma"] button')].find(button => button.textContent === 'Eliminar').click()`);
+    await wait(`document.querySelector('[data-testid="video-tile-0"]').dataset.hasTake === 'false'`, 'Selected take was not removed');
+    assert.equal(await evaluate(`document.querySelector('.canvas-transport button[aria-label^="Reproducir"]').disabled`), true);
+    assert.equal(acceptTakeDelete, false);
+    console.log('Optional rehearsal and confirmed take deletion passed.');
+  }
   await view('mix');
   await wait('document.querySelectorAll(`[data-testid="signal-console"]`).length === 1', 'Single mixer');
   await click('[data-testid="status-toggle-trace"]');

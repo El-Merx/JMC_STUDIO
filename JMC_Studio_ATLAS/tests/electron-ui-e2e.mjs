@@ -470,7 +470,7 @@ try {
 
   const tabAudit = await cdp.eval(`(() => {
     const nav = document.querySelector('nav.jmc-fx-nav');
-    const labels = [...(nav?.querySelectorAll('[data-testid^=nav-ws-]') || [])].map(b => b.textContent?.trim() || '');
+    const labels = [...(nav?.querySelectorAll('button') || [])].map(b => b.textContent?.trim() || '');
     const forbidden = ['Consola', 'Native FX', 'SIGNAL DSP', 'VST3 / VSTi'].filter(f => labels.includes(f));
     return { labels, forbidden };
   })()`);
