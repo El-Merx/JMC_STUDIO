@@ -285,6 +285,7 @@ export function createVstCatalogManager(storageDir) {
   let state = {
     version: 1,
     customRoots: [],
+    disabledRoots: [],
     favorites: [],
     modules: {}, // canonicalPath -> { path, format, arch, size, mtimeMs, status, reason, scannedAt, classes: [...] }
   };
@@ -297,6 +298,7 @@ export function createVstCatalogManager(storageDir) {
           state = {
             version: 1,
             customRoots: Array.isArray(parsed.customRoots) ? parsed.customRoots.filter((r) => typeof r === 'string') : [],
+            disabledRoots: Array.isArray(parsed.disabledRoots) ? parsed.disabledRoots.filter((r) => typeof r === 'string') : [],
             favorites: Array.isArray(parsed.favorites) ? parsed.favorites.filter((f) => typeof f === 'string') : [],
             modules: parsed.modules && typeof parsed.modules === 'object' ? parsed.modules : {},
           };
@@ -330,9 +332,12 @@ export function createVstCatalogManager(storageDir) {
     finishedAt: 0,
   };
 
-  function allRoots() {
+  const norm = (s) => (process.platform === 'win32' ? String(s).toLowerCase() : String(s));
+
+  function allRoots({ includeDisabled = false } = {}) {
     const set = new Set([...defaultScanRoots(), ...state.customRoots]);
-    return [...set].filter((r) => fs.existsSync(r));
+    const disabled = new Set(state.disabledRoots.map(root => norm(realPathSafe(root))));
+    return [...set].filter(root => fs.existsSync(root) && (includeDisabled || !disabled.has(norm(realPathSafe(root)))));
   }
 
   function addCustomRoot(folder) {
@@ -348,8 +353,19 @@ export function createVstCatalogManager(storageDir) {
   function removeCustomRoot(folder) {
     const canon = realPathSafe(folder);
     state.customRoots = state.customRoots.filter((r) => realPathSafe(r) !== canon);
+    state.disabledRoots = state.disabledRoots.filter(root => norm(realPathSafe(root)) !== norm(canon));
     savePersisted();
     return state.customRoots;
+  }
+
+  function setCustomRootEnabled(folder, enabled) {
+    const canon = norm(realPathSafe(folder));
+    const root = state.customRoots.find(candidate => norm(realPathSafe(candidate)) === canon);
+    if (!root) throw Error('La carpeta no está entre las rutas personalizadas.');
+    state.disabledRoots = state.disabledRoots.filter(candidate => norm(realPathSafe(candidate)) !== canon);
+    if (!enabled) state.disabledRoots.push(root);
+    savePersisted();
+    return buildCatalogView();
   }
 
   function toggleFavorite(uid) {
@@ -548,7 +564,6 @@ export function createVstCatalogManager(storageDir) {
 
   function buildCatalogView(roots = allRoots()) {
     const allowFault = process.env.JMC_ALLOW_FAULT_PLUGIN === '1';
-    const norm = (s) => (process.platform === 'win32' ? String(s).toLowerCase() : String(s));
     const realRoots = roots.map((r) => norm(realPathSafe(r)));
     const resolvedRoots = roots.map((r) => norm(path.resolve(r)));
     const entries = Object.values(state.modules).filter((m) => {
@@ -570,6 +585,7 @@ export function createVstCatalogManager(storageDir) {
       ok: true,
       roots,
       customRoots: state.customRoots,
+      disabledRoots: state.disabledRoots,
       favorites: state.favorites,
       plugins: pluginsCompat,
       catalog: entries,
@@ -590,6 +606,7 @@ export function createVstCatalogManager(storageDir) {
     allRoots,
     addCustomRoot,
     removeCustomRoot,
+    setCustomRootEnabled,
     toggleFavorite,
     scanAll,
     retryModule,

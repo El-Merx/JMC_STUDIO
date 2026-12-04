@@ -147,7 +147,7 @@ export function vstHostApi(opts = {}) {
   }
 
   function allowedRoots() {
-    return catalog.allRoots();
+    return catalog.allRoots({ includeDisabled: true });
   }
 
   function appendGuiLog(sess, line) {
@@ -545,6 +545,18 @@ export function vstHostApi(opts = {}) {
         }
       }
 
+      if (p === '/api/vst3/roots/enabled' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
+        if (typeof body.folder !== 'string' || typeof body.enabled !== 'boolean') {
+          return sendJson(res, 400, { ok: false, message: 'Selecciona una ruta y su estado.' });
+        }
+        try {
+          return sendJson(res, 200, catalog.setCustomRootEnabled(body.folder, body.enabled));
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, message: error.message });
+        }
+      }
+
       if (p === '/api/vst3/roots' && req.method === 'DELETE') {
         const body = JSON.parse((await readBody(req, 64 * 1024)).toString('utf8'));
         const customRoots = catalog.removeCustomRoot(String(body.folder || ''));
@@ -577,7 +589,7 @@ export function vstHostApi(opts = {}) {
           }
         }
         const forceFull = url.searchParams.get('full') === '1';
-        const result = await catalog.scanAll({ roots: allowedRoots(), forceFull });
+        const result = await catalog.scanAll({ roots: catalog.allRoots(), forceFull });
         return sendJson(res, 200, result);
       }
 

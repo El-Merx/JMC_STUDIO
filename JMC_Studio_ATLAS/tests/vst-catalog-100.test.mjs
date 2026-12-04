@@ -98,3 +98,30 @@ test('LIVE-02: 100+ mixed candidates scan isolates bad modules, classifies x86/V
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Disabled recursive VST roots survive restart and can be removed without deleting plugins', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jmc-vst-root-'));
+  const scanRoot = path.join(tmp, 'plugins');
+  const plugin = path.join(scanRoot, 'Nested', 'Legacy32.vst3');
+  const catalogDir = path.join(tmp, 'catalog');
+  try {
+    writeFakePe(plugin, 0x014c);
+    let catalog = createVstCatalogManager(catalogDir);
+    const root = catalog.addCustomRoot(scanRoot);
+    const first = await catalog.scanAll({ roots: [root] });
+    assert.equal(first.catalog.filter(module => module.path === plugin).length, 1);
+    catalog.setCustomRootEnabled(root, false);
+    catalog = createVstCatalogManager(catalogDir);
+    assert.ok(catalog.getCatalog().disabledRoots.includes(root));
+    assert.ok(!catalog.allRoots().includes(root));
+    assert.ok(catalog.allRoots({ includeDisabled: true }).includes(root));
+    assert.ok(!catalog.getCatalog().catalog.some(module => module.path === plugin));
+    catalog.setCustomRootEnabled(root, true);
+    assert.ok(catalog.getCatalog().catalog.some(module => module.path === plugin));
+    catalog.removeCustomRoot(root);
+    assert.ok(!catalog.getCatalog().catalog.some(module => module.path === plugin));
+    assert.ok(fs.existsSync(plugin));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

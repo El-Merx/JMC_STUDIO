@@ -11,6 +11,7 @@ import {
   cancelVst3Scan,
   getVst3CatalogReport,
   removeVst3Root,
+  setVst3RootEnabled,
   retryVst3Module,
   scanVst3Plugins,
   toggleVst3Favorite,
@@ -94,16 +95,41 @@ export function PluginBrowserDrawer({
     }
   }
 
-  async function handleAddFolder() {
-    if (!newFolder.trim()) return;
+  async function handleAddFolder(folder = newFolder) {
+    if (!folder.trim()) return;
     setBusy(true);
     setErr('');
     try {
-      await addVst3Root(newFolder.trim());
+      await addVst3Root(folder.trim());
       setNewFolder('');
       await handleScan(false);
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Carpeta VST3 inválida.');
+      setBusy(false);
+    }
+  }
+
+  const chooseFolder = (window as Window & { atlasDesktop?: { chooseVstFolder: () => Promise<string | null> } }).atlasDesktop?.chooseVstFolder;
+  async function handleChooseFolder() {
+    if (!chooseFolder) return;
+    try {
+      const folder = await chooseFolder();
+      if (folder) await handleAddFolder(folder);
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'No se pudo abrir el selector de carpetas.');
+    }
+  }
+
+  async function handleEnableFolder(folder: string, enabled: boolean) {
+    setBusy(true);
+    setErr('');
+    try {
+      const next = await setVst3RootEnabled(folder, enabled);
+      onCatalogUpdated(next);
+      if (enabled) await handleScan(false);
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'No se pudo actualizar la ruta.');
+    } finally {
       setBusy(false);
     }
   }
@@ -217,11 +243,20 @@ export function PluginBrowserDrawer({
             Informe JSON
           </button>
         </div>
+        <button type="button" disabled={busy || !chooseFolder} onClick={() => void handleChooseFolder()}
+          title={chooseFolder ? 'Añadir ruta para el escáner' : 'Selector disponible en ATLAS para Windows. Escribe la ruta en el campo anterior.'}>
+          Elegir carpeta…
+        </button>
         {(catalog?.customRoots ?? []).length > 0 && (
           <div className="space-y-0.5 pt-1 border-t border-[#303742]">
             {(catalog?.customRoots ?? []).map((r) => (
               <div key={r} className="flex items-center justify-between gap-1 text-[9px] text-[#A7B2C2]">
                 <span className="truncate font-mono" title={r}>{r}</span>
+                <label title="Incluir subcarpetas en el escaneo">
+                  <input type="checkbox" disabled={busy} aria-label={`Escanear ${r}`}
+                    checked={!catalog?.disabledRoots?.includes(r)}
+                    onChange={event => void handleEnableFolder(r, event.target.checked)} /> Activa
+                </label>
                 <button type="button" disabled={busy} onClick={() => void handleRemoveFolder(r)} className="text-[#EF535F]">Quitar</button>
               </div>
             ))}

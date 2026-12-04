@@ -82,6 +82,7 @@ export interface VstCatalogResponse {
   ok: boolean;
   roots: string[];
   customRoots?: string[];
+  disabledRoots?: string[];
   favorites?: string[];
   plugins: ScannedVstPlugin[];
   catalog?: VstCatalogEntry[];
@@ -105,6 +106,13 @@ export function addVst3Root(folder: string) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ folder }),
+  });
+}
+
+export function setVst3RootEnabled(folder: string, enabled: boolean) {
+  return jsonFetch<VstCatalogResponse>('/api/vst3/roots/enabled', {
+    method: 'POST',
+    body: JSON.stringify({ folder, enabled }),
   });
 }
 
