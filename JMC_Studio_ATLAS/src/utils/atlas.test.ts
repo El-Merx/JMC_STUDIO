@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {cachedWavePath,wavePath,recordingAnchor,mapSequential,uiInterval} from './atlas';
+import {cachedWavePath,wavePath,recordingAnchor,mapSequential,uiInterval,shouldSuspendPreview} from './atlas';
 test('late camera never shifts audible count-in anchor',()=>{assert.equal(recordingAnchor(10,9.91),10);assert.equal(recordingAnchor(10,9.96),10);assert.equal(recordingAnchor(10,9.99),null);assert.equal(recordingAnchor(10,10.1),null);assert.equal(recordingAnchor(NaN,0),null);});
 test('cached SVG path exact and invalidates amplitude and offset',()=>{const p=Float32Array.of(.1,.5,1);for(const a of [1,2,4])for(const s of [0,-5,5]){assert.equal(cachedWavePath(p,a,s),wavePath(p,a,s));assert.equal(cachedWavePath(p,a,s),wavePath(p,a,s));}assert.equal(cachedWavePath(null,1,0),'');});
 test('project decode sequential with order and no overlapping decodes',async()=>{let active=0,max=0;const result=await mapSequential([3,2,1],async n=>{max=Math.max(max,++active);await new Promise(r=>setTimeout(r,1));active--;return n*2;});assert.deepEqual(result,[6,4,2]);assert.equal(max,1);});
@@ -16,3 +16,5 @@ test('warmup timeout stops encoder and rejects before count-in',async()=>{const 
 test('warmup error cleans up',async()=>{const {rec,stops}=mockRecorder('error');await assert.rejects(warmRecorder(rec,100),/codificador/);assert.equal(stops(),1);});
 import {assertProjectSchema,PROJECT_SCHEMA_VERSION} from './projectStorage';
 test('legacy unversioned and current schema readable, future schema rejected',()=>{assert.equal(PROJECT_SCHEMA_VERSION,1);assert.doesNotThrow(()=>assertProjectSchema({}));assert.doesNotThrow(()=>assertProjectSchema({schemaVersion:1}));assert.throws(()=>assertProjectSchema({schemaVersion:2}),/incompatible/);assert.throws(()=>assertProjectSchema({schemaVersion:0}));});
+
+test('single camera preview releases only hidden PCM-backed visual decoders',()=>{assert.equal(shouldSuspendPreview(null,1,true),false);assert.equal(shouldSuspendPreview(1,1,true),false);assert.equal(shouldSuspendPreview(1,2,true),true);assert.equal(shouldSuspendPreview(1,2,false),false);});

@@ -13,3 +13,8 @@ export function recordingAnchor(downbeat:number,now:number,lead=.04):number|null
 }
 export async function mapSequential<T,R>(items:readonly T[],map:(item:T,index:number)=>Promise<R>):Promise<R[]> {const out:R[]=[];for(let i=0;i<items.length;i++)out.push(await map(items[i],i));return out;}
 export function uiInterval():number {const hz=(globalThis as any).JMCOrigin?.getProfile()?.hz;return hz===15?64:hz===60?15:33;}
+
+/** Suspend only a non-selected visual decoder with independently owned PCM. */
+export function shouldSuspendPreview(singleTrackId:number|null,trackId:number,hasIndependentPcm:boolean):boolean {
+ return hasIndependentPcm && singleTrackId!==null && trackId!==singleTrackId;
+}

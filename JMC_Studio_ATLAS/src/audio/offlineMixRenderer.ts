@@ -16,6 +16,7 @@ import type {
   VstPluginSlot,
 } from '../types/studio';
 import { evaluateAutomationLane as evaluateAutomation } from '../utils/clipEditing';
+import { faderToGain } from '../utils/audioMath';
 import { SignalMeterSuite, type SignalMeterSnapshot } from './lufsCorrelationMeter';
 import { SignalDspRack } from './signalDspRack';
 import {
@@ -126,7 +127,7 @@ function automatedTrackMix(track: OfflineTrackSource, timeSec: number) {
   for (const lane of track.automationLanes ?? []) {
     const value = evaluateAutomation(lane, timeSec);
     if (value === null) continue;
-    if (lane.target === 'volume') volume = value > 2 ? value / 80 : value;
+    if (lane.target === 'volume') volume = lane.max > 2 || value > 2 ? faderToGain(value) : value;
     if (lane.target === 'pan') pan = Math.max(-1, Math.min(1, value));
   }
   return { volume, pan };
@@ -280,7 +281,7 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
         getDelay(edgeKey).process(srcL.subarray(0, n), srcR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
         const accL = busAccumL.get(send.busId)!;
         const accR = busAccumR.get(send.busId)!;
-        const sendNorm = send.level > 1 ? send.level / 100 : send.level;
+        const sendNorm = Math.max(0, Math.min(100, send.level)) / 100;
         const lvl = sendNorm * (send.preFader ? 1 : trackVol);
         for (let i = 0; i < n; i++) {
           accL[i] += dlyL[i] * lvl;
@@ -315,7 +316,7 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
         busRacks.get(nodeId)!.processBlock(bL, bR, b.dspChain);
       }
       const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
-      const busGain = b.volume > 2 ? b.volume / 80 : b.volume;
+      const busGain = faderToGain(b.volume);
       const gL = (busGain ?? 1) * pL;
       const gR = (busGain ?? 1) * pR;
       for (let i = 0; i < n; i++) {
@@ -626,7 +627,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
           getDelay(edgeKey).process(srcL.subarray(0, n), srcR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
           const accL = busAccumL.get(send.busId)!;
           const accR = busAccumR.get(send.busId)!;
-          const sendNorm = send.level > 1 ? send.level / 100 : send.level;
+          const sendNorm = Math.max(0, Math.min(100, send.level)) / 100;
           const lvl = sendNorm * (send.preFader ? 1 : trackVol);
           for (let i = 0; i < n; i++) {
             accL[i] += dlyL[i] * lvl;
@@ -657,7 +658,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         const bR = busAccumR.get(nodeId)!.subarray(0, n);
         if (b.dspChain?.length) busRacks.get(nodeId)!.processBlock(bL, bR, b.dspChain);
         const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
-        const busGain = b.volume > 2 ? b.volume / 80 : b.volume;
+        const busGain = faderToGain(b.volume);
         const gL = (busGain ?? 1) * pL;
         const gR = (busGain ?? 1) * pR;
         for (let i = 0; i < n; i++) { bL[i] *= gL; bR[i] *= gR; }
@@ -766,7 +767,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         auxDelays[idx].process(srcL.subarray(0, n), srcR.subarray(0, n), dlyL.subarray(0, n), dlyR.subarray(0, n));
         const accL = nodeBufL.get(send.busId)!;
         const accR = nodeBufR.get(send.busId)!;
-        const sendNorm = send.level > 1 ? send.level / 100 : send.level;
+        const sendNorm = Math.max(0, Math.min(100, send.level)) / 100;
         const lvl = sendNorm * (send.preFader ? 1 : trackVol);
         for (let i = 0; i < n; i++) { accL[pos + i] += dlyL[i] * lvl; accR[pos + i] += dlyR[i] * lvl; }
       });
@@ -815,7 +816,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       `bus:${nodeId}`, nodeBufL.get(nodeId)!, nodeBufR.get(nodeId)!, b.inserts, b.dspChain, b.vstInserts,
     );
     const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
-    const busGain = b.volume > 2 ? b.volume / 80 : b.volume;
+    const busGain = faderToGain(b.volume);
     const gL = (busGain ?? 1) * pL;
     const gR = (busGain ?? 1) * pR;
     for (let i = 0; i < renderFrames; i++) { bL[i] *= gL; bR[i] *= gR; }

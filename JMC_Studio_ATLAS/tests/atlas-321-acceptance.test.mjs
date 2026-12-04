@@ -459,3 +459,22 @@ test('Export legacy channel EQ uses real SIGNAL parametric gain keys', () => {
   const ratio = rms(boosted.left,12000) / rms(plain.left,12000);
   assert.ok(ratio > 2.5 && ratio < 4.2, '12 dB low shelf must affect exported PCM; ratio='+ratio);
 });
+
+test('Export bus faders and aux percentages match the studio controls', async () => {
+  const sampleRate=48000,totalFrames=2048;
+  const tone=new Float32Array(totalFrames).fill(0.1);
+  const track={id:1,name:'Voice',muted:false,solo:false,volume:1,pan:0,outputBusId:'b',auxSends:[],dspSlots:[],vstSlots:[],left:tone,right:tone};
+  const bus={id:'b',name:'Bus',kind:'group',color:'#fff',volume:80,pan:0,muted:false,solo:false,targetBusId:'master'};
+  const render=(volume)=>renderMixOffline({sampleRate,totalFrames,tracks:[track],buses:[{...bus,volume}]});
+  const unity=rms(render(80).left,256);
+  assert.ok(unity>0.03);
+  assert.ok(Math.abs(rms(render(40).left,256)/unity-Math.pow(0.5,2.2))<1e-6);
+  assert.ok(Math.abs(rms(render(100).left,256)/unity-Math.pow(10,6/20))<1e-6);
+  assert.ok(rms(render(1).left,256)/unity<0.001,'1 on the 0–100 bus fader is not unity');
+  const aux=(level)=>renderMixOffline({sampleRate,totalFrames,tracks:[{...track,outputBusId:'master',auxSends:[{busId:'b',enabled:true,preFader:true,level}]}],buses:[bus]});
+  const dry=aux(0).left,one=aux(1).left,full=aux(100).left;
+  const ratio=(one[1000]-dry[1000])/(full[1000]-dry[1000]);
+  assert.ok(Math.abs(ratio-0.01)<1e-5,'1 percent send must not become 100 percent');
+  const asyncMix=await renderMixOfflineAsync({sampleRate,totalFrames,tracks:[track],buses:[{...bus,volume:40}]});
+  assert.deepEqual(asyncMix.left,render(40).left);
+});

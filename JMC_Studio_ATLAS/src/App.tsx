@@ -5,7 +5,7 @@ import versionInfo from '../version.json';
 import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
 import { nativeMasterClock } from './audio/nativeMasterClock';
 import { unifiedEngineClient } from './audio/unifiedEngineClient';
-import {mapSequential,recordingAnchor,uiInterval} from "./utils/atlas";
+import {mapSequential,recordingAnchor,uiInterval,shouldSuspendPreview} from "./utils/atlas";
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
 import { origin } from './utils/originRuntime';
@@ -517,6 +517,12 @@ export default function App() {
   const referenceBeatGridRef = useRef<MeterBeatGrid | null>(null);
 
   const cameraTracks = useMemo(() => cameras(tracks, template), [tracks, template]);
+  // A user-selected single camera can release other PCM-backed video decoders.
+  // Do not suspend media that supplies audio, or alter transport/capture timing.
+  const singlePreviewTrackRef = useRef<number|null>(null);
+  const suspendedPreviewRef = useRef(new WeakSet<HTMLVideoElement>());
+  singlePreviewTrackRef.current = workspace === 'record' && captureScope === 'take' && !fullPreview &&
+    cameraTracks.some(t => t.id === selectedTrackId) ? selectedTrackId : null;
   const syncTrack=cameraTracks.find(t=>t.id===selectedTrackId&&t.videoUrl);
   const visualTrack=syncTrack ?? (editMode==='video' ? cameraTracks.find(t=>t.videoUrl) : undefined);
   const activeTracks = useMemo(() => sessionChannels(tracks, template).map(playbackClipTrack), [tracks, template]);
@@ -1533,6 +1539,12 @@ export default function App() {
         if(audioOnlyPreviewRef.current&&excludeTrackId===null&&track.audioBuffer)return;
         const el = videoElementsRef.current.get(track.id);
         if (!el) return;
+        if (excludeTrackId === null && shouldSuspendPreview(singlePreviewTrackRef.current,track.id,Boolean(track.audioBuffer))) {
+          suspendedPreviewRef.current.add(el);
+          el.pause();
+          return;
+        }
+        suspendedPreviewRef.current.delete(el);
         if(hasMovedClips(track))return; // moved segments use the shared timeline clock below
 
         if (!track.audioBuffer && !studioAudioEngine.isNativeUnifiedEngineActive()) {
@@ -1658,6 +1670,7 @@ export default function App() {
               // C++ engine wraps loop natively; prime clock and re-cue videos cleanly on wrap
               nativeMasterClock.primeOnSeek(activeLoopStart, getUnifiedSampleRate());
               cueVideosForPlayback(activeLoopStart, null);
+              launchTrackVisuals(activeLoopStart, studioAudioEngine.getAudioCurrentTime(), null);
               lastDriftFixMsRef.current.clear();
               setCurrentTimeSec(activeLoopStart);
               playbackRafRef.current = requestAnimationFrame(tick);
@@ -1700,6 +1713,34 @@ export default function App() {
           lastVisual=nowPerfMs;
           activeTracksRef.current.forEach(track=>{
             const el=videoElementsRef.current.get(track.id);
+            if (el && shouldSuspendPreview(singlePreviewTrackRef.current,track.id,Boolean(track.audioBuffer))) {
+              if (!el.paused) el.pause();
+              suspendedPreviewRef.current.add(el);
+              return;
+            }
+            if (el && suspendedPreviewRef.current.has(el)) {
+              if (audioOnlyPreviewRef.current || (!nativeActive && studioAudioEngine.getAudibleAudioTime()<playbackStartAudioRef.current)) return;
+              const plan=visualPlan(visualElapsed,track);
+              if (!plan.shouldPlay) { suspendedPreviewRef.current.delete(el); return; }
+              if (plan.delayBeforePlaySec>0 || el.seeking || el.readyState<1) return;
+              if (hasMovedClips(track)) {
+                suspendedPreviewRef.current.delete(el);
+                syncMovedVideo(track,visualElapsed);
+                return;
+              }
+              const target=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));
+              // Stagger resume seeks instead of waking all decoders on the same frame.
+              if(nowPerfMs-lastDriftSeek<80) return;
+              try {
+                lastDriftSeek=nowPerfMs;
+                lastDriftFixMsRef.current.set(track.id,nowPerfMs);
+                el.playbackRate=1;
+                if(Math.abs(el.currentTime-target)>.025)el.currentTime=target;
+                suspendedPreviewRef.current.delete(el);
+                void el.play().catch(()=>{if(statusRef.current==='playing')suspendedPreviewRef.current.add(el);});
+              }catch{}
+              return;
+            }
             if(hasMovedClips(track)){if(!audioOnlyPreviewRef.current&&(nativeActive||studioAudioEngine.getAudibleAudioTime()>=playbackStartAudioRef.current))syncMovedVideo(track,visualElapsed);return;}if(!el||el.paused||el.seeking||el.readyState<2||!track.audioBuffer)return;
             const plan=visualPlan(visualElapsed,track);const target=plan.shouldPlay&&plan.delayBeforePlaySec===0?Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec):null;
             const drift=target===null?0:target-el.currentTime;
@@ -2693,12 +2734,18 @@ export default function App() {
                     void stopRecordingTake();
                   }, Math.round(autoStopSec * 1000));
 
+                  let lastRecUi=0,lastRecVisual=0;
                   const recTick = () => {
                     if (statusRef.current !== 'recording') return;
                     const elapsed = studioAudioEngine.isNativeUnifiedEngineActive()
                       ? Math.max(0, nativeMasterClock.getInterpolatedProjectTimeSec() - recordFromRef.current)
                       : Math.max(0, studioAudioEngine.getAudioCurrentTime() - actualStart);
-                    setCurrentTimeSec(recordFromRef.current + elapsed);
+                    const now=performance.now();
+                    if(now-lastRecVisual>=80){
+                      lastRecVisual=now;
+                      for(const t of activeTracksRef.current)if(t.id!==targetId)syncMovedVideo(t,recordFromRef.current+elapsed);
+                    }
+                    if(now-lastRecUi>=uiInterval()){lastRecUi=now;setCurrentTimeSec(recordFromRef.current+elapsed);}
                     playbackRafRef.current = requestAnimationFrame(recTick);
                   };
                   playbackRafRef.current = requestAnimationFrame(recTick);
