@@ -700,12 +700,13 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-354-track-menu.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   await cdp.eval(`document.body.click(); true;`);
 
-  // U06: Estudio inline VSTi/FX Inspector
+  // U06: Open the selected channel's dedicated rack from the A/V timeline.
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-edit"]')?.click(); true;`);
-  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-toggle-inspector"]'))`, 'U06 Studio inspector button');
-  await cdp.eval(`document.querySelector('[data-testid="studio-toggle-inspector"]')?.click(); true;`);
-  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-track-inspector"]'))`, 'U06 Studio inline VSTi inspector');
-  fs.writeFileSync(path.join(evidenceDir, 'e2e-354-studio-inspector.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  await cdp.eval(`[...document.querySelectorAll('.reset-view-switch button')].find(b => b.textContent?.trim() === 'A/V')?.click(); true;`);
+  await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="studio-open-rack"]'))`, 'A/V shortcut to Rack DSP');
+  await cdp.eval(`document.querySelector('[data-testid="studio-open-rack"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelectorAll('[data-testid="signal-dsp-rack"]').length === 1 && !document.querySelector('[data-testid="signal-console"]')`, 'Single dedicated Rack DSP');
+  fs.writeFileSync(path.join(evidenceDir, 'e2e-canvas-rack.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   // U04: Record internal VSTi / Master audio source selector
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]')?.click(); true;`);

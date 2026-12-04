@@ -28,4 +28,5 @@ Canvas geometry 911 512 1.5 {
   play: true,
   width: 848
 }
+Reference VSTi instance retained after DSP operations and workspace switches.
 Canvas navigation and mount continuity passed.

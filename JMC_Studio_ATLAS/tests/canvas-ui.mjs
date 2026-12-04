@@ -109,6 +109,23 @@ try {
   await view('mix');
   await wait('document.querySelectorAll(`[data-testid="signal-console"]`).length === 1', 'Single mixer');
   await click('[data-testid="mixer-add-instrument"]');
+  await wait('Boolean(document.querySelector(`[data-signal-kind="midi"]`))', 'New instrument channel missing');
+  await click('[data-signal-kind="midi"]');
+  const listInstruments = () => evaluate(`fetch('/api/vst3/instances', {headers: {'x-jmc-studio': '1'}})
+    .then(response => response.json()).then(data => data.instances.filter(instance => instance.instrument).map(instance => instance.instanceId).sort())`);
+  let instrumentId;
+  if (process.env.JMC_CANVAS_VST3 === '1') {
+    const originalIds = await listInstruments();
+    await evaluate('localStorage.setItem("jmc.atlas.autoOpenPluginGui", "false")');
+    await click('[data-testid="toggle-atlas-browser"]');
+    await click('[data-testid="browser-rescan-vst3"]');
+    await evaluate(`[...document.querySelectorAll('[data-testid="atlas-browser-dock"] button')].find(node => node.textContent === 'VSTi').click()`);
+    const polySynth = '[data-testid^="browser-vsti-"][data-testid*="PolySynth"] button[title^="Asignar"]';
+    await wait(`Boolean(document.querySelector(${JSON.stringify(polySynth)}))`, 'Reference PolySynth missing from catalog');
+    await click(polySynth);
+    instrumentId = await wait(`fetch('/api/vst3/instances', {headers: {'x-jmc-studio': '1'}})
+      .then(response => response.json()).then(data => data.instances.find(instance => instance.instrument && !${JSON.stringify(originalIds)}.includes(instance.instanceId))?.instanceId)`, 'Real VSTi instance not created');
+  }
   await view('rack');
   await wait('document.querySelector(`[data-testid="signal-dsp-rack"]`) && !document.querySelector(".jmc-console-view")', 'Dedicated rack');
   for (const option of [1, 2]) {
@@ -127,6 +144,20 @@ try {
   await view('mix');
   await view('rack');
   assert.deepEqual(await labels(), [...chain].reverse());
+  if (instrumentId) {
+    await wait(`[...document.querySelectorAll('[data-testid="canvas-add-vst3"] option')].some(node => node.textContent.includes('ChannelFX'))`, 'Reference FX missing from the shared catalog');
+    await evaluate(`(() => {
+      const field = document.querySelector('[data-testid="canvas-add-vst3"]');
+      field.value = [...field.options].find(node => node.textContent.includes('ChannelFX')).value;
+      field.dispatchEvent(new Event('change', {bubbles: true}));
+    })()`);
+    await wait(`document.querySelectorAll('.canvas-rack-only .flagship-dsp-device').length === 3`, 'VST3 effect was not added');
+    await evaluate(`[...document.querySelectorAll('.flagship-dsp-device')].find(node => node.textContent.includes('ChannelFX'))
+      .querySelector('.canvas-insert-actions button:last-child').click()`);
+    await wait(`document.querySelectorAll('.canvas-rack-only .flagship-dsp-device').length === 2`, 'VST3 effect was not removed');
+    assert.ok((await listInstruments()).includes(instrumentId));
+    console.log('Reference VSTi instance retained after DSP operations and workspace switches.');
+  }
   await view('piano');
   await wait('document.querySelectorAll(`[data-testid="midi-piano-roll-modal"]`).length === 1', 'Dedicated Piano Roll');
   await click('[data-testid="piano-roll-add-note"]');
