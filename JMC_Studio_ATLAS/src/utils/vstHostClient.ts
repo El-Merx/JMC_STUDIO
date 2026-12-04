@@ -219,7 +219,7 @@ export async function renderVst3Audio(
 
 export async function renderVst3Midi(
   instanceId: string,
-  midiNotes: { startSec: number; durationSec: number; pitch: number; velocity: number }[],
+  midiNotes: { startSec: number; durationSec: number; pitch: number; velocity: number; channel?: number }[],
   durationSec: number,
   sampleRate = 48000,
   signal?: AbortSignal

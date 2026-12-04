@@ -171,15 +171,17 @@ export async function ensureVstSlotInstance(
 export function expandMidiClipForVsti(
   clip: MidiTrackClip,
   rangeStartSec = 0,
-  durationSec?: number
-): { startSec: number; durationSec: number; pitch: number; velocity: number }[] {
+  durationSec?: number,
+  outputChannel = 0
+): { startSec: number; durationSec: number; pitch: number; velocity: number; channel: number }[] {
   const cc64 = (clip.controls ?? [])
     .filter((c) => c.type === 'cc' && c.controller === 64)
     .sort((a, b) => a.timeSec - b.timeSec);
 
-  const findSustainRelease = (noteEndSec: number): number => {
+  const findSustainRelease = (noteEndSec: number, channel: number, port: number): number => {
     let down = false;
     for (const ev of cc64) {
+      if ((ev.channel ?? 0) !== channel || (ev.port ?? 0) !== port) continue;
       if (ev.timeSec <= noteEndSec) {
         down = ev.value >= 64;
       } else if (down && ev.value < 64) {
@@ -189,10 +191,11 @@ export function expandMidiClipForVsti(
     return noteEndSec;
   };
 
-  const out: { startSec: number; durationSec: number; pitch: number; velocity: number }[] = [];
+  const out: ReturnType<typeof expandMidiClipForVsti> = [];
   for (const n of clip.notes ?? []) {
     const rawEnd = n.startSec + Math.max(0.01, n.durationSec);
-    const sustainedEnd = findSustainRelease(rawEnd);
+    const sourceChannel = Math.max(0, Math.min(15, Math.round(n.channel || 0)));
+    const sustainedEnd = findSustainRelease(rawEnd, sourceChannel, n.port ?? 0);
     const relStart = n.startSec - rangeStartSec;
     const relEnd = sustainedEnd - rangeStartSec;
     if (relEnd <= 0) continue;
@@ -207,6 +210,7 @@ export function expandMidiClipForVsti(
       durationSec: dur,
       pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
       velocity: vel,
+      channel: outputChannel > 0 ? Math.max(0, Math.min(15, Math.round(outputChannel) - 1)) : sourceChannel,
     });
   }
   return out.sort((a, b) => a.startSec - b.startSec);
@@ -286,7 +290,9 @@ export async function renderVstiTrackViaHost(
   if (!vsti || !vsti.enabled || vsti.bypassed) return null;
 
   const durationSec = totalFrames / sampleRate;
-  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec - (track.midiStartSec ?? 0), durationSec);
+  const notes = expandMidiClipForVsti(
+    track.midiClip, rangeStartSec - (track.midiStartSec ?? 0), durationSec, track.midiOutputChannel
+  );
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }

@@ -39,6 +39,7 @@ export interface OfflineTrackSource extends TrackRouteInput {
   /** Optional MIDI clip & VSTi slot for virtual instrument synthesis. */
   midiClip?: MidiTrackClip;
   midiStartSec?: number;
+  midiOutputChannel?: number;
   vstiInstrument?: VstPluginSlot | null;
 }
 

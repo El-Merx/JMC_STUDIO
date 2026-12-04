@@ -1189,6 +1189,7 @@ export class StudioAudioEngine {
         automationLanes: track.automationLanes,
         midiClip: track.midiClip,
         midiStartSec: track.startSec,
+        midiOutputChannel: track.mix.midiOutputChannel,
         vstiInstrument: track.mix.vstiInstrument ?? null,
       });
     }

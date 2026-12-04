@@ -15,6 +15,7 @@ import {
   encodeStereoFloat32Wav,
   decodeWavToStereoFloat32,
   renderVstiTrackViaHost,
+  expandMidiClipForVsti,
 } from '../src/audio/vstGraphBridge.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -435,4 +436,15 @@ test('A06: O(blockSize) streaming 60-minute multi-track render never allocates t
   assert.equal(streamedFrames, spanFrames, 'All frames must be streamed via onOutputBlock');
   assert.ok(maxPeak > 0.1, `Streamed 8-track mix must contain real audio, peak=${maxPeak}`);
   assert.ok(totalFrames > spanFrames, 'Sanity check: 60-min frame count = 172.8M');
+});
+
+test('Export preserves MIDI channels, sustain isolation, and explicit channel remapping', () => {
+  const clip = {
+    name: 'Two channels', ppq: 480,
+    notes: [0, 9].map(channel => ({ id: String(channel), channel, pitch: 60, startSec: 0, durationSec: 0.25, velocity: 90 })),
+    controls: [127, 0].map((value, i) => ({ id: `pedal-${i}`, type: 'cc', controller: 64, channel: 9, timeSec: i * 0.5, value })),
+  };
+  const notes = expandMidiClipForVsti(clip, 0, 1);
+  assert.deepEqual(notes.map(note => [note.channel, note.durationSec]), [[0, 0.25], [9, 0.5]]);
+  assert.deepEqual(expandMidiClipForVsti(clip, 0, 1, 3).map(note => note.channel), [2, 2]);
 });
