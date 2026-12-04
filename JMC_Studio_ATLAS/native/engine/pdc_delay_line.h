@@ -33,16 +33,21 @@ public:
 
     void processInPlace(float* L, float* R, int32_t numSamples) noexcept {
         if (delaySamples_ <= 0 || !L || !R || numSamples <= 0) return;
-        for (int32_t i = 0; i < numSamples; ++i) {
-            const int32_t wp = writePos_;
-            const int32_t rp = (wp - delaySamples_) & kMask;
-            const float inL = L[i];
-            const float inR = R[i];
-            bufL_[static_cast<size_t>(wp)] = inL;
-            bufR_[static_cast<size_t>(wp)] = inR;
-            L[i] = bufL_[static_cast<size_t>(rp)];
-            R[i] = bufR_[static_cast<size_t>(rp)];
-            writePos_ = (wp + 1) & kMask;
+        int32_t readPos = (writePos_ - delaySamples_) & kMask;
+        int32_t offset = 0;
+        while (offset < numSamples) {
+            // Each span ends before either cursor wraps or the ranges overlap.
+            const int32_t span = std::min({numSamples - offset, delaySamples_,
+                                           kMaxDelaySamples - delaySamples_,
+                                           kMaxDelaySamples - writePos_, kMaxDelaySamples - readPos});
+            const auto bytes = static_cast<size_t>(span) * sizeof(float);
+            std::memcpy(bufL_.data() + writePos_, L + offset, bytes);
+            std::memcpy(bufR_.data() + writePos_, R + offset, bytes);
+            std::memcpy(L + offset, bufL_.data() + readPos, bytes);
+            std::memcpy(R + offset, bufR_.data() + readPos, bytes);
+            writePos_ = (writePos_ + span) & kMask;
+            readPos = (readPos + span) & kMask;
+            offset += span;
         }
     }
 
