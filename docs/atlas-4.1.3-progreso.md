@@ -192,3 +192,24 @@ Se amplían las pruebas de intervalo completo, PolySynth nativo y offset de expo
 La primera regresión completa descubrió que FFmpeg 7.1.5 generaba un proxy de 0,966667 s para una fuente de 1 s con 30 cuadros. Con el filtro de escala y la normalización de timestamps de FFmpeg, el resultado medido conserva 1,000000 s y los 30 cuadros. Se mantuvo la prueba original de duración. Otra corrida de la suite registró una intermitencia en el pico de monitoreo VSTi (0,01577 frente a 0,05) en BUG-004. El comportamiento ya había pasado en la corrida anterior. Los criterios de esa prueba y los de T-04 siguen intactos.
 
 El exportador ahora transmite CC, pitch bend y presión de canal al host VST3, con posición por bloque, canal de salida y valores anteriores al inicio cuando se corta un rango. El host usa IMidiMapping del plugin. Se mantiene la expansión previa de sustain por puerto y canal. La prueba con PolySynth verifica la caída y recuperación de RMS al modificar CC11 y el aumento de frecuencia tras pitch bend. Quedan pendientes Program Change, presión polifónica, paridad completa de sustain entre grafos, automatización de plugins y colas.
+
+## Evidencia de la revisión 64974cf
+
+- 21/21 pruebas dirigidas del host VST3, grafo nativo y render de video. La regresión Linux por grupos ejecutó 278 casos. System Center pasó 6/6 al repetirlo con rutas locales escribibles para modelos y biblioteca, tras constatar que su servidor no había podido crear el directorio de modelos predeterminado. El resultado consolidado es 277/278 con T-04 pendiente. C++ nativo, TypeScript, Go y Vite verificados.
+- T-04 de la suite local registró un XRun, cero overruns y p99 de 0,143 ms. Las tres repeticiones dedicadas registraron 0/1/1 XRuns, cero overruns, ocho WAV por corrida y p99 de 0,118/0,104/0,082 ms. La corrida adicional con perfil de CPU registró cero XRuns y p99 de 0,452 ms, por lo que no capturó la causa de un incumplimiento. Se mantuvieron el búfer de 128 muestras, la duración de 10 s y los umbrales originales. El job Linux pasó las tres repeticiones en [CI 47511941466](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47511941466).
+- El respaldo remoto 4.1.2 sigue en `21e1ad9715d9245069568280038f7593a42360ae`. El bundle 4.1.2-B82 local pasó `sha256sum -c SHA256SUMS`.
+
+### Coste de decodificación por CPU
+
+Comparación en Linux con FFmpeg 7.1.5, tres repeticiones por cantidad de fuentes y perfil, alternando el orden. Fixture H.264 `testsrc2` de 1280×720, 30 FPS y 12 s, frente al proxy 854×480 del generador de producción. Se abrieron 4 u 8 entradas independientes del mismo archivo con dos hilos de decodificación por entrada, `-map i:v:0` por cada una y salida `-f null -`. Se tomó la mediana de `ffmpeg -benchmark`. Original y proxy conservaron 360 cuadros y 12,000 s. El tamaño bajó de 3.573.160 a 781.038 bytes.
+
+| Fuentes | Tiempo CPU acumulado original → proxy | Tiempo de pared original → proxy | RSS pico original → proxy |
+| ---: | ---: | ---: | ---: |
+| 4 | 3,894 → 1,639 s | 1,912 → 0,795 s | 125.196 → 82.752 KiB |
+| 8 | 7,891 → 3,148 s | 3,975 → 1,556 s | 209.040 → 136.128 KiB |
+
+Estos resultados miden el coste de decodificar archivos completos sin pacing ni composición. No incluyen el coste inicial de generar el proxy ni miden la reproducción en la GPU, el uso de VRAM o los XRuns de audio bajo carga visual.
+
+### Entrega secuencial de proxies en CANVAS V
+
+En Chromium, la segunda solicitud de cuatro proxies recibió HTTP 409 después de que el navegador había consumido la respuesta anterior. El servidor retenía la exclusión durante la transferencia y la eliminación asíncrona del directorio. Se libera cuando terminan FFmpeg, la inspección y la validación del archivo, antes de entregar los bytes. La limpieza sigue ligada a cada archivo y solo un codificador de proxies puede estar activo. Pasó la prueba dirigida de dos solicitudes consecutivas por HTTP. El SHA validado anteriormente `3dc9985` superó ambos jobs en [CI 47511692794](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47511692794).

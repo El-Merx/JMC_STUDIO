@@ -109,6 +109,8 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
     requireValue(pv&&pv.width>0&&pv.height>0&&pv.width<=854&&pv.height<=480&&!after.streams.some(s=>s.codec_type==='audio')&&Number.isFinite(proxyDuration)&&Math.abs(proxyDuration-duration)<=.15,'Proxy no conserva la duración o el formato visual.');
     const size=(await stat(output)).size;
     requireValue(size>0&&size<=128*1024*1024,'Proxy demasiado grande.');
+    // The encoder and probe have finished. Release the job before the browser can request the next take.
+    if(proxyJob===j)proxyJob=null;
     res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':size,'Cache-Control':'no-store','X-JMC-Proxy-Decode':decode});
     await pipeline(createReadStream(output),res);return;
    }finally{if(dir)await rm(dir,{recursive:true,force:true}).catch(()=>{});if(proxyJob===j)proxyJob=null;}

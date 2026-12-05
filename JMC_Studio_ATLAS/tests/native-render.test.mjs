@@ -68,6 +68,9 @@ test('Preview proxy uses silent lower-resolution video and preserves original du
   const r=await fetch('http://127.0.0.1:'+server.address().port+'/api/native-render/proxy',{method:'POST',body:original});
   assert.ok(r.ok,await r.clone().text());assert.match(r.headers.get('X-JMC-Proxy-Decode'),/^(cpu|d3d11va)$/);
   const {writeFile}=await import('node:fs/promises');await writeFile(output,Buffer.from(await r.arrayBuffer()));
+  const next=await fetch('http://127.0.0.1:'+server.address().port+'/api/native-render/proxy',{method:'POST',body:original});
+  assert.ok(next.ok,await next.clone().text());
+  assert.ok((await next.arrayBuffer()).byteLength>0,'The next proxy must start after the finished encode');
   const probe=spawnSync(fp,['-v','error','-show_streams','-of','json',output],{encoding:'utf8',timeout:30000});assert.equal(probe.status,0,probe.stderr);
   const streams=JSON.parse(probe.stdout).streams;assert.equal(streams.length,1);assert.equal(streams[0].codec_type,'video');assert.ok(streams[0].width<=854&&streams[0].height<=480);assert.equal(Number(streams[0].nb_frames),30);assert.ok(Math.abs(Number(streams[0].duration)-1)<.02);assert.deepEqual(await readFile(source),original);
  }finally{await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
