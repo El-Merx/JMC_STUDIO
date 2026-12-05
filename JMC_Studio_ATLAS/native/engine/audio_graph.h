@@ -217,6 +217,9 @@ struct BusVstInsertSpec {
     std::string dspType;
     std::vector<std::pair<std::string, double>> dspParams;
     double wet = 1.0;
+    // Track DSP ordering relative to the existing VST slots. -1 = after all VSTs
+    // (compatibility for old control clients); 0 = before the first VST.
+    int32_t beforeVstSlot = -1;
 };
 
 struct RackDryMix {

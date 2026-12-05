@@ -161,25 +161,28 @@ static int32_t rackLatency(const std::vector<BusVstInsert>& inserts) {
     return latency;
 }
 
+static void processRackInsert(const BusVstInsert& insert, float* left, float* right, int32_t frames,
+                              const TransportBlockInfo& transport) noexcept {
+    if (insert.spec.bypassed || insert.spec.wet <= 0) return;
+    if (insert.dsp) insert.dsp->process(left, right, frames, insert.spec.wet);
+    else if (insert.dryMix && frames <= insert.blockSize) {
+        auto& dry = *insert.dryMix;
+        std::copy_n(left, frames, dry.left.data());
+        std::copy_n(right, frames, dry.right.data());
+        dry.delay.processInPlace(dry.left.data(), dry.right.data(), frames);
+        insert.plugin->processBlock(left, right, left, right, frames, transport);
+        const auto wet = insert.spec.wet;
+        for (int32_t i = 0; i < frames; ++i) {
+            left[i] = static_cast<float>(left[i] * wet + dry.left[i] * (1.0 - wet));
+            right[i] = static_cast<float>(right[i] * wet + dry.right[i] * (1.0 - wet));
+        }
+    } else insert.plugin->processBlock(left, right, left, right, frames, transport);
+}
+
 static void processBusRack(const std::vector<BusVstInsert>& inserts,
                            float* left, float* right, int32_t frames,
                            const TransportBlockInfo& transport) noexcept {
-    for (const auto& insert : inserts) {
-        if (insert.spec.bypassed || insert.spec.wet <= 0) continue;
-        if (insert.dsp) insert.dsp->process(left, right, frames, insert.spec.wet);
-        else if (insert.dryMix && frames <= insert.blockSize) {
-            auto& dry = *insert.dryMix;
-            std::copy_n(left, frames, dry.left.data());
-            std::copy_n(right, frames, dry.right.data());
-            dry.delay.processInPlace(dry.left.data(), dry.right.data(), frames);
-            insert.plugin->processBlock(left, right, left, right, frames, transport);
-            const auto wet = insert.spec.wet;
-            for (int32_t i = 0; i < frames; ++i) {
-                left[i] = static_cast<float>(left[i] * wet + dry.left[i] * (1.0 - wet));
-                right[i] = static_cast<float>(right[i] * wet + dry.right[i] * (1.0 - wet));
-            }
-        } else insert.plugin->processBlock(left, right, left, right, frames, transport);
-    }
+    for (const auto& insert : inserts) processRackInsert(insert, left, right, frames, transport);
 }
 
 void AudioGraphEngine::recomputePdcLocked() noexcept {
@@ -646,6 +649,18 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
             errOut = "Pista o Rack DSP inválido.";
             return false;
         }
+        // The order is prepared by the control client. Reject malformed positions
+        // rather than sort/allocate in the audio callback.
+        int32_t previous = 0;
+        bool trailing = false;
+        for (const auto& spec : specs) {
+            if (spec.beforeVstSlot == -1) { trailing = true; continue; }
+            if (trailing || spec.beforeVstSlot < previous || spec.beforeVstSlot > 64) {
+                errOut = "Orden de insertos de pista inválido.";
+                return false;
+            }
+            previous = spec.beforeVstSlot;
+        }
         current = &track->dspRack;
     } else if (busId != "master") {
         std::lock_guard<std::mutex> lock(graphMtx_);
@@ -667,6 +682,7 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
             return old.id == spec.id && old.path == spec.path && old.classIndex == spec.classIndex &&
                    old.state == spec.state && old.bypassed == spec.bypassed &&
                    old.dspType == spec.dspType && old.dspParams == spec.dspParams && old.wet == spec.wet &&
+                   old.beforeVstSlot == spec.beforeVstSlot &&
                    insert.sampleRate == rate && insert.blockSize == size;
         });
     if (sameTopology) {
@@ -1500,7 +1516,18 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             (!isPlaying || t->trackId == excludedPlaybackTrack) && lowLatencyMonitor_.load(std::memory_order_relaxed);
         const int32_t monitorLatencyBudget = 2 * maxBlockSize_.load(std::memory_order_relaxed);
         uint64_t skippedInserts = 0;
+        // Keep the existing VST instances/editors and interleave DSP by their
+        // declared positions. No allocations, sorting or locks in this path.
+        size_t dspIndex = 0;
+        const auto processNextDsp = [&] {
+            const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, -1);
+            processRackInsert(t->dspRack[dspIndex++], chL, chR, numFrames, tr);
+        };
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
+            while (dspIndex < t->dspRack.size() &&
+                   t->dspRack[dspIndex].spec.beforeVstSlot >= 0 &&
+                   static_cast<size_t>(t->dspRack[dspIndex].spec.beforeVstSlot) <= idx)
+                processNextDsp();
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
             auto& ins = t->inserts[idx];
             if (!bypassed && ins && ins->isLoaded()) {
@@ -1514,7 +1541,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         }
 
         if (!isOffline) t->lowLatencySkippedMask.store(skippedInserts, std::memory_order_relaxed);
-        processBusRack(t->dspRack, chL, chR, numFrames, tr);
+        while (dspIndex < t->dspRack.size()) processNextDsp();
 
         // Post-FX / Pre-fader peak meter
         float prePkL = 0.0f;

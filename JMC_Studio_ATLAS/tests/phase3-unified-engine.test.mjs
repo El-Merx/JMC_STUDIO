@@ -641,3 +641,39 @@ test('Native hybrid track: recorded PCM and real VSTi both reach the master with
     await fsp.rm(directory,{recursive:true,force:true});
   }
 });
+
+test('Native track rack respects DSP before/after VST without replacing the VST instance', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-track-order-'));
+  const ok = async operation => { const result=await operation; assert.equal(result.ok,true,result.error); return result; };
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:128}));
+    await ok(bridge.configureTrack({trackId:1,kind:'audio',monitorEnabled:false,gain:1}));
+    await ok(bridge.loadPlugin({trackId:1,isInstrument:false,slot:0,path:FX_BUNDLE,classIndex:0}));
+    await ok(bridge.setParam({trackId:1,isInstrument:false,slot:0,paramId:0,value:-6.0206,plain:true}));
+    await ok(bridge.setClipImpulse({trackId:1,startSample:0,lengthSamples:4800,impulseAt:1000,amplitude:0.5}));
+    const spec={id:'drive',dspType:'saturation',params:{drive:30,bias:0},wet:1};
+    const setOrder = beforeVstSlot=>ok(bridge.sendCommand({cmd:'configure_track_dsp_rack',trackId:1,inserts:[{...spec,beforeVstSlot}]}));
+    const bounce = async name => {
+      const outPath=path.join(directory,name+'.wav');
+      await ok(bridge.renderOfflineWav({outPath,startSec:0,endSec:0.1}));
+      return readMonoFloat32Wav(outPath).samples.reduce((peak,x)=>Math.max(peak,Math.abs(x)),0);
+    };
+    await setOrder(0);
+    const first=await bounce('drive-first');
+    await setOrder(1);
+    const last=await bounce('drive-last');
+    assert.ok(first>0.01 && last>first*1.15,'Saturation order must affect signal: '+first+' / '+last);
+    await setOrder(0);
+    const restored=await bounce('drive-restored');
+    assert.ok(Math.abs(restored-first)<0.001);
+    const bad=await bridge.sendCommand({cmd:'configure_track_dsp_rack',trackId:1,inserts:[{...spec,beforeVstSlot:-2}]});
+    assert.equal(bad.ok,false);
+    assert.ok(Math.abs(await bounce('invalid-order-retains-chain')-first)<0.001);
+    assert.equal((await bridge.getStatus()).maxGraphLatencySamples,64);
+  } finally {
+    await bridge.stop();
+    await fsp.rm(directory,{recursive:true,force:true});
+  }
+});

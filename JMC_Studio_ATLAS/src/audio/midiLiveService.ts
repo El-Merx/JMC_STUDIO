@@ -13,6 +13,7 @@
 import type { MasterSettings, MixBusConfig, TrackState } from '../types/studio';
 import { studioAudioEngine } from './StudioAudioEngine';
 import { faderToGain } from '../utils/audioMath';
+import { activeTrackVstFx } from './trackRackOrder';
 
 function nativeRackPayload(target: MasterSettings | MixBusConfig) {
   const inserts = target.inserts ?? [
@@ -624,9 +625,7 @@ class MidiLiveService {
    */
   public async syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
-    const activeInserts = (track.mix.vstInserts ?? []).filter(
-      (v) => !v.isInstrument && v.enabled && v.pluginPath
-    );
+    const activeInserts = activeTrackVstFx(track.mix);
     const hasAudibleFx = activeInserts.some((v) => !v.bypassed);
     const nativeTrack = studioAudioEngine.isNativeUnifiedEngineActive();
     const shouldMonitorViaHost =

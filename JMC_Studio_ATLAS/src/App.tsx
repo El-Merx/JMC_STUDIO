@@ -1441,7 +1441,7 @@ export default function App() {
             });
           await unifiedEngineClient.configureTrackDsp(t.id, t.mix);
 
-          if (!isInst && t.audioBuffer) {
+          if (t.audioBuffer) {
             // activeTracks already contains timeline PCM, including region moves, gaps and fades.
             const clipKey = `t${t.id}-${t.recordedAtMs ?? 0}-${t.audioBuffer.length}-${Math.round(t.audioBuffer.sampleRate)}`;
             const wavPath = await unifiedEngineClient.ensureAudioBufferStaged(clipKey, t.audioBuffer);
@@ -1454,7 +1454,9 @@ export default function App() {
               trimStartSample: Math.round(Math.max(0, -baseStartSec) * sr),
               clearExisting: true,
             });
-          } else if (!isInst) {
+          } else {
+            // PCM ownership is independent of VSTi/MIDI source kind. Also clear
+            // deleted takes on instrument tracks, so stale audio cannot survive.
             await unifiedEngineClient.clearAudioClips(t.id);
           }
         })

@@ -622,6 +622,9 @@ int main(int argc, char** argv) {
                         if (id <= UINT32_MAX) spec.params.emplace_back(static_cast<uint32_t>(id), param.second.numVal);
                     }
                 }
+                const double position = jNum(insert, "beforeVstSlot", -1);
+                spec.beforeVstSlot = (position >= -1 && position <= 64 && std::floor(position) == position)
+                    ? static_cast<int32_t>(position) : -2;
                 specs.push_back(std::move(spec));
             }
             std::string err;
