@@ -116,3 +116,7 @@ El commit 1107267 pasó Linux, Windows, Electron desde fuente y las tres corrida
 ## Continuación · Orden canónico en exportación de pistas
 
 La captura del máster entrega el arreglo canónico de insertos al renderer. Las pistas con VST3 activo procesan la cadena mixta en el orden solicitado, conservan el tap de fuente pre-rack y la compensación de latencia de los procesadores realmente ejecutados. Las pistas solo DSP conservan el camino de procesamiento por bloques. Los envíos pre-FX y detectores sidechain del camino asíncrono leen la fuente antes de efectos. Se añadió una comparación PCM con ChannelFX real y saturación en ambos órdenes. No se certifica todavía la paridad completa entre algoritmos DSP C++/JS, el ajuste dry/wet VST en reproducción nativa, las colas de efectos ni el fallback en tiempo real. Esta revisión requiere CI; no se autoriza empaquetado.
+
+## Corrección de CI · Contrato de parámetros DSP
+
+Las ejecuciones 47464682338 y 47464977510 fallaron en TypeScript con TS2322 en trackRackOrder.ts: se había restringido incorrectamente el tipo de parámetros a números, mientras SignalDspSlot admite número, texto y booleano. Se deriva el tipo directamente del modelo canónico, sin alterar el payload ni el comportamiento del motor. En 47464977510 pasaron las pruebas Node, incluida la nueva regresión de orden mixto nativo, y las tres corridas T-04 de Windows y Linux. Falta validar TypeScript, Vite y Electron en la nueva revisión. No se genera instalador.

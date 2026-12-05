@@ -1,4 +1,4 @@
-import type { ChannelMixSettings, ChannelInsertItem, VstPluginSlot } from '../types/studio';
+import type { ChannelMixSettings, ChannelInsertItem, SignalDspSlot, VstPluginSlot } from '../types/studio';
 
 type RackSource = Pick<ChannelMixSettings, 'inserts' | 'dspChain' | 'vstInserts'>;
 
@@ -20,7 +20,7 @@ export function activeTrackVstFx(mix: RackSource): VstPluginSlot[] {
 
 export function buildTrackDspRackPayload(mix: RackSource) {
   let beforeVstSlot = 0;
-  const payload: Array<{id: string; dspType: string; wet: number; params: Record<string, number>; beforeVstSlot: number}> = [];
+  const payload: Array<{id: string; dspType: string; wet: number; params: SignalDspSlot['params']; beforeVstSlot: number}> = [];
   for (const item of ordered(mix)) {
     if (item.kind === 'vst3') {
       if (ownsVstSlot(item.vst)) beforeVstSlot++;
