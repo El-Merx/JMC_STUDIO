@@ -206,6 +206,22 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
     assert.ok(Math.abs(ratio - 0.5) < 0.03, `Expected -6.02 dB (~0.5x) via real VST3, got ${ratio.toFixed(4)}`);
     assert.equal(resWet.routing.totalMasterLatency, 64, 'Executed ChannelFX must report 64-sample PDC');
 
+    // The order in the channel rack must change real rendered PCM, not merely UI order.
+    const drive = { id:'ordered-drive',type:'saturation',enabled:true,dryWet:100,params:{drive:30,bias:0} };
+    const fx = { id:vstSlot.instanceId,kind:'vst3',vst:vstSlot };
+    const dsp = { id:drive.id,kind:'dsp',dsp:drive };
+    const orderedMix = inserts => renderMixOfflineAsync({
+      sampleRate:sr,totalFrames,tracks:[{
+        id:1,name:'Mixed rack',muted:false,solo:false,volume:1,pan:0,outputBusId:'master',
+        auxSends:[],dspSlots:[drive],vstSlots:[vstSlot],inserts,left:sineL,right:sineR,
+      }],processVstChain,
+    });
+    const driveFirst = await orderedMix([dsp,fx]);
+    const driveLast = await orderedMix([fx,dsp]);
+    assert.ok(rms(driveLast.left,2000,20000)>rms(driveFirst.left,2000,20000)*1.15,'Mixed insert order must affect real VST render');
+    assert.equal(driveFirst.routing.totalMasterLatency,64);
+    assert.equal(driveLast.routing.totalMasterLatency,64);
+
     // 3c. Verify Bypass restores unity (1.0x)
     const resBypass = await renderMixOfflineAsync({
       sampleRate: sr,

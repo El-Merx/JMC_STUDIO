@@ -28,6 +28,8 @@ import {
 } from './signalRoutingGraph';
 
 export interface OfflineTrackSource extends TrackRouteInput {
+  /** The same canonical insert order used by the mixer and native control plane. */
+  inserts?: readonly ChannelInsertItem[];
   /** Planar stereo source buffers (L, R) aligned to project timeline [0..totalFrames]. Optional if readBlock is provided. */
   left?: Float32Array;
   right?: Float32Array;
@@ -397,7 +399,12 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   const masterVst = opts.masterInserts?.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []) ?? opts.masterVst ?? [];
   const masterGain = opts.masterVolume ?? 1;
   const compensate = opts.compensateMasterLatency !== false;
-  const anySolo = opts.tracks.some((t) => t.solo);
+  const tracks = opts.tracks.map(t => t.inserts ? {
+    ...t,
+    dspSlots: t.inserts.flatMap(item => item.kind === 'dsp' ? [item.dsp] : []),
+    vstSlots: t.inserts.flatMap(item => item.kind === 'vst3' ? [item.vst] : []),
+  } : t);
+  const anySolo = tracks.some((t) => t.solo);
 
   const requireAvailableFx = (target: string, slots: readonly VstPluginSlot[] = []) => {
     const missing = slots.find(v => v.enabled && !v.bypassed && !v.isInstrument && (v.dryWet ?? 100) > 0 && v.missingOnSystem);
@@ -405,14 +412,14 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   };
   requireAvailableFx('Máster', masterVst);
   for (const bus of buses) if (!bus.muted) requireAvailableFx(bus.name, bus.vstInserts);
-  for (const track of opts.tracks) if (!track.muted && (!anySolo || track.solo)) requireAvailableFx(track.name, track.vstSlots);
+  for (const track of tracks) if (!track.muted && (!anySolo || track.solo)) requireAvailableFx(track.name, track.vstSlots);
 
   const hasBusVst = buses.some((b) => !b.muted && activeFxVstSlots(b.vstInserts).length > 0);
   const hasMasterVst = activeFxVstSlots(masterVst).length > 0;
-  const hasTrackVst = opts.tracks.some(
+  const hasTrackVst = tracks.some(
     (t) => !t.muted && (!anySolo || t.solo) && activeFxVstSlots(t.vstSlots).length > 0
   );
-  const hasVsti = opts.tracks.some(
+  const hasVsti = tracks.some(
     (t) =>
       !t.muted &&
       (!anySolo || t.solo) &&
@@ -424,6 +431,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   if (!hasTrackVst && !hasBusVst && !hasMasterVst && !hasVsti) {
     return renderMixOffline({
       ...opts,
+      tracks,
       buses,
       masterDsp,
       masterVst: [],
@@ -442,13 +450,14 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     throw new Error('Hay pistas MIDI con VSTi activas pero no se proporcionó sintetizador SIGNAL HOST.');
   }
 
-  // Stage 1: Synthesize VSTi tracks & process per-track VST3 FX chains (recording actual applied latency)
-  const preparedTracks: OfflineTrackSource[] = [];
-  for (const t of opts.tracks) {
+  // Stage 1: Materialize source signals before any inserts. Keeping the source
+  // tap separate prevents VST latency or DSP order from contaminating pre-FX sends.
+  const sourceTracks: OfflineTrackSource[] = [];
+  for (const t of tracks) {
     opts.signal?.throwIfAborted();
     const isActive = !t.muted && (!anySolo || t.solo);
     if (!isActive) {
-      preparedTracks.push(t);
+      sourceTracks.push(t);
       continue;
     }
 
@@ -489,39 +498,81 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       }
     }
 
-    // 1b. Execute per-track VST3 FX chain in strict order
-    const fxSlots = activeFxVstSlots(t.vstSlots);
-    let updatedVstSlots = t.vstSlots;
-    if (fxSlots.length > 0 && opts.processVstChain) {
-      if (!workL || !workR) {
-        workL = new Float32Array(totalFrames);
-        workR = new Float32Array(totalFrames);
-        if (t.readBlock) t.readBlock(0, totalFrames, workL, workR);
-      }
-      const processed = await opts.processVstChain(
-        `track:${t.id}`,
-        fxSlots,
-        workL,
-        workR,
-        fs,
-        opts.signal
-      );
-      workL = processed.left;
-      workR = processed.right;
-      // Record exact applied latency (0 if host already compensated, >0 if uncompensated for DAG PDC)
-      updatedVstSlots = fxSlots.map((slot, idx) => ({
-        ...slot,
-        latencySamples: idx === 0 ? processed.appliedLatencySamples : 0,
-      }));
-    }
-
-    preparedTracks.push({
+    sourceTracks.push({
       ...t,
       left: workL ?? t.left,
       right: workR ?? t.right,
       readBlock: workL ? undefined : t.readBlock,
-      vstSlots: updatedVstSlots,
     });
+  }
+
+  const preRackSources = new Map(sourceTracks.map(t => [t.id, t]));
+  const rackRenderedTracks = new Set<number>();
+  const preparedTracks: OfflineTrackSource[] = [];
+  const rackBlockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+
+  // 1b. VST processing already needs planar session PCM. Render the entire
+  // canonical mixed rack here, keeping DSP-only tracks on the streaming path.
+  // Keep declared DSP latency and record actual VST latency for the routing DAG.
+  for (const t of sourceTracks) {
+    opts.signal?.throwIfAborted();
+    if (t.muted || (anySolo && !t.solo) || !activeFxVstSlots(t.vstSlots).length || !opts.processVstChain) {
+      preparedTracks.push(t);
+      continue;
+    }
+    const frames = Math.max(totalFrames, t.left?.length ?? 0, t.right?.length ?? 0);
+    let workL = new Float32Array(frames);
+    let workR = new Float32Array(frames);
+    readTrackSource(t, 0, frames, workL, workR);
+    const rack = new SignalDspRack(fs);
+    const legacy = buildEffectiveTrackDsp({ ...t, dspSlots: [] });
+    const ordered: readonly ChannelInsertItem[] = [
+      ...legacy.map(dsp => ({ id: dsp.id, kind: 'dsp' as const, dsp })),
+      ...(t.inserts ?? [
+        ...t.dspSlots.map(dsp => ({ id: dsp.id, kind: 'dsp' as const, dsp })),
+        ...t.vstSlots.map(vst => ({ id: vst.instanceId, kind: 'vst3' as const, vst })),
+      ]),
+    ];
+    const executedVst: VstPluginSlot[] = [];
+    const sidechain = t.sidechainSourceTrackId != null ? preRackSources.get(t.sidechainSourceTrackId) : undefined;
+    const scL = new Float32Array(rackBlockSize);
+    const scR = new Float32Array(rackBlockSize);
+    const scMono = new Float32Array(rackBlockSize);
+
+    for (const item of ordered) {
+      opts.signal?.throwIfAborted();
+      if (item.kind === 'dsp') {
+        const slot = item.dsp;
+        if (!slot.enabled || (slot.dryWet ?? 100) <= 0) continue;
+        const delay = SignalDspRack.totalLatencySamples([slot]);
+        if (delay > 0) {
+          const paddedL = new Float32Array(workL.length + delay);
+          const paddedR = new Float32Array(workR.length + delay);
+          paddedL.set(workL); paddedR.set(workR);
+          workL = paddedL; workR = paddedR;
+        }
+        for (let pos = 0; pos < workL.length; pos += rackBlockSize) {
+          opts.signal?.throwIfAborted();
+          const n = Math.min(rackBlockSize, workL.length - pos);
+          let sc: Float32Array | undefined;
+          if (sidechain) {
+            readTrackSource(sidechain, pos, n, scL, scR);
+            for (let i = 0; i < n; i++) scMono[i] = .5 * (scL[i] + scR[i]);
+            sc = scMono.subarray(0, n);
+          }
+          rack.processBlock(workL.subarray(pos,pos+n),workR.subarray(pos,pos+n),[slot],sc);
+        }
+      } else if (activeFxVstSlots([item.vst]).length) {
+        const result = await opts.processVstChain(
+          `track:${t.id}`, [item.vst], workL, workR, fs, opts.signal
+        );
+        workL = new Float32Array(result.left);
+        workR = new Float32Array(result.right);
+        executedVst.push({ ...item.vst, latencySamples: result.appliedLatencySamples });
+      }
+    }
+    rackRenderedTracks.add(t.id);
+    preparedTracks.push({ ...t, left: workL, right: workR, readBlock: undefined, vstSlots: executedVst });
   }
 
   // Stage 2: Build routing plan with exact executed VST latencies
@@ -554,7 +605,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     const trackEffectiveDsp = new Map<number, SignalDspSlot[]>();
     for (const t of activeTracks) {
       trackRacks.set(t.id, new SignalDspRack(fs));
-      trackEffectiveDsp.set(t.id, buildEffectiveTrackDsp(t));
+      trackEffectiveDsp.set(t.id, rackRenderedTracks.has(t.id) ? [] : buildEffectiveTrackDsp(t));
     }
     const busRacks = new Map<string, SignalDspRack>();
     for (const b of buses) busRacks.set(b.id, new SignalDspRack(fs));
@@ -585,8 +636,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       busAccumL.set(nodeId, new Float32Array(blockSize));
       busAccumR.set(nodeId, new Float32Array(blockSize));
     }
-    const trackSourceMap = new Map<number, OfflineTrackSource>();
-    for (const t of preparedTracks) trackSourceMap.set(t.id, t);
+    const trackSourceMap = preRackSources;
 
     for (let pos = 0; pos < renderFrames; pos += blockSize) {
       opts.signal?.throwIfAborted();
@@ -599,8 +649,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
 
       for (const t of activeTracks) {
         readTrackSource(t, pos, n, blkL, blkR);
-        preL.set(blkL.subarray(0, n));
-        preR.set(blkR.subarray(0, n));
+        readTrackSource(preRackSources.get(t.id) ?? t, pos, n, preL, preR);
         let sc: Float32Array | undefined;
         if (t.sidechainSourceTrackId != null) {
           const scTrack = trackSourceMap.get(t.sidechainSourceTrackId);
@@ -716,14 +765,13 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   }
 
   const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
-  const trackSourceMap = new Map<number, OfflineTrackSource>();
-  for (const t of preparedTracks) trackSourceMap.set(t.id, t);
+  const trackSourceMap = preRackSources;
 
   // Accumulate all tracks into their destination bus / master / aux buffers
   for (const t of activeTracks) {
     opts.signal?.throwIfAborted();
     const rack = new SignalDspRack(fs);
-    const effDsp = buildEffectiveTrackDsp(t);
+    const effDsp = rackRenderedTracks.has(t.id) ? [] : buildEffectiveTrackDsp(t);
     const mainDest = t.outputBusId && busMap.has(t.outputBusId) ? t.outputBusId : 'master';
     const mainDelay = new StereoDelayLine(plan.pathDelayCompensation[`track:${t.id}->${mainDest}`] ?? 0);
     const auxDelays = (t.auxSends ?? []).map(
@@ -742,8 +790,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     for (let pos = 0; pos < renderFrames; pos += blockSize) {
       const n = Math.min(blockSize, renderFrames - pos);
       readTrackSource(t, pos, n, blkL, blkR);
-      preL.set(blkL.subarray(0, n));
-      preR.set(blkR.subarray(0, n));
+      readTrackSource(preRackSources.get(t.id) ?? t, pos, n, preL, preR);
       let sc: Float32Array | undefined;
       if (t.sidechainSourceTrackId != null) {
         const scTrack = trackSourceMap.get(t.sidechainSourceTrackId);

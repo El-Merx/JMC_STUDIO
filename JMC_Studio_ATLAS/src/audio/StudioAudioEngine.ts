@@ -1178,6 +1178,7 @@ export class StudioAudioEngine {
         pan: track.mix.pan,
         outputBusId: track.mix.busId || 'master',
         auxSends: track.mix.auxSends ?? [],
+        inserts,
         dspSlots: inserts?.flatMap(item => item.kind === 'dsp' ? [item.dsp] : []) ?? track.mix.dspChain ?? [],
         vstSlots,
         sidechainSourceTrackId: track.mix.sidechainSourceTrackId ?? null,
