@@ -172,3 +172,7 @@ La primera ejecución de empaquetado 47476283129 detectó expectativas de versi�
 ## Corrección de numeración MIDI y título HTML
 
 CI 47477093431 superó Linux y llegó hasta la suite midi-native-324 en Windows; falló por una expectativa fija de versión 4.1.2. Se conserva íntegra la comprobación de seguridad WebMIDI y se actualizan sus aserciones de versión y el título de index.html a 4.1.3. Nueva CI obligatoria antes de publicar el instalador. No se alteran umbrales ni se omiten pruebas.
+
+## Corrección de prueba de despliegue instalado
+
+CI [47477969544](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47477969544) superó las suites Node, TypeScript, Vite, C++, Go, MIDI, Electron desde fuente y T-04, construyó Setup.exe y verificó 238 archivos del payload por SHA-256. La instalación inicial completó el despliegue y verificó los binarios. Falló en smoke-deploy.ps1 al cerrar Electron antes de registrar el éxito de arranque. Se encontró que la comprobación del HTML aún exigía la expresión regular 4\\.1\\.2; su excepción podía quedar oculta por un fallo posterior de cierre en finally. Se actualiza a 4.1.3, se validan binarios antes de abrir el proceso, se espera de forma acotada la ventana y se conserva el error original de arranque si también falla el cierre. No se omite la comprobación de cierre limpio ni se altera el motor o el instalador. Nueva CI requerida para confirmar la causa y completar rollback, E2E instalado y asistente interactivo. No hay todavía artefacto de instalador publicado.

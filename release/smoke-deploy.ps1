@@ -20,7 +20,7 @@ function InstallSmoke([string]$mode='complete',[string]$customTarget='',[string]
  if($p.ExitCode -ne 0){throw "Setup ($mode target=$customTarget) exit $($p.ExitCode)"}
 }
 function StartSmoke([string]$target){
- $exe=Join-Path $target 'runtime\electron\electron.exe';$desktop=Join-Path $target 'desktop';$proc=Start-Process -FilePath $exe -ArgumentList @('--disable-gpu',('"'+$desktop+'"')) -WorkingDirectory $target -PassThru
+
  foreach($native in Get-ChildItem -LiteralPath (Join-Path $root 'JMC_Studio_ATLAS\native\bin') -Filter '*.exe' -File){
   $installed=Join-Path $target ('native\bin\'+$native.Name)
   if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $native.FullName).Hash){throw ('Installed binary differs from CI build: '+$native.Name)}
@@ -28,19 +28,43 @@ function StartSmoke([string]$target){
  }
  if(!(Test-Path (Join-Path $target 'native\bin\jmc-audio-engine.exe'))){throw 'jmc-audio-engine.exe missing in installed target'}
  if(!(Test-Path (Join-Path $target 'Diagnostico_ATLAS.cmd'))){throw 'Diagnostico_ATLAS.cmd missing in installed target'}
+ $exe=Join-Path $target 'runtime\electron\electron.exe';$desktop=Join-Path $target 'desktop';$proc=Start-Process -FilePath $exe -ArgumentList @('--disable-gpu',('"'+$desktop+'"')) -WorkingDirectory $target -PassThru
+ $startupFailure=$null
  try{
   $ok=$false;for($i=0;$i -lt 120;$i++){Start-Sleep -Milliseconds 500;$proc.Refresh();if($proc.HasExited){throw "Electron exited $($proc.ExitCode)"};try{$s=Invoke-RestMethod -Uri 'http://127.0.0.1:3011/api/desktop/status' -TimeoutSec 2;if($s.version -eq '4.1.3' -and $s.commit -eq $env:GITHUB_SHA){$ok=$true;break}}catch{}}
   if(!$ok){throw 'Bundled server did not start with 4.1.3'}
-  $page=Invoke-WebRequest -Uri 'http://127.0.0.1:3011/' -UseBasicParsing;if($page.StatusCode -ne 0 -and ($page.StatusCode -ne 200 -or $page.Content -notmatch '4\.1\.2')){throw 'Unexpected dist html'}
+  $page=Invoke-WebRequest -Uri 'http://127.0.0.1:3011/' -UseBasicParsing -TimeoutSec 10
+  if($page.StatusCode -ne 200 -or $page.Content -notmatch '4\.1\.3'){throw 'Unexpected dist html: expected ATLAS 4.1.3'}
   Start-Sleep -Seconds 18;$proc.Refresh();if($proc.HasExited -or !$proc.MainWindowHandle){throw 'Window not opened'}
   Write-Host "Electron startup / server status OK; version $($s.version) commit $($s.commit) from $target"
+ }catch{
+  $startupFailure=$_
+  Write-Host ("Startup validation failed: "+$_.Exception.Message)
+  throw
  }finally{
-  $proc.Refresh();if(!$proc.HasExited){[void]$proc.CloseMainWindow();if(!$proc.WaitForExit(20000)){throw 'Electron did not close gracefully'}}
+  try{
+   $proc.Refresh()
+   if(!$proc.HasExited){
+    # MainWindowHandle can be zero while the splash is being replaced.
+    $deadline=[DateTime]::UtcNow.AddSeconds(15)
+    while(!$proc.HasExited -and !$proc.MainWindowHandle -and [DateTime]::UtcNow -lt $deadline){
+     Start-Sleep -Milliseconds 250
+     $proc.Refresh()
+    }
+    if(!$proc.HasExited){
+     if(!$proc.CloseMainWindow()){throw 'Electron window did not accept close request'}
+     if(!$proc.WaitForExit(20000)){throw 'Electron did not close gracefully'}
+    }
+   }
+  }catch{
+   if($startupFailure){Write-Warning ("Additional shutdown error: "+$_.Exception.Message)}
+   else{throw}
+  }
  }
 }
 try{
- # PHASE A: Seed realistic Beta 3.0.1 layout + user profile, test 3.0.1 -> 3.5.4 upgrade & rollback to 3.0.1
- Write-Host '=== SMOKE PHASE A: Beta 3.0.1 -> 3.5.4 Migration & Rollback ==='
+ # PHASE A: Seed realistic Beta 3.0.1 layout + user profile, test 3.0.1 -> 4.1.3 upgrade & rollback to 3.0.1
+ Write-Host '=== SMOKE PHASE A: Beta 3.0.1 -> 4.1.3 Migration & Rollback ==='
  New-Item -ItemType Directory -Force -Path (Join-Path $defaultTarget 'node_modules\vite'),(Join-Path $defaultTarget 'desktop'),(Join-Path $base 'Profile\IndexedDB')|Out-Null
  Set-Content -LiteralPath (Join-Path $defaultTarget 'node_modules\vite\package.json') -Value '{"name":"vite","version":"8.3.8"}' -Encoding UTF8
  @{app='JMCStudioAtlas';version='3.0.1';path=$defaultTarget;installedAt='2026-11-01T00:00:00Z'}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $defaultTarget '.atlas-installed.json') -Encoding UTF8
@@ -59,16 +83,16 @@ try{
  if($bkpProc.ExitCode -ne 0){throw 'Standalone pre-upgrade backup tool failed'}
  Assert-AtlasSnapshot (Join-Path $extBackup 'JMCStudioAtlas') (Join-Path $extBackup 'JMCStudioAtlas.sha256')
 
- # Upgrade 3.0.1 -> 3.5.4 Complete
+ # Upgrade 3.0.1 -> 4.1.3 Complete
  InstallSmoke 'complete'
  $target=(Get-ItemProperty -LiteralPath $reg).InstallLocation
- if(Test-Path (Join-Path $target 'node_modules')){throw 'Legacy 3.0.1 node_modules remained in 3.5.4 target'}
+ if(Test-Path (Join-Path $target 'node_modules')){throw 'Legacy 3.0.1 node_modules remained in 4.1.3 target'}
  if((Get-AtlasSha256 $v301Project) -ne $v301Hash -or (Get-AtlasSha256 $nvencCfg) -ne $nvencHash){throw '3.0.1 user profile or nvenc-compat altered during upgrade'}
  StartSmoke $target
 
- # Create new project in 3.5.4 and roll back to 3.0.1 preserving new project
+ # Create new project in 4.1.3 and roll back to 3.0.1 preserving new project
  $new320Project=Join-Path $base 'Profile\IndexedDB\project-v320-new.bin'
- Set-Content -LiteralPath $new320Project -Value 'created-in-3.5.4' -Encoding UTF8
+ Set-Content -LiteralPath $new320Project -Value 'created-in-4.1.3' -Encoding UTF8
  $backup301=(Get-Content -LiteralPath (Join-Path $base 'ultimo-respaldo.txt') -Raw).Trim()
  $restore301=Join-Path $backup301 'Restaurar_Beta_Anterior.ps1'
  $r301=Start-Process $ps -ArgumentList @('-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',('"'+$restore301+'"'),'-Silent','-RestoreProfile') -Wait -PassThru -NoNewWindow
@@ -76,7 +100,7 @@ try{
  $restoredMarker=Get-Content -LiteralPath (Join-Path $target '.atlas-installed.json') -Raw|ConvertFrom-Json
  if($restoredMarker.version -ne '3.0.1' -or !(Test-Path (Join-Path $target 'node_modules\vite\package.json'))){throw 'Rollback did not restore Beta 3.0.1 binaries'}
  if((Get-AtlasSha256 $v301Project) -ne $v301Hash){throw 'Rollback did not restore 3.0.1 profile'}
- if(!(@(Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'JMCStudioAtlas-post-rollback-*'|Where-Object { Test-Path (Join-Path $_.FullName 'Profile\IndexedDB\project-v320-new.bin') }).Count)){throw 'Post-upgrade 3.5.4 project was not preserved during rollback'}
+ if(!(@(Get-ChildItem $env:LOCALAPPDATA -Directory -Filter 'JMCStudioAtlas-post-rollback-*'|Where-Object { Test-Path (Join-Path $_.FullName 'Profile\IndexedDB\project-v320-new.bin') }).Count)){throw 'Post-upgrade 4.1.3 project was not preserved during rollback'}
 
  # Remove simulated 3.0.1 to test clean Essential install -> Complete update -> Uninstall
  Remove-Item -LiteralPath $target -Recurse -Force
@@ -130,5 +154,5 @@ try{
  # Re-install clean Complete to default target so runner ends with verified working deployment for Electron E2E
  InstallSmoke 'complete'
  StartSmoke $defaultTarget
- Write-Host "CI smoke PASS: 3.0.1->3.5.4 migration, rollback, Essential->Complete, Uninstall, and FIX-10 drive-root install ($altTarget, secondDriveD=$hasD) verified."
+ Write-Host "CI smoke PASS: 3.0.1->4.1.3 migration, rollback, Essential->Complete, Uninstall, and FIX-10 drive-root install ($altTarget, secondDriveD=$hasD) verified."
 }finally{$env:Path=$oldPath}
