@@ -119,6 +119,37 @@ async function waitUntil(cdp, jsCheck, label, timeoutMs = 20000) {
   throw new Error(`Timeout waiting for: ${label}`);
 }
 
+// Only the initial document may still be navigating when CDP attaches. Retry
+// read-only readiness probes on context turnover; never retry user actions or
+// suppress runtime failures after the workspace is ready.
+async function waitForInitialWorkspace(cdp, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  let stable = 0;
+  let lastUrl = '';
+  while (Date.now() < deadline) {
+    try {
+      const state = await cdp.eval(`(() => {
+        const root = document.querySelector('.canvas-v5');
+        if (document.readyState !== 'complete' || !root ||
+            !document.querySelector('#atlas-home-title') ||
+            !document.querySelector('[data-testid="atlas-workspace-shell"]')) return null;
+        return {url: location.href, timeOrigin: performance.timeOrigin};
+      })()`);
+      const key = state ? state.url + '@' + state.timeOrigin : '';
+      stable = key && key === lastUrl ? stable + 1 : key ? 1 : 0;
+      lastUrl = key;
+      if (stable >= 3) return;
+    } catch (error) {
+      if (!/execution context was destroyed|cannot find context with specified id|cannot find default execution context/i.test(String(error?.message || error))) throw error;
+      stable = 0;
+      lastUrl = '';
+      console.log('[ELECTRON-E2E] Initial document navigating; waiting for the actual workspace');
+    }
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  throw new Error('Timed out waiting for stable initial Electron workspace');
+}
+
 // CDP can acknowledge a viewport override before Blink has committed its media
 // queries and layout. Require three stable animation frames at the requested
 // viewport; do not relax any subsequent geometry assertions.
@@ -184,6 +215,7 @@ try {
   const cdp = new CdpClient(target.webSocketDebuggerUrl);
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
+  await waitForInitialWorkspace(cdp);
 
   // Set realistic desktop viewport 1366x768 (Section 13) for visual verification
   await setViewport(cdp, 1366, 768);
