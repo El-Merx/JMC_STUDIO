@@ -51,6 +51,7 @@ export interface OfflineMixOptions {
   totalFrames: number;
   rangeStartSec?: number;
   blockSize?: number;
+  nativeOutput?: boolean;
   tracks: readonly OfflineTrackSource[];
   buses?: readonly MixBusConfig[];
   masterVolume?: number;
@@ -140,6 +141,24 @@ function readTrackSource(
   }
 }
 
+function renderBlockSize(opts: OfflineMixOptions | AsyncOfflineMixOptions) {
+  const [min, max] = opts.nativeOutput ? [32, 8192] : [64, 4096];
+  return Math.max(min, Math.min(max, opts.blockSize ?? 512));
+}
+
+function renderPanGains(pan: number, nativeOutput = false): [number, number] {
+  const [left, right] = equalPowerPanGains(pan);
+  return nativeOutput ? [left / Math.SQRT2, right / Math.SQRT2] : [left, right];
+}
+
+function renderMasterSample(sample: number, nativeOutput = false): number {
+  if (!Number.isFinite(sample)) return 0;
+  const magnitude = Math.abs(sample);
+  return nativeOutput && magnitude > 0.98
+    ? Math.sign(sample) * (0.98 + 0.019 * Math.tanh((magnitude - 0.98) / 0.019))
+    : sample;
+}
+
 function automatedTrackMix(track: OfflineTrackSource, timeSec: number) {
   let volume = track.volume;
   let pan = track.pan;
@@ -198,7 +217,7 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
 function* renderMixBlocks(opts: OfflineMixOptions): Generator<[Float32Array, Float32Array, number], OfflineMixResult, void> {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const fs = opts.sampleRate || 48000;
-  const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+  const blockSize = renderBlockSize(opts);
   const totalFrames = Math.max(0, Math.floor(opts.totalFrames));
   const buses = opts.buses ?? [];
   const masterDsp = opts.masterDsp ?? [];
@@ -299,7 +318,7 @@ function* renderMixBlocks(opts: OfflineMixOptions): Generator<[Float32Array, Flo
       }
 
       const { volume: trackVol, pan } = automatedTrackMix(t, blockTimeSec);
-      const [panL, panR] = equalPowerPanGains(pan);
+      const [panL, panR] = renderPanGains(pan, opts.nativeOutput);
       const gainL = trackVol * panL;
       const gainR = trackVol * panR;
 
@@ -346,7 +365,7 @@ function* renderMixBlocks(opts: OfflineMixOptions): Generator<[Float32Array, Flo
       if (b.dspChain?.length) {
         busRacks.get(nodeId)!.processBlock(bL, bR, b.dspChain);
       }
-      const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
+      const [pL, pR] = renderPanGains(b.pan ?? 0, opts.nativeOutput);
       const busGain = faderToGain(b.volume);
       const gL = (busGain ?? 1) * pL;
       const gR = (busGain ?? 1) * pR;
@@ -374,8 +393,8 @@ function* renderMixBlocks(opts: OfflineMixOptions): Generator<[Float32Array, Flo
     for (let i = 0; i < n; i++) {
       const l = mL[i] * masterGain;
       const r = mR[i] * masterGain;
-      mL[i] = Number.isFinite(l) ? l : 0;
-      mR[i] = Number.isFinite(r) ? r : 0;
+      mL[i] = renderMasterSample(l, opts.nativeOutput);
+      mR[i] = renderMasterSample(r, opts.nativeOutput);
     }
 
     if (pos + n > skip) {
@@ -537,7 +556,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   const preRackSources = new Map(sourceTracks.map(t => [t.id, t]));
   const rackRenderedTracks = new Set<number>();
   const preparedTracks: OfflineTrackSource[] = [];
-  const rackBlockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+  const rackBlockSize = renderBlockSize(opts);
 
   // 1b. VST processing already needs planar session PCM. Render the entire
   // canonical mixed rack here, keeping DSP-only tracks on the streaming path.
@@ -628,7 +647,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     const outL = new Float32Array(allocateOut ? totalFrames : 0);
     const outR = new Float32Array(allocateOut ? totalFrames : 0);
     const meters = new SignalMeterSuite(fs);
-    const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+    const blockSize = renderBlockSize(opts);
 
     const trackRacks = new Map<number, SignalDspRack>();
     const trackEffectiveDsp = new Map<number, SignalDspSlot[]>();
@@ -693,7 +712,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
           trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
         }
         const { volume: trackVol, pan } = automatedTrackMix(t, blockTimeSec);
-        const [panL, panR] = equalPowerPanGains(pan);
+        const [panL, panR] = renderPanGains(pan, opts.nativeOutput);
         const gainL = trackVol * panL;
         const gainR = trackVol * panR;
 
@@ -735,7 +754,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         const bL = busAccumL.get(nodeId)!.subarray(0, n);
         const bR = busAccumR.get(nodeId)!.subarray(0, n);
         if (b.dspChain?.length) busRacks.get(nodeId)!.processBlock(bL, bR, b.dspChain);
-        const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
+        const [pL, pR] = renderPanGains(b.pan ?? 0, opts.nativeOutput);
         const busGain = faderToGain(b.volume);
         const gL = (busGain ?? 1) * pL;
         const gR = (busGain ?? 1) * pR;
@@ -754,8 +773,8 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       for (let i = 0; i < n; i++) {
         const l = mL[i] * masterGain;
         const r = mR[i] * masterGain;
-        mL[i] = Number.isFinite(l) ? l : 0;
-        mR[i] = Number.isFinite(r) ? r : 0;
+        mL[i] = renderMasterSample(l, opts.nativeOutput);
+        mR[i] = renderMasterSample(r, opts.nativeOutput);
       }
 
       if (pos + n > skip) {
@@ -796,7 +815,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     nodeBufR.set(nodeId, new Float32Array(renderFrames));
   }
 
-  const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+  const blockSize = renderBlockSize(opts);
   const trackSourceMap = preRackSources;
 
   // Accumulate all tracks into their destination bus / master / aux buffers
@@ -835,7 +854,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       if (effDsp.length > 0) rack.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
       const blockTimeSec = (opts.rangeStartSec ?? 0) + pos / fs;
       const { volume: trackVol, pan } = automatedTrackMix(t, blockTimeSec);
-      const [panL, panR] = equalPowerPanGains(pan);
+      const [panL, panR] = renderPanGains(pan, opts.nativeOutput);
       const gainL = trackVol * panL;
       const gainR = trackVol * panR;
 
@@ -897,7 +916,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       const { left: bL, right: bR } = await processRack(
         `bus:${nodeId}`, nodeBufL.get(nodeId)!, nodeBufR.get(nodeId)!, b.inserts, b.dspChain, b.vstInserts,
       );
-      const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
+      const [pL, pR] = renderPanGains(b.pan ?? 0, opts.nativeOutput);
       const busGain = faderToGain(b.volume);
       const gL = (busGain ?? 1) * pL;
       const gR = (busGain ?? 1) * pR;
@@ -944,8 +963,8 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       const srcIdx = pos + i + skip;
       const l = srcIdx < mL.length ? mL[srcIdx] * masterGain : 0;
       const r = srcIdx < mR.length ? mR[srcIdx] * masterGain : 0;
-      sL[i] = Number.isFinite(l) ? l : 0;
-      sR[i] = Number.isFinite(r) ? r : 0;
+      sL[i] = renderMasterSample(l, opts.nativeOutput);
+      sR[i] = renderMasterSample(r, opts.nativeOutput);
     }
     if (allocateOut) { outL.set(sL, pos); outR.set(sR, pos); }
     meters.analyzeBlock(sL, sR);

@@ -1,3 +1,4 @@
+import { unifiedEngineClient } from './unifiedEngineClient';
 import type { RehearsalTick } from '../utils/rehearsalCountIn';
 import {readAudioPrecision,precisionContextOptions,setAudioTarget,scheduleTransportEnvelope,TRANSPORT_FADE_SEC} from './audioPrecision';
 import {actualChannels} from "../utils/desktopU1.mjs";
@@ -1124,10 +1125,11 @@ export class StudioAudioEngine {
       progress?: (n: number) => void;
       onOutputBlock?: (left: Float32Array, right: Float32Array, frameOffset: number) => void | Promise<void>;
       skipOutputBuffer?: boolean;
+      nativeFormat?: { sampleRate: number; blockSize: number };
     }
   ): Promise<AudioBuffer> {
     const ctx = await this.ensureContextAsync();
-    const sr = ctx.sampleRate;
+    const sr = opts?.nativeFormat?.sampleRate ?? ctx.sampleRate;
     const totalFrames = Math.max(1, Math.round(duration * sr));
     const streamingOnly = Boolean(opts?.skipOutputBuffer && opts?.onOutputBlock);
     if (!streamingOnly && totalFrames * 8 > 512 * 1024 * 1024) {
@@ -1204,6 +1206,8 @@ export class StudioAudioEngine {
 
     const rendered = await renderMixOfflineAsync({
       sampleRate: sr,
+      blockSize: opts?.nativeFormat?.blockSize,
+      nativeOutput: Boolean(opts?.nativeFormat),
       totalFrames,
       rangeStartSec: rangeStart,
       tracks: offlineSources,
@@ -1285,12 +1289,19 @@ export class StudioAudioEngine {
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
-    if (this.usesSignalGraph(tracks, this.lastMasterSettings)) {
+    const native = this.isNativeUnifiedEngineActive();
+    const telemetry = native ? (await unifiedEngineClient.getTelemetry()).telemetry : null;
+    signal?.throwIfAborted();
+    if (native && (!telemetry?.sampleRate || !telemetry.blockSize)) {
+      throw Error('No se pudo comprobar el formato del máster nativo.');
+    }
+    const nativeFormat = telemetry ? { sampleRate: telemetry.sampleRate, blockSize: telemetry.blockSize } : undefined;
+    if (nativeFormat || this.usesSignalGraph(tracks, this.lastMasterSettings)) {
       // Warm stateful processors from project start before cutting a range. The
       // discarded prefix is streamed, never stored in a second master buffer.
-      if (rangeStart <= 0) return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
+      if (rangeStart <= 0) return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress, nativeFormat });
       const ctx = await this.ensureContextAsync();
-      const sr = ctx.sampleRate;
+      const sr = nativeFormat?.sampleRate ?? ctx.sampleRate;
       const start = Math.max(0, Math.round(rangeStart * sr));
       const length = Math.max(1, Math.round(duration * sr));
       if (length * 8 > 512 * 1024 * 1024) throw Error('Mezcla PCM supera 512 MiB. Exporta por fragmentos.');
@@ -1299,7 +1310,7 @@ export class StudioAudioEngine {
       const meters = new SignalMeterSuite(sr);
       let copied = 0;
       await this.renderOfflineSignalMix(tracks, 0, (start + length) / sr, {
-        signal, progress, skipOutputBuffer: true,
+        signal, progress, nativeFormat, skipOutputBuffer: true,
         onOutputBlock: (l, r, offset) => {
           const window = copyPcmWindow(l, r, offset, start, left, right);
           if (window.count > 0) {

@@ -655,3 +655,59 @@ test('An extended master window renders actual effect decay after the source end
   assert.equal(mix.left.length, 1024);
   assert.ok(mix.left.subarray(128).some(sample => Math.abs(sample) > 0.01));
 });
+
+test('Master PCM matches native sends, sidechain and automation sample by sample', async () => {
+  const { createUnifiedEngineBridge } = await import('../server/unified-engine-bridge.mjs');
+  const bridge = createUnifiedEngineBridge();
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-native-null-'));
+  const sampleRate = 48000, totalFrames = 2400, blockSize = 128;
+  const source = new Float32Array(totalFrames), key = new Float32Array(totalFrames);
+  source.fill(0.05, 1000, 1004);
+  key.fill(0.9, 1000, 1004);
+  const auxSends = [{ busId: 'return', level: 50, enabled: true, preFader: false }];
+  const automationLanes = [
+    { target: 'volume', enabled: true, max: 1, points: [{ timeSec: 0, value: 1 }, { timeSec: 0.025, value: 0.5 }] },
+    { target: 'pan', enabled: true, max: 1, points: [{ timeSec: 0, value: -0.2 }] },
+  ];
+  const params = { threshold: -48, ratio: 20, attackMs: 0.5 };
+  const ok = async command => {
+    const result = await command;
+    assert.equal(result.ok, true, JSON.stringify(result));
+  };
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({ backend: 'synthetic', sampleRate, blockSize }));
+    await ok(bridge.configureBus({ busId: 'return', gain: 1, pan: 0 }));
+    await ok(bridge.configureTrack({ trackId: 1, gain: 1, auxSends, automationLanes, sidechainSourceTrackId: 2 }));
+    await ok(bridge.configureTrack({ trackId: 2, gain: 1, muted: true }));
+    for (const [trackId, amplitude] of [[1, 0.05], [2, 0.9]]) {
+      await ok(bridge.setClipImpulse({ trackId, startSample: 0, lengthSamples: totalFrames, impulseAt: 1000, amplitude }));
+    }
+    await ok(bridge.sendCommand({
+      cmd: 'configure_track_dsp_rack', trackId: 1,
+      inserts: [{ id: 'comp', dspType: 'compressor', wet: 1, params }],
+    }));
+    const outPath = path.join(directory, 'native.wav');
+    await ok(bridge.renderOfflineWav({ outPath, startSec: 0, endSec: totalFrames / sampleRate }));
+    const native = decodeWavToStereoFloat32(Uint8Array.from(fs.readFileSync(outPath)).buffer);
+    const defaults = { solo: false, volume: 1, pan: 0, outputBusId: 'master', vstSlots: [] };
+    const exported = renderMixOffline({
+      sampleRate, totalFrames, blockSize, nativeOutput: true,
+      buses: [{ id: 'return', name: 'Return', kind: 'aux', volume: 80, pan: 0, muted: false, solo: false, targetBusId: 'master' }],
+      tracks: [
+        { ...defaults, id: 1, name: 'Track', muted: false, auxSends, automationLanes, sidechainSourceTrackId: 2,
+          dspSlots: [{ id: 'comp', type: 'compressor', enabled: true, dryWet: 100, params }], left: source, right: source },
+        { ...defaults, id: 2, name: 'Key', muted: true, auxSends: [], dspSlots: [], left: key, right: key },
+      ],
+    });
+    let delta = 0;
+    for (let i = 0; i < totalFrames; i++) {
+      delta = Math.max(delta, Math.abs(native.left[i] - exported.left[i]), Math.abs(native.right[i] - exported.right[i]));
+    }
+    assert.ok(Math.abs(exported.left[1000]) > 0.001);
+    assert.ok(delta < 1e-6, `Maximum PCM difference: ${delta}`);
+  } finally {
+    await bridge.stop();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

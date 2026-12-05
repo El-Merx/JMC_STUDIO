@@ -244,3 +244,7 @@ La reproducción nativa incorpora envíos pre y post al mismo retorno configurad
 La exportación de sesión completa permite añadir una cola de 0 a 30 s. La misma ventana se usa para WAV y video, y el grafo procesa el decaimiento durante ese intervalo. La opción queda en 0 s por defecto para preservar la duración de las exportaciones existentes. Se comprueban por PCM los taps, la coincidencia de impulsos a través de un retorno de 64 muestras, el sidechain con llave silenciada y la automatización. La regresión offline comprueba una repetición real de delay después del final de la fuente.
 
 La revisión solicita un instalador de ingeniería condicionado a CI. La paridad integral con sidechain y automatización de parámetros en plugins VST3 comerciales, y la aprobación física con los dispositivos de producción, siguen pendientes. El [protocolo físico](atlas-4.1.3-validacion-fisica.md) contiene la evidencia que falta.
+
+### Comparación PCM directa entre motores
+
+Al comparar el WAV nativo y la exportación del mismo grafo se detectó que el paneo nativo usa ganancia de potencia constante, mientras que el renderer anterior normalizaba el centro a ganancia unitaria. La exportación de un proyecto bajo el motor nativo usa ahora su ley de paneo, su curva de techo y su formato activo de bloques y frecuencia. La prueba compara 2.400 muestras por canal de un grafo que incluye envío post, sidechain y automatización y exige una diferencia absoluta inferior a 0,000001. La comparación pasa. Se activa empaquetado de esta revisión mediante los gates existentes.
