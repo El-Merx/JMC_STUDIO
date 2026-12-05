@@ -207,6 +207,60 @@ export function createDefaultDspSlot(type: SignalDspProcessorType, id = `dsp-${t
   };
 }
 
+export interface ChannelSignalFxKnobSpec {
+  id: string;
+  type: SignalDspProcessorType;
+  shortLabel: string;
+  label: string;
+  accent: string;
+  /** Primary knob control target: either 'dryWet' or a param key from SIGNAL_DSP_CATALOG */
+  knobTarget: 'dryWet' | string;
+  min: number;
+  max: number;
+  step: number;
+  resetValue: number;
+  unit: string;
+}
+
+/**
+ * JMC SIGNAL FX — 7 independent per-channel native DSP processors.
+ * Available by default on every channel, initially disabled (enabled: false).
+ */
+export const DEFAULT_CHANNEL_SIGNAL_FX_SPECS: readonly ChannelSignalFxKnobSpec[] = [
+  { id: 'jmc-ch-eq', type: 'parametric_eq', shortLabel: 'EQ', label: 'Ecualizador', accent: '#52D9C7', knobTarget: 'midGain', min: -12, max: 12, step: 0.5, resetValue: 0, unit: ' dB' },
+  { id: 'jmc-ch-comp', type: 'compressor', shortLabel: 'COMP', label: 'Compresor', accent: '#70A5F5', knobTarget: 'threshold', min: -48, max: 0, step: 0.5, resetValue: -18, unit: ' dB' },
+  { id: 'jmc-ch-reverb', type: 'reverb', shortLabel: 'REV', label: 'Reverb', accent: '#AB91E8', knobTarget: 'dryWet', min: 0, max: 100, step: 1, resetValue: 25, unit: '%' },
+  { id: 'jmc-ch-delay', type: 'delay', shortLabel: 'DLY', label: 'Delay', accent: '#38BDF8', knobTarget: 'dryWet', min: 0, max: 100, step: 1, resetValue: 25, unit: '%' },
+  { id: 'jmc-ch-gate', type: 'noise_gate', shortLabel: 'GATE', label: 'Gate', accent: '#F2C166', knobTarget: 'threshold', min: -72, max: -6, step: 1, resetValue: -42, unit: ' dB' },
+  { id: 'jmc-ch-deesser', type: 'de_esser', shortLabel: 'DE-S', label: 'De-Esser', accent: '#E99B80', knobTarget: 'amount', min: 0, max: 18, step: 0.5, resetValue: 6, unit: ' dB' },
+  { id: 'jmc-ch-limiter', type: 'limiter', shortLabel: 'LIM', label: 'Limitador', accent: '#F472B6', knobTarget: 'ceilingDb', min: -6, max: 0, step: 0.1, resetValue: -1.0, unit: ' dB' },
+];
+
+export function createDefaultChannelSignalFx(): SignalDspSlot[] {
+  return DEFAULT_CHANNEL_SIGNAL_FX_SPECS.map((spec) => {
+    const slot = createDefaultDspSlot(spec.type, spec.id);
+    slot.enabled = false;
+    if (spec.knobTarget === 'dryWet') {
+      slot.dryWet = spec.resetValue;
+    } else if (typeof slot.params[spec.knobTarget] === 'number') {
+      slot.params[spec.knobTarget] = spec.resetValue;
+    }
+    return slot;
+  });
+}
+
+export function ensureDefaultChannelSignalFx(existing?: readonly SignalDspSlot[]): SignalDspSlot[] {
+  const list = existing ? existing.map((s) => ({ ...s, params: { ...s.params } })) : [];
+  const defaults = createDefaultChannelSignalFx();
+  for (const def of defaults) {
+    const hasMatch = list.some((s) => s.id === def.id || s.type === def.type);
+    if (!hasMatch) {
+      list.push(def);
+    }
+  }
+  return list;
+}
+
 function dbToLin(db: number): number { return Math.pow(10, db / 20); }
 function numParam(slot: SignalDspSlot, key: string, def: number): number {
   const raw = slot.params?.[key];

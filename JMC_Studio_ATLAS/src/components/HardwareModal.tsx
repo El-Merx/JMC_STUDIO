@@ -1,5 +1,6 @@
 import {readAudioPrecision,saveAudioPrecision,audioPrecisionDefaults,type AudioPrecision} from '../audio/audioPrecision';
 import {saveHardware} from "../utils/desktopU1.mjs";
+import { detectCameraSourceKind, resolveVideoDeviceLatencyMs } from '../utils/avAlign';
 import { useState } from 'react';
 import { NativeSignalDevicesPanel } from './NativeSignalDevicesPanel';
 import { MidiLivePanel } from './MidiLivePanel';
@@ -252,6 +253,50 @@ export function HardwareModal({
                   </option>
                 ))}
               </select>
+              {(() => {
+                const selectedCam = devices.cameras.find((c) => c.deviceId === settings.videoDeviceId) ?? devices.cameras[0];
+                const camKey = settings.videoDeviceId?.trim() || '__default__';
+                const camLabel = selectedCam?.label || '';
+                const kind = detectCameraSourceKind(camLabel);
+                const kindLabel = kind === 'scrcpy' ? 'SCRCPY / Móvil' : kind === 'obs_virtual' ? 'OBS Virtual Camera' : 'Cámara física';
+                const currentMs = resolveVideoDeviceLatencyMs(settings.videoDeviceId, camLabel, settings.videoLatencyByDeviceMs);
+                const setCamLatency = (ms: number) => {
+                  const clamped = Math.max(-500, Math.min(1000, Math.round(ms)));
+                  onUpdateSettings({
+                    videoLatencyByDeviceMs: {
+                      ...(settings.videoLatencyByDeviceMs ?? {}),
+                      [camKey]: clamped,
+                    },
+                  });
+                };
+                return (
+                  <div className="mt-2 p-2.5 rounded bg-[#0B0D11] border border-[#252B37] space-y-1.5" data-testid="camera-latency-comp">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[#D4D4D8] font-medium">
+                        Compensación de retraso de imagen · <span className="text-jmc-accent">{kindLabel}</span>
+                      </span>
+                      <output className="font-mono text-xs text-white">{currentMs >= 0 ? `+${currentMs}` : currentMs} ms</output>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Compensación de retraso de imagen por cámara (ms)"
+                      min={0}
+                      max={400}
+                      step={5}
+                      value={Math.max(0, Math.min(400, currentMs))}
+                      onChange={(e) => setCamLatency(Number(e.target.value))}
+                      className="w-full accent-jmc-accent"
+                    />
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      <button type="button" onClick={() => setCamLatency(0)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">0 ms</button>
+                      <button type="button" onClick={() => setCamLatency(45)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">Física (45 ms)</button>
+                      <button type="button" onClick={() => setCamLatency(100)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">OBS Virtual (100 ms)</button>
+                      <button type="button" onClick={() => setCamLatency(140)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">SCRCPY (140 ms)</button>
+                      <span className="text-[#8C95A6] ml-auto">Solo adelanta imagen; no altera el audio.</span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             <div>

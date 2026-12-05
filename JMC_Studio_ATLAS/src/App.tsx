@@ -13,7 +13,7 @@ import * as ReactU1 from "react";
 import * as JsxU1 from "react/jsx-runtime";
 import {createDesktopExtras,captureRoute,inspectMidi,clearInspectedMidi,readRoute,streamMatches} from "./utils/desktopU1.mjs";
 import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from './utils/tempoAnalysis';
-import {matchRecordedAudio,plausibleAvMatch} from './utils/avAlign';
+import {matchRecordedAudio,plausibleAvMatch,resolveVideoDeviceLatencyMs} from './utils/avAlign';
 import {exportRange,visualPlan,captureVideoTrim,type ExportScope} from './utils/avRange';
 import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMovedClips,clipExtent,clipSourceTime,clipVisible,regionStart,type ClipRegion} from './utils/clipEditing';
 import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
@@ -1051,6 +1051,27 @@ export default function App() {
     return () => { active = false; };
   }, [master, audioSessionKey]);
 
+  const lastTrackDspSigRef = useRef<Map<number, string>>(new Map());
+  useEffect(() => {
+    if (!studioAudioEngine.isNativeUnifiedEngineActive()) return;
+    for (const t of activeTracks) {
+      const chain = t.mix.dspChain ?? [];
+      const specs = chain.map((s) => ({
+        id: s.id,
+        dspType: s.type,
+        bypassed: !s.enabled,
+        wet: Math.max(0, Math.min(1, (s.dryWet ?? 100) / 100)),
+        params: Object.fromEntries(
+          Object.entries(s.params ?? {}).filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+        ) as Record<string, number>,
+      }));
+      const sig = JSON.stringify(specs);
+      if (lastTrackDspSigRef.current.get(t.id) === sig) continue;
+      lastTrackDspSigRef.current.set(t.id, sig);
+      void unifiedEngineClient.configureTrackDspRack(t.id, specs).catch(() => {});
+    }
+  }, [activeTracks, audioSessionKey]);
+
   useEffect(() => {
     const [numStr, denStr] = String(metronome.timeSignature || '4/4').split('/');
     midiLiveService.syncTransportToEngine({
@@ -1678,19 +1699,28 @@ export default function App() {
         }
 
         // Audio remains the master; small visual drift is corrected by playback rate rather than repeated seeks.
+        // For 4-8 simultaneous videos, stagger hard seeks globally (max 1 seek / 400ms) and widen smooth rate window.
         const nowPerfMs = performance.now();
         if(nowPerfMs-lastVisual>=80){
           lastVisual=nowPerfMs;
+          const activeVideoCount = activeTracksRef.current.reduce((acc, tr) => acc + (tr.videoUrl && !tr.audioOnly ? 1 : 0), 0);
+          const hardSeekThreshold = activeVideoCount >= 4 ? 0.22 : 0.10;
+          const maxRateDelta = activeVideoCount >= 4 ? 0.06 : 0.04;
+          const perTrackCooldownMs = activeVideoCount >= 4 ? 2200 : 1500;
+          let seekedThisTick = false;
           activeTracksRef.current.forEach(track=>{
             const el=videoElementsRef.current.get(track.id);
             if(hasMovedClips(track)){if(!audioOnlyPreviewRef.current&&(nativeActive||studioAudioEngine.getAudibleAudioTime()>=playbackStartAudioRef.current))syncMovedVideo(track,visualElapsed);return;}if(!el||el.paused||el.seeking||el.readyState<2||!track.audioBuffer)return;
             const plan=visualPlan(visualElapsed,track);const target=plan.shouldPlay&&plan.delayBeforePlaySec===0?Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec):null;
             const drift=target===null?0:target-el.currentTime;
             try{
-              if(Math.abs(drift)>.10&&el.readyState>=3&&nowPerfMs-(lastDriftFixMsRef.current.get(track.id)??0)>1500){
+              const lastGlobal = lastDriftFixMsRef.current.get(-1) ?? 0;
+              if(!seekedThisTick && Math.abs(drift)>hardSeekThreshold && el.readyState>=3 && nowPerfMs-(lastDriftFixMsRef.current.get(track.id)??0)>perTrackCooldownMs && (activeVideoCount < 4 || nowPerfMs - lastGlobal > 400)){
+                seekedThisTick = true;
+                lastDriftFixMsRef.current.set(-1, nowPerfMs);
                 lastDriftFixMsRef.current.set(track.id,nowPerfMs); el.playbackRate=1;
                 el.currentTime=Math.max(0,Math.min(target!,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):track.durationSec));
-              }else{const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}
+              }else{const rate=Math.abs(drift)<.02?1:1+Math.max(-maxRateDelta,Math.min(maxRateDelta,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}
             }catch{}
           });
         }
@@ -2346,6 +2376,12 @@ export default function App() {
 
         const savedId = recordingTrackIdRef.current;
         if (savedId !== null) {
+          const activeCam = hardware.devices.cameras.find((c) => c.deviceId === hardware.settings.videoDeviceId) ?? hardware.devices.cameras[0];
+          const deviceVideoAdvanceMs = resolveVideoDeviceLatencyMs(
+            hardware.settings.videoDeviceId,
+            activeCam?.label,
+            hardware.settings.videoLatencyByDeviceMs
+          );
           setTracks((prev) =>
             prev.map((t) => {
               if (t.id !== savedId) return t;
@@ -2358,7 +2394,7 @@ export default function App() {
                 nativeVstiWav: undefined,
                 durationSec: musicalDuration,
                 trimStartSec: videoTrim,
-                mix:{...t.mix,videoAdvanceMs:0},
+                mix:{...t.mix,videoAdvanceMs:deviceVideoAdvanceMs},
                 source: 'recorded',
                 startSec:recordFromRef.current, audioOnly:false, referenceInfo:undefined, clipRegions:undefined,
                 recordedAtMs: t.recordedAtMs ?? Date.now(),
@@ -3087,10 +3123,10 @@ export default function App() {
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
       if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
-      if (!hasAnyTakes || totalDurationSec <= 0) {setExportError('No hay una toma válida con duración para exportar.');return;}
-      if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
+      const hasMidiNotes = activeTracks.some(t => (t.midiClip?.notes?.length ?? 0) > 0);
       const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
-      if(range.duration<=0){setExportError('El intervalo de exportación está vacío.');return;}
+      if ((!hasAnyTakes && !hasMidiNotes) || range.duration <= 0) {setExportError('No hay una toma o pista MIDI válida con duración para exportar.');return;}
+      if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
       stopAll();
       setExportError(null);
       setExportNotice(null);
@@ -3098,7 +3134,17 @@ export default function App() {
       const startMs=performance.now();const timing:RenderTiming={phase:'prepare',completed:0,total:0,phaseStartedMs:startMs,startedMs:startMs,audioDuration:range.duration,isWav:config==='wav'};
       setExportTiming({...timing});
       const report=(phase:RenderPhase,completed:number,total:number)=>{if(timing.phase!==phase){timing.phase=phase;timing.phaseStartedMs=performance.now();}timing.completed=completed;timing.total=total;setExportTiming({...timing});};
-      const snapshot=activeTracks.map(t=>({...t,mix:{...t.mix,nativeFx:t.mix.nativeFx?{...t.mix.nativeFx}:undefined}}));
+      const snapshot=activeTracks.map(t=>({
+        ...t,
+        mix:{
+          ...t.mix,
+          nativeFx:t.mix.nativeFx?{...t.mix.nativeFx}:undefined,
+          dspChain:t.mix.dspChain?t.mix.dspChain.map(s=>({...s,params:{...s.params}})):undefined,
+          vstInserts:t.mix.vstInserts?t.mix.vstInserts.map(v=>({...v,parameters:{...v.parameters}})):undefined,
+          inserts:t.mix.inserts?t.mix.inserts.map(it=>it.kind==='dsp'?{...it,dsp:{...it.dsp,params:{...it.dsp.params}}}:{...it,vst:{...it.vst,parameters:{...it.vst.parameters}}}):undefined,
+          vstiInstrument:t.mix.vstiInstrument?{...t.mix.vstiInstrument,parameters:{...t.mix.vstiInstrument.parameters}}:t.mix.vstiInstrument,
+        }
+      }));
       setStatus('exporting');
       statusRef.current = 'exporting';
 

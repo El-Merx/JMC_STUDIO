@@ -336,6 +336,7 @@ export interface MetronomeSettings {
 
 export interface HardwareSettings {
   videoDeviceId: string;
+  videoLatencyByDeviceMs?: Record<string, number>;
   videoWidthIdeal?: number;
   videoHeightIdeal?: number;
   videoFpsIdeal?: number;
@@ -434,6 +435,15 @@ export function createDefaultMixSettings(): ChannelMixSettings {
     syncOffsetMs: 0,
     gateEnabled: false,
     compEnabled: false,
+    dspChain: [
+      { id: 'jmc-ch-eq', type: 'parametric_eq', enabled: false, dryWet: 100, params: { lowFreq: 100, lowGain: 0, midFreq: 1200, midGain: 0, midQ: 1.2, highFreq: 8000, highGain: 0 }, activeSlotAB: 'A', latencySamples: 0 },
+      { id: 'jmc-ch-comp', type: 'compressor', enabled: false, dryWet: 100, params: { threshold: -18, ratio: 4, attackMs: 10, releaseMs: 150, makeupDb: 0 }, activeSlotAB: 'A', latencySamples: 0 },
+      { id: 'jmc-ch-reverb', type: 'reverb', enabled: false, dryWet: 25, params: { roomSize: 0.6, damping: 0.45, preDelayMs: 12 }, activeSlotAB: 'A', latencySamples: 0 },
+      { id: 'jmc-ch-delay', type: 'delay', enabled: false, dryWet: 25, params: { timeMs: 320, feedback: 0.35, pingPong: 1, toneHz: 6000 }, activeSlotAB: 'A', latencySamples: 0 },
+      { id: 'jmc-ch-gate', type: 'noise_gate', enabled: false, dryWet: 100, params: { threshold: -42, rangeDb: -60, attackMs: 2, releaseMs: 80 }, activeSlotAB: 'A', latencySamples: 0 },
+      { id: 'jmc-ch-deesser', type: 'de_esser', enabled: false, dryWet: 100, params: { freq: 6500, threshold: -20, amount: 6 }, activeSlotAB: 'A', latencySamples: 0 },
+      { id: 'jmc-ch-limiter', type: 'limiter', enabled: false, dryWet: 100, params: { ceilingDb: -1.0, driveDb: 0, releaseMs: 60 }, activeSlotAB: 'A', latencySamples: 64 },
+    ],
   };
 }
 

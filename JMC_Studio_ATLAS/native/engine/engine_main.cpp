@@ -626,6 +626,30 @@ int main(int argc, char** argv) {
             std::string err;
             const bool ok = graph.configureBusVstRack(jStr(msg, "busId"), specs, err);
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "configure_track_dsp_rack") {
+            std::vector<BusVstInsertSpec> specs;
+            const auto* inserts = jFind(msg, "inserts");
+            if (!inserts || !inserts->isArray()) {
+                ack(false, "\"error\":\"Rack JMC DSP de pista inválido.\"");
+                continue;
+            }
+            for (const auto& insert : inserts->arrVal) {
+                BusVstInsertSpec spec{
+                    jStr(insert, "id"), "", 0, jBool(insert, "bypassed"),
+                    "", {}, jStr(insert, "dspType"), {},
+                    std::clamp(jNum(insert, "wet", 1.0), 0.0, 1.0),
+                };
+                if (const auto* params = jFind(insert, "params"); params && params->isObject()) {
+                    for (const auto& param : params->objVal) {
+                        if (param.second.isNumber()) spec.dspParams.emplace_back(param.first, param.second.numVal);
+                    }
+                }
+                specs.push_back(std::move(spec));
+            }
+            std::string err;
+            const int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            const bool ok = graph.configureTrackDspRack(tid, specs, err);
+            ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
         } else if (cmd == "load_bus_plugin") {
             std::string busId = jStr(msg, "busId");
             int slot = static_cast<int>(jNum(msg, "slot", 0));

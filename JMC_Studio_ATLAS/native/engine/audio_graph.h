@@ -275,6 +275,7 @@ struct EngineTrack {
     std::unique_ptr<Vst3UnifiedInstance> instrument;
     std::vector<std::unique_ptr<Vst3UnifiedInstance>> inserts;
     std::vector<uint8_t> insertBypassed;
+    std::vector<BusVstInsert> dspRack;
     PdcDelayLine pdcDelay;
     std::atomic<int32_t> chainLatencySamples{0};
 
@@ -324,12 +325,13 @@ public:
     bool configureBus(const BusConfigPatch& patch, std::string& errOut);
     bool removeBus(const std::string& busId);
 
-    // Track Plugins
+    // Track Plugins & Native JMC SIGNAL FX Rack
     bool loadInstrument(int32_t trackId, const std::string& pluginPath, int classIndex, std::string& errOut);
     bool unloadInstrument(int32_t trackId);
     bool loadInsert(int32_t trackId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
     bool unloadInsert(int32_t trackId, int slotIndex);
     bool setInsertBypass(int32_t trackId, int slotIndex, bool bypassed);
+    bool configureTrackDspRack(int32_t trackId, const std::vector<BusVstInsertSpec>& specs, std::string& errOut);
 
     // Bus Plugins
     bool loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);

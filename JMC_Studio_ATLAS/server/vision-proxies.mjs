@@ -44,8 +44,40 @@ export function defaultProxyCacheDir() {
   return path.join(os.homedir(), '.jmc-studio-atlas', 'proxies');
 }
 
+/** Keep proxy cache within storage budget using oldest-mtime-first eviction. */
+export async function pruneProxyCache(cacheDir = defaultProxyCacheDir(), maxBytes = 1024 * 1024 * 1024) {
+  try {
+    const names = await fs.promises.readdir(cacheDir);
+    const entries = [];
+    let total = 0;
+    for (const name of names) {
+      if (!name.startsWith('proxy-') && !name.startsWith('thumb-')) continue;
+      const full = path.join(cacheDir, name);
+      try {
+        const s = await stat(full);
+        if (s.isFile()) {
+          total += s.size;
+          entries.push({ full, size: s.size, mtimeMs: s.mtimeMs });
+        }
+      } catch { /* ignore transient */ }
+    }
+    if (total <= maxBytes) return { evicted: 0, totalBytes: total };
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    let evicted = 0;
+    for (const e of entries) {
+      if (total <= maxBytes) break;
+      await rm(e.full, { force: true }).catch(() => {});
+      total -= e.size;
+      evicted++;
+    }
+    return { evicted, totalBytes: total };
+  } catch {
+    return { evicted: 0, totalBytes: 0 };
+  }
+}
+
 /** Generate a lightweight edit proxy (MP4 H.264 ultrafast, keyframe every 15 frames, max height 480 or 720). */
-export async function generateVideoProxy(inputPath, { cacheDir = defaultProxyCacheDir(), maxHeight = 480, fps = 30 } = {}) {
+export async function generateVideoProxy(inputPath, { cacheDir = defaultProxyCacheDir(), maxHeight = 480, fps = 30, maxCacheBytes = 1024 * 1024 * 1024 } = {}) {
   const height = maxHeight === 720 ? 720 : 480;
   const st = await stat(inputPath);
   const key = createHash('sha256')
@@ -59,6 +91,7 @@ export async function generateVideoProxy(inputPath, { cacheDir = defaultProxyCac
   }
   const ff = await resolveFfmpeg();
   const tmpOut = `${outPath}.${randomUUID()}.tmp.mp4`;
+  const threads = String(Math.max(2, Math.min(6, (os.cpus()?.length || 4) - 2)));
   try {
     await runFf(ff, [
       '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
@@ -66,12 +99,13 @@ export async function generateVideoProxy(inputPath, { cacheDir = defaultProxyCac
       '-i', inputPath,
       '-map', '0:v:0', '-an', '-sn', '-dn',
       '-vf', `scale=-2:'min(ih,${height})':flags=bilinear,fps=${fps}`,
-      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '26',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '26', '-threads', threads,
       '-g', '15', '-bf', '0', '-pix_fmt', 'yuv420p',
       '-movflags', '+faststart',
       tmpOut,
     ]);
     fs.renameSync(tmpOut, outPath);
+    void pruneProxyCache(cacheDir, maxCacheBytes);
     return { path: outPath, cached: false, maxHeight: height, fps, bytes: (await stat(outPath)).size };
   } catch (e) {
     await rm(tmpOut, { force: true }).catch(() => {});

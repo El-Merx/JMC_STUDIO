@@ -10,10 +10,29 @@
 #endif
 #include <filesystem>
 #include <unordered_set>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+#include <xmmintrin.h>
+#include <pmmintrin.h>
+#endif
 
 namespace jmc::engine {
 
 static constexpr double kPi = 3.14159265358979323846;
+
+struct ScopedFlushDenormals {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+    unsigned int prevMxcsr;
+    ScopedFlushDenormals() noexcept : prevMxcsr(_mm_getcsr()) {
+        _mm_setcsr(prevMxcsr | 0x8040u); // FTZ (bit 15) + DAZ (bit 6)
+    }
+    ~ScopedFlushDenormals() noexcept {
+        _mm_setcsr(prevMxcsr);
+    }
+#else
+    ScopedFlushDenormals() noexcept = default;
+    ~ScopedFlushDenormals() noexcept = default;
+#endif
+};
 
 AudioGraphEngine::AudioGraphEngine(Vst3UiThread& uiThread) : uiThread_(uiThread) {
 #if defined(__linux__)
@@ -150,9 +169,11 @@ void AudioGraphEngine::rebuildBusOrderLocked() {
 static int32_t rackLatency(const std::vector<BusVstInsert>& inserts) {
     int32_t latency = 0;
     for (const auto& insert : inserts) {
-        if (insert.spec.bypassed || insert.spec.wet <= 0) continue;
-        if (insert.dsp) latency += insert.dsp->latencySamples();
-        else {
+        if (insert.dsp) {
+            if (insert.dsp->isBypassed() || insert.dsp->wet() <= 0.0) continue;
+            latency += insert.dsp->latencySamples();
+        } else {
+            if (insert.spec.bypassed || insert.spec.wet <= 0 || !insert.plugin) continue;
             const auto pluginLatency = std::max(0, insert.plugin->latencySamples());
             if (insert.dryMix) insert.dryMix->delay.setDelaySamples(pluginLatency);
             latency += pluginLatency;
@@ -165,9 +186,12 @@ static void processBusRack(const std::vector<BusVstInsert>& inserts,
                            float* left, float* right, int32_t frames,
                            const TransportBlockInfo& transport) noexcept {
     for (const auto& insert : inserts) {
-        if (insert.spec.bypassed || insert.spec.wet <= 0) continue;
-        if (insert.dsp) insert.dsp->process(left, right, frames, insert.spec.wet);
-        else if (insert.dryMix && frames <= insert.blockSize) {
+        if (insert.dsp) {
+            insert.dsp->process(left, right, frames, -1.0);
+            continue;
+        }
+        if (insert.spec.bypassed || insert.spec.wet <= 0 || !insert.plugin) continue;
+        if (insert.dryMix && frames <= insert.blockSize) {
             auto& dry = *insert.dryMix;
             std::copy_n(left, frames, dry.left.data());
             std::copy_n(right, frames, dry.right.data());
@@ -218,6 +242,7 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
         if (t->instrument && t->instrument->isLoaded()) {
             lat += std::max<int32_t>(0, t->instrument->latencySamples());
         }
+        lat += rackLatency(t->dspRack);
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const auto& ins = t->inserts[idx];
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
@@ -557,8 +582,16 @@ bool AudioGraphEngine::setInsertBypass(int32_t trackId, int slotIndex, bool bypa
         auto* t = findTrackLocked(trackId);
         if (!t || slotIndex < 0 || slotIndex >= static_cast<int>(t->insertBypassed.size())) return false;
         if (t->insertBypassed[static_cast<size_t>(slotIndex)] == desired) return true;
+        // Fast path: if the plugin has 0 latency, toggling bypass does not change PDC — no RT callback skip needed!
+        const bool zeroLat = static_cast<size_t>(slotIndex) >= t->inserts.size() ||
+                             !t->inserts[static_cast<size_t>(slotIndex)] ||
+                             t->inserts[static_cast<size_t>(slotIndex)]->latencySamples() == 0;
+        if (zeroLat) {
+            t->insertBypassed[static_cast<size_t>(slotIndex)] = desired;
+            return true;
+        }
     }
-    // The RT reader and PDC computation must observe the same bypass state.
+    // The RT reader and PDC computation must observe the same bypass state when latency changes.
     structuralEditInProgress_.store(true, std::memory_order_seq_cst);
     while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
     bool ok = false;
@@ -656,14 +689,33 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
     const bool sameTopology = current->size() == specs.size() &&
         std::equal(current->begin(), current->end(), specs.begin(), [&](const auto& insert, const auto& spec) {
             const auto& old = insert.spec;
-            return old.id == spec.id && old.path == spec.path && old.classIndex == spec.classIndex &&
-                   old.state == spec.state && old.bypassed == spec.bypassed &&
-                   old.dspType == spec.dspType && old.dspParams == spec.dspParams && old.wet == spec.wet &&
-                   insert.sampleRate == rate && insert.blockSize == size;
+            if (old.id != spec.id || old.path != spec.path || old.classIndex != spec.classIndex ||
+                old.state != spec.state || old.dspType != spec.dspType ||
+                insert.sampleRate != rate || insert.blockSize != size) {
+                return false;
+            }
+            if (insert.dsp) {
+                // NativeDspSlot supports lock-free param/wet/bypass updates as long as latency didn't change
+                const int32_t oldLat = (old.bypassed || old.wet <= 0.0) ? 0 : insert.dsp->latencySamples();
+                const int32_t newLat = (spec.bypassed || spec.wet <= 0.0) ? 0 : insert.dsp->latencySamples();
+                return oldLat == newLat;
+            }
+            return old.bypassed == spec.bypassed && old.wet == spec.wet;
         });
     if (sameTopology) {
         for (size_t i = 0; i < specs.size(); ++i) {
             auto& slot = (*current)[i];
+            if (slot.dsp) {
+                if (slot.spec.dspParams != specs[i].dspParams) {
+                    slot.dsp->setParamsCopy(specs[i].dspParams);
+                    slot.spec.dspParams = specs[i].dspParams;
+                }
+                slot.dsp->setWet(specs[i].wet);
+                slot.dsp->setBypassed(specs[i].bypassed);
+                slot.spec.wet = specs[i].wet;
+                slot.spec.bypassed = specs[i].bypassed;
+                continue;
+            }
             if (!slot.plugin || slot.spec.params == specs[i].params) continue;
             if (!specs[i].bypassed) for (const auto& param : specs[i].params) {
                 if (!slot.plugin->enqueueParamPlain(param.first, param.second)) {
@@ -701,6 +753,8 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
         }
         if (match == current->end() && !spec.dspType.empty()) {
             dsp = std::make_unique<NativeDspSlot>(spec.dspType, rate, size, spec.dspParams);
+            dsp->setBypassed(spec.bypassed);
+            dsp->setWet(spec.wet);
         } else if (match == current->end()) {
             plugin = std::make_unique<Vst3UnifiedInstance>(uiThread_);
             if (!plugin->load(spec.path, spec.classIndex, sampleRate_.load(), maxBlockSize_.load(), false, errOut)) {
@@ -757,14 +811,124 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
             next[i].dsp = std::move(old.dsp);
             if (next[i].plugin && next[i].spec.wet > 0 && next[i].spec.wet < 0.999 && old.dryMix)
                 next[i].dryMix = std::move(old.dryMix);
-            if (next[i].dsp && old.spec.dspParams != next[i].spec.dspParams)
-                next[i].dsp->setParams(parameters[i]);
+            if (next[i].dsp) {
+                if (old.spec.dspParams != next[i].spec.dspParams)
+                    next[i].dsp->setParams(parameters[i]);
+                next[i].dsp->setBypassed(next[i].spec.bypassed);
+                next[i].dsp->setWet(next[i].spec.wet);
+            }
         }
         current->swap(next);
         recomputePdcLocked();
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
     // Destruction of the retired instances may call the plug-in UI thread.
+    return true;
+}
+
+bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
+                                             const std::vector<BusVstInsertSpec>& specs,
+                                             std::string& errOut) {
+    std::vector<BusVstInsert>* current = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(graphMtx_);
+        auto* track = findTrackLocked(trackId);
+        if (!track) {
+            errOut = "Track no encontrado: " + std::to_string(trackId);
+            return false;
+        }
+        current = &track->dspRack;
+    }
+
+    const auto rate = sampleRate_.load(std::memory_order_acquire);
+    const auto size = maxBlockSize_.load(std::memory_order_acquire);
+
+    // Fast path: identical DSP slot topology & same latency -> lock-free atomic knob/bypass/wet update!
+    const bool sameTopology = current->size() == specs.size() &&
+        std::equal(current->begin(), current->end(), specs.begin(), [&](const auto& insert, const auto& spec) {
+            if (!insert.dsp) return false;
+            const auto& old = insert.spec;
+            if (old.id != spec.id || old.dspType != spec.dspType ||
+                insert.sampleRate != rate || insert.blockSize != size) {
+                return false;
+            }
+            const int32_t oldLat = (old.bypassed || old.wet <= 0.0) ? 0 : insert.dsp->latencySamples();
+            const int32_t newLat = (spec.bypassed || spec.wet <= 0.0) ? 0 : insert.dsp->latencySamples();
+            return oldLat == newLat;
+        });
+    if (sameTopology) {
+        for (size_t i = 0; i < specs.size(); ++i) {
+            auto& slot = (*current)[i];
+            if (slot.spec.dspParams != specs[i].dspParams) {
+                slot.dsp->setParamsCopy(specs[i].dspParams);
+                slot.spec.dspParams = specs[i].dspParams;
+            }
+            slot.dsp->setWet(specs[i].wet);
+            slot.dsp->setBypassed(specs[i].bypassed);
+            slot.spec.wet = specs[i].wet;
+            slot.spec.bypassed = specs[i].bypassed;
+        }
+        return true;
+    }
+
+    std::unordered_set<std::string> ids;
+    std::vector<BusVstInsert> next;
+    std::vector<size_t> reuse;
+    next.reserve(specs.size());
+    reuse.reserve(specs.size());
+    for (const auto& spec : specs) {
+        if (spec.id.empty() || !ids.insert(spec.id).second) {
+            errOut = "Identificador de slot JMC DSP vacio o duplicado.";
+            return false;
+        }
+        if (spec.dspType.empty() || !NativeDspSlot::supports(spec.dspType)) {
+            errOut = "Procesador JMC DSP desconocido: " + spec.dspType;
+            return false;
+        }
+        const auto match = std::find_if(current->begin(), current->end(), [&](const auto& insert) {
+            return insert.dsp && insert.spec.id == spec.id && insert.spec.dspType == spec.dspType &&
+                   insert.sampleRate == rate && insert.blockSize == size;
+        });
+        reuse.push_back(static_cast<size_t>(match - current->begin()));
+        std::unique_ptr<NativeDspSlot> dsp;
+        if (match == current->end()) {
+            dsp = std::make_unique<NativeDspSlot>(spec.dspType, rate, size, spec.dspParams);
+            dsp->setBypassed(spec.bypassed);
+            dsp->setWet(spec.wet);
+        }
+        next.push_back({spec, nullptr, std::move(dsp), nullptr, rate, size});
+    }
+
+    std::vector<std::vector<std::pair<std::string, double>>> parameters;
+    parameters.reserve(specs.size());
+    for (const auto& spec : specs) parameters.push_back(spec.dspParams);
+
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    {
+        std::lock_guard<std::mutex> lock(graphMtx_);
+        auto* track = findTrackLocked(trackId);
+        if (!track) {
+            structuralEditInProgress_.store(false, std::memory_order_release);
+            errOut = "Track no encontrado: " + std::to_string(trackId);
+            return false;
+        }
+        current = &track->dspRack;
+        for (size_t i = 0; i < reuse.size(); ++i) {
+            if (reuse[i] >= current->size()) continue;
+            auto& old = (*current)[reuse[i]];
+            next[i].dsp = std::move(old.dsp);
+            if (next[i].dsp) {
+                if (old.spec.dspParams != next[i].spec.dspParams)
+                    next[i].dsp->setParams(parameters[i]);
+                next[i].dsp->setBypassed(next[i].spec.bypassed);
+                next[i].dsp->setWet(next[i].spec.wet);
+            }
+        }
+        current->swap(next);
+        recomputePdcLocked();
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
     return true;
 }
 
@@ -1484,6 +1648,12 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             t->preFxPeakR.store(preFxR, std::memory_order_relaxed);
         }
 
+        // Serial JMC SIGNAL FX native DSP chain (per-track EQ, Comp, Reverb, Delay, Gate, De-Esser, Limiter)
+        if (!t->dspRack.empty()) {
+            const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, -1);
+            processBusRack(t->dspRack, chL, chR, numFrames, tr);
+        }
+
         // Serial VST3 Insert FX chain (respecting per-slot bypass without losing plugin state/GUI)
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
@@ -1782,6 +1952,7 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
                                             float* const* hwOutputs,
                                             int32_t numHwOutputs,
                                             int32_t numFrames) noexcept {
+    ScopedFlushDenormals flushDenormals;
     CallbackProfile profile;
     if (profileCallbackCpu_) profile.start = callbackCpuNs();
     const auto t0 = std::chrono::steady_clock::now();
@@ -1879,6 +2050,7 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
 
     bool ok = false;
     {
+        ScopedFlushDenormals flushDenormals;
         std::lock_guard<std::mutex> lk(graphMtx_);
         const double sr = sampleRate_.load(std::memory_order_acquire);
         const int32_t bs = maxBlockSize_.load(std::memory_order_acquire);
@@ -1900,7 +2072,12 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             WavHeaderSpec spec{static_cast<uint32_t>(sr), 2, !pcm24};
             ok = static_cast<uint64_t>(totalFrames) <= maxWavFrames(spec) && writeWavHeader(f, 0, spec);
 
-            for (auto& t : tracks_) t->pdcDelay.reset();
+            recomputePdcLocked();
+            for (auto& t : tracks_) {
+                t->pdcDelay.reset();
+                releaseAllMidiNotesOnTrack(t.get());
+                chaseMidiControlsOnTrack(t.get(), startSample);
+            }
             loopEnabled_.store(false, std::memory_order_release);
             projectSamplePos_.store(startSample, std::memory_order_release);
 
@@ -1941,6 +2118,7 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             if (!ok) errOut = "Error escribiendo WAV o se excedió el límite RIFF.";
         }
 
+        for (auto& t : tracks_) releaseAllMidiNotesOnTrack(t.get());
         projectSamplePos_.store(savedPos, std::memory_order_release);
         playing_.store(savedPlaying, std::memory_order_release);
         loopEnabled_.store(savedLoop, std::memory_order_release);

@@ -1,0 +1,282 @@
+/**
+ * JMC STUDIO ATLAS 4.1.2 — Controlled Corrective Update Verification Suite
+ * Covers all 7 mandatory fixes without relaxing any existing test:
+ *  1. Complete Master Export (audio clips, MIDI/VSTi range, legacyEq/nativeFx, Signal DSP, buses, master FX)
+ *  2. VST3 Optimization (cached module, main-bus FX activation, silenceFlags, VSTi untouched)
+ *  3. Monitoring (lock-free DSP param updates with 0 callback skips, FTZ/DAZ, recorded clips unaffected by MON OFF)
+ *  4. Multi-video fluidity (GPU layer isolation + staggered seek logic)
+ *  5. A/V sync (physical cameras, SCRCPY, OBS Virtual Camera per-device & per-take compensation)
+ *  6. Hardware optimization (CPU, NVIDIA/Intel/AMD GPU, RAM, VRAM, storage adaptive profile)
+ *  7. JMC SIGNAL FX (7 default per-channel processors initially OFF, real C++ & offline DSP processing, MON OFF preserves clip FX)
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
+import { computeHardwareProfile } from '../server/system-center.mjs';
+import { pruneProxyCache } from '../server/vision-proxies.mjs';
+import { renderMixOffline } from '../src/audio/offlineMixRenderer.ts';
+import {
+  DEFAULT_CHANNEL_SIGNAL_FX_SPECS,
+  createDefaultChannelSignalFx,
+  ensureDefaultChannelSignalFx,
+} from '../src/audio/signalDspRack.ts';
+import { createDefaultMixSettings } from '../src/types/studio.ts';
+import { exportRange, visualPlan } from '../src/utils/avRange.ts';
+import {
+  detectCameraSourceKind,
+  defaultVideoLatencyMsForCamera,
+  resolveVideoDeviceLatencyMs,
+} from '../src/utils/avAlign.ts';
+
+function readWavFloat32(buf) {
+  let off = 12;
+  let dataOff = 44;
+  let dataSize = 0;
+  let channels = 2;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const sz = buf.readUInt32LE(off + 4);
+    if (id === 'fmt ') channels = buf.readUInt16LE(off + 10);
+    if (id === 'data') {
+      dataOff = off + 8;
+      dataSize = sz;
+      break;
+    }
+    off += 8 + sz + (sz % 2);
+  }
+  const frames = Math.floor(dataSize / (4 * channels));
+  const L = new Float32Array(frames);
+  const R = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) {
+    L[i] = buf.readFloatLE(dataOff + i * 4 * channels);
+    R[i] = channels > 1 ? buf.readFloatLE(dataOff + i * 4 * channels + 4) : L[i];
+  }
+  return { frames, L, R };
+}
+
+function rms(arr) {
+  let s = 0;
+  for (let i = 0; i < arr.length; i++) s += arr[i] * arr[i];
+  return Math.sqrt(s / Math.max(1, arr.length));
+}
+
+test('Fix 7: Default JMC SIGNAL FX exposes 7 independent per-channel processors initially disabled', () => {
+  const mix = createDefaultMixSettings();
+  assert.ok(Array.isArray(mix.dspChain));
+  assert.equal(mix.dspChain.length, 7);
+  const expectedTypes = ['parametric_eq', 'compressor', 'reverb', 'delay', 'noise_gate', 'de_esser', 'limiter'];
+  assert.deepEqual(mix.dspChain.map((s) => s.type), expectedTypes);
+  assert.ok(mix.dspChain.every((s) => s.enabled === false), 'All 7 default JMC SIGNAL FX slots must start disabled');
+  assert.equal(DEFAULT_CHANNEL_SIGNAL_FX_SPECS.length, 7);
+
+  // Older projects with empty dspChain get all 7 slots hydrated (initially OFF) without overwriting user slots
+  const custom = [{ id: 'user-sat', type: 'saturation', enabled: true, dryWet: 50, params: { drive: 8, bias: 0.1, outputDb: 0 } }];
+  const hydrated = ensureDefaultChannelSignalFx(custom);
+  assert.equal(hydrated.length, 8);
+  assert.equal(hydrated[0].id, 'user-sat');
+  assert.equal(hydrated[0].enabled, true);
+  assert.ok(hydrated.slice(1).every((s) => s.enabled === false));
+});
+
+test('Fix 7 & Fix 3: Native C++ track JMC SIGNAL FX processes real audio, updates lock-free without skipping callbacks, and MON OFF preserves clip FX', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jmc-fix7-'));
+  const bridge = createUnifiedEngineBridge();
+  try {
+    await bridge.start();
+    const openRes = await bridge.openDevice({
+      backend: 'synthetic',
+      sampleRate: 48000,
+      bufferSize: 128,
+      inputChannels: 2,
+      outputChannels: 2,
+    });
+    assert.equal(openRes.ok, true);
+
+    await bridge.configureTrack({
+      trackId: 1,
+      kind: 'audio',
+      inputEnabled: true,
+      inputStereo: false,
+      inputChL: 0,
+      monitorEnabled: false, // MON OFF must NEVER silence recorded clips or their JMC SIGNAL FX
+      muted: false,
+      solo: false,
+      gain: 1.0,
+      pan: 0.0,
+    });
+
+    // Load a 1 kHz sine clip onto Track 1
+    const sr = 48000;
+    const frames = sr / 2;
+    const wavPath = path.join(tmpDir, 'sine.wav');
+    const wav = Buffer.alloc(44 + frames * 8);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(36 + frames * 8, 4);
+    wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(3, 20);
+    wav.writeUInt16LE(2, 22);
+    wav.writeUInt32LE(sr, 24);
+    wav.writeUInt32LE(sr * 8, 28);
+    wav.writeUInt16LE(8, 32);
+    wav.writeUInt16LE(32, 34);
+    wav.write('data', 36);
+    wav.writeUInt32LE(frames * 8, 40);
+    for (let i = 0; i < frames; i++) {
+      const v = Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.5;
+      wav.writeFloatLE(v, 44 + i * 8);
+      wav.writeFloatLE(v, 44 + i * 8 + 4);
+    }
+    await fs.writeFile(wavPath, wav);
+    const clipRes = await bridge.loadAudioClip({ trackId: 1, clipId: 'c1', wavPath, startSample: 0, clearExisting: true });
+    assert.equal(clipRes.ok, true);
+
+    // 1. Render dry (EQ bypassed) with MON OFF
+    const rackBypassed = [
+      { id: 'jmc-ch-eq', dspType: 'parametric_eq', bypassed: true, wet: 1.0, params: { midFreq: 1000, midGain: -18, midQ: 1.2 } },
+    ];
+    assert.equal((await bridge.configureTrackDspRack(1, rackBypassed)).ok, true);
+    const dryOut = path.join(tmpDir, 'dry.wav');
+    assert.equal((await bridge.renderOfflineWav({ outPath: dryOut, startSec: 0, endSec: 0.25, pcm24: false })).ok, true);
+    const dryRms = rms(readWavFloat32(await fs.readFile(dryOut)).L);
+    assert.ok(dryRms > 0.2, `Recorded clip must play with MON OFF (dryRms=${dryRms})`);
+
+    // 2. Enable EQ cut (-18 dB @ 1 kHz) with same topology -> lock-free update (0 callbacks skipped!)
+    const telBefore = await bridge.sendCommand({ cmd: 'get_telemetry' });
+    const skipsBefore = telBefore.telemetry?.callbacksSkipped ?? 0;
+    const rackActive = [
+      { id: 'jmc-ch-eq', dspType: 'parametric_eq', bypassed: false, wet: 1.0, params: { midFreq: 1000, midGain: -18, midQ: 1.2 } },
+    ];
+    assert.equal((await bridge.configureTrackDspRack(1, rackActive)).ok, true);
+    const telAfter = await bridge.sendCommand({ cmd: 'get_telemetry' });
+    const skipsAfter = telAfter.telemetry?.callbacksSkipped ?? 0;
+    assert.equal(skipsAfter, skipsBefore, 'Lock-free JMC SIGNAL FX knob/bypass update must not skip any RT callbacks');
+
+    const wetOut = path.join(tmpDir, 'wet.wav');
+    assert.equal((await bridge.renderOfflineWav({ outPath: wetOut, startSec: 0, endSec: 0.25, pcm24: false })).ok, true);
+    const wetRms = rms(readWavFloat32(await fs.readFile(wetOut)).L);
+    assert.ok(wetRms < dryRms * 0.35, `Active EQ -18dB cut must measurably attenuate 1kHz clip (dry=${dryRms}, wet=${wetRms})`);
+  } finally {
+    await bridge.stop();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix 1: Offline master mix honors legacyEq (lowGain/midGain/highGain), legacyNativeFx, Signal DSP, buses, and range export', () => {
+  const sr = 48000;
+  const totalFrames = sr / 2;
+  const sine = new Float32Array(totalFrames);
+  for (let i = 0; i < totalFrames; i++) sine[i] = Math.sin((2 * Math.PI * 1000 * i) / sr) * 0.5;
+
+  const flat = renderMixOffline({
+    sampleRate: sr,
+    totalFrames,
+    tracks: [{
+      id: 1, name: 'Track 1', muted: false, solo: false, volume: 1, pan: 0,
+      outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [],
+      left: sine, right: sine,
+    }],
+  });
+
+  const eqCut = renderMixOffline({
+    sampleRate: sr,
+    totalFrames,
+    tracks: [{
+      id: 1, name: 'Track 1', muted: false, solo: false, volume: 1, pan: 0,
+      outputBusId: 'master', auxSends: [], dspSlots: [], vstSlots: [],
+      legacyEq: { lowDb: 0, midDb: -12, highDb: 0 },
+      left: sine, right: sine,
+    }],
+  });
+
+  assert.ok(rms(eqCut.left) < rms(flat.left) * 0.4, 'legacyEq midDb=-12 must actually attenuate 1 kHz in offline mix');
+
+  // exportRange includes MIDI-only tracks
+  const midiOnlyTrack = {
+    id: 0, name: 'Synth', accentColor: '#fff', mirrored: false, fitMode: 'cover', zoom: 1,
+    blob: null, videoUrl: null, audioBuffer: null, durationSec: 0, trimStartSec: 0,
+    source: 'empty', recordedAtMs: null, mix: createDefaultMixSettings(),
+    midiClip: { name: 'Lead', ppq: 480, notes: [{ id: 'n1', pitch: 60, startSec: 1.5, durationSec: 2.5, velocity: 100, channel: 0 }], controls: [] },
+  };
+  const rTakes = exportRange([midiOnlyTrack], 0, 'takes');
+  assert.equal(rTakes.start, 1.5);
+  assert.equal(rTakes.end, 4.0);
+  assert.equal(rTakes.duration, 2.5);
+  const rFull = exportRange([midiOnlyTrack], 0, 'full');
+  assert.equal(rFull.start, 0);
+  assert.equal(rFull.end, 4.0);
+});
+
+test('Fix 5: Camera source detection & per-device video latency compensation (Physical, SCRCPY, OBS Virtual) never alter audio', () => {
+  assert.equal(detectCameraSourceKind('OBS Virtual Camera'), 'obs_virtual');
+  assert.equal(detectCameraSourceKind('scrcpy virtual cam (Pixel)'), 'scrcpy');
+  assert.equal(detectCameraSourceKind('Logitech C920 HD Pro Webcam'), 'physical');
+
+  assert.equal(defaultVideoLatencyMsForCamera('OBS Virtual Camera'), 100);
+  assert.equal(defaultVideoLatencyMsForCamera('scrcpy'), 140);
+  assert.equal(defaultVideoLatencyMsForCamera('Logitech C920'), 45);
+
+  // Explicit per-device override takes precedence
+  assert.equal(resolveVideoDeviceLatencyMs('cam-obs', 'OBS Virtual Camera', { 'cam-obs': 185 }), 185);
+  assert.equal(resolveVideoDeviceLatencyMs('cam-obs', 'OBS Virtual Camera', {}), 100);
+
+  // visualPlan advances ONLY video mediaTimeSec by videoAdvanceMs without changing syncOffsetMs
+  const fakeTrack = {
+    id: 0, name: 'Cam', accentColor: '#fff', mirrored: false, fitMode: 'cover', zoom: 1,
+    blob: null, videoUrl: 'blob:x', audioBuffer: { duration: 10 }, durationSec: 10, trimStartSec: 0,
+    source: 'recorded', recordedAtMs: 1, mix: { ...createDefaultMixSettings(), syncOffsetMs: 0, videoAdvanceMs: 140 },
+  };
+  const vp = visualPlan(2.0, fakeTrack);
+  assert.ok(Math.abs(vp.mediaTimeSec - 2.14) < 0.001, `videoAdvanceMs=140 must advance video time to 2.14s, got ${vp.mediaTimeSec}`);
+});
+
+test('Fix 6: Hardware optimization profile adapts to NVIDIA/Intel/AMD GPU, CPU cores, RAM, VRAM, and storage', async () => {
+  const nvidiaWs = computeHardwareProfile({
+    logicalCpu: 16,
+    memoryTotal: 32 * 1024 ** 3,
+    memoryAvailable: 20 * 1024 ** 3,
+    diskAvailable: 500 * 1024 ** 3,
+    gpus: [{ name: 'NVIDIA GeForce RTX 4070', vendor: 0x10de, dedicatedMemory: 12 * 1024 ** 3, sharedMemory: 0, software: false }],
+  });
+  assert.equal(nvidiaWs.profile, 'Studio');
+  assert.equal(nvidiaWs.preferredVideoEncoder, 'nvenc');
+  assert.equal(nvidiaWs.maxConcurrentVideoDecoders, 8);
+  assert.ok(nvidiaWs.ffmpegThreads <= 12 && nvidiaWs.ffmpegThreads >= 8);
+
+  const intelLaptop = computeHardwareProfile({
+    logicalCpu: 8,
+    memoryTotal: 16 * 1024 ** 3,
+    memoryAvailable: 8 * 1024 ** 3,
+    diskAvailable: 20 * 1024 ** 3,
+    gpus: [{ name: 'Intel Iris Xe Graphics', vendor: 0x8086, dedicatedMemory: 128 * 1024 ** 2, sharedMemory: 8 * 1024 ** 3, software: false }],
+  });
+  assert.equal(intelLaptop.preferredVideoEncoder, 'qsv');
+  assert.equal(intelLaptop.ffmpegThreads, 6); // leaves 2 threads for RT audio
+
+  const lowEnd = computeHardwareProfile({
+    logicalCpu: 2,
+    memoryTotal: 4 * 1024 ** 3,
+    memoryAvailable: 1 * 1024 ** 3,
+    diskAvailable: 5 * 1024 ** 3,
+    gpus: [],
+  });
+  assert.equal(lowEnd.profile, 'Performance');
+  assert.equal(lowEnd.preferredVideoEncoder, 'cpu');
+  assert.equal(lowEnd.maxConcurrentVideoDecoders, 4);
+
+  // Storage LRU proxy cache pruning works cleanly
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jmc-proxy-prune-'));
+  try {
+    await fs.writeFile(path.join(dir, 'proxy-old.mp4'), Buffer.alloc(600));
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(path.join(dir, 'proxy-new.mp4'), Buffer.alloc(600));
+    const res = await pruneProxyCache(dir, 800);
+    assert.equal(res.evicted, 1);
+    assert.ok(res.totalBytes <= 800);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

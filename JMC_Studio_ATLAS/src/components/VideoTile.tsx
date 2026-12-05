@@ -201,13 +201,14 @@ function VideoTileInner({
           src={track.videoUrl ?? undefined}
           muted={Boolean(track.audioBuffer)}
           playsInline
+          disableRemotePlayback
           preload="auto"
           className={`absolute inset-0 w-full h-full transition-opacity duration-150 ${
             fitMode === 'contain' ? 'object-contain bg-black' : 'object-cover'
           } ${showLivePreview || !clipIsVisible ? 'opacity-0 pointer-events-none' : 'opacity-100'} ${
             !isEffectivelyAudible && !showLivePreview ? 'brightness-65 saturate-50' : ''
           }`}
-          style={{ transform: videoTransform, transitionDuration:track.clipRegions!==undefined?'0ms':undefined, ...(showLivePreview||!clipIsVisible?{}:tileVisualStyle) }}
+          style={{ transform: videoTransform === 'none' ? 'translateZ(0)' : `${videoTransform} translateZ(0)`, contain: 'layout paint style', willChange: 'transform', transitionDuration:track.clipRegions!==undefined?'0ms':undefined, ...(showLivePreview||!clipIsVisible?{}:tileVisualStyle) }}
         />
       )}
 

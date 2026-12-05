@@ -419,6 +419,17 @@ private:
     }
 
     static void onBufferSwitch(int32_t index, asio_abi::Bool) {
+        // Ensure ASIO callback thread runs at Windows MMCSS Pro Audio Critical priority (UMC1820 / low-latency monitoring)
+        thread_local bool mmcssBoosted = false;
+        if (!mmcssBoosted) {
+            DWORD taskIndex = 0;
+            HANDLE hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+            if (hTask) {
+                AvSetMmThreadPriority(hTask, AVRT_PRIORITY_CRITICAL);
+            }
+            mmcssBoosted = true;
+        }
+
         AsioPhysicalDriver* self = g_activeAsio;
         if (!self || !self->running_.load(std::memory_order_acquire)) return;
         const size_t frames = static_cast<size_t>(self->bufSize_);
@@ -431,24 +442,41 @@ private:
                              self->inPlanar_[static_cast<size_t>(c)].data(),
                              self->xruns_);
         }
-        for (int32_t o = 0; o < self->nOut_; ++o) {
-            std::memset(self->outPlanar_[static_cast<size_t>(o)].data(), 0, frames * sizeof(float));
-        }
 
         // Route engine stereo master to configured physical output pair (outPairL, outPairR)
         const int32_t pL = (self->cfg_.outPairL >= 0 && self->cfg_.outPairL < self->nOut_) ? self->cfg_.outPairL : 0;
         const int32_t pR = (self->cfg_.outPairR >= 0 && self->cfg_.outPairR < self->nOut_) ? self->cfg_.outPairR : std::min(1, self->nOut_ - 1);
+        std::memset(self->outPlanar_[static_cast<size_t>(pL)].data(), 0, frames * sizeof(float));
+        if (pR != pL) std::memset(self->outPlanar_[static_cast<size_t>(pR)].data(), 0, frames * sizeof(float));
         float* stereoOut[2] = {self->outPlanar_[static_cast<size_t>(pL)].data(), self->outPlanar_[static_cast<size_t>(pR)].data()};
 
         if (self->cb_) {
             self->cb_(self->inPtrs_.data(), self->nIn_, stereoOut, 2, self->bufSize_, self->clockEpoch_.load(std::memory_order_relaxed));
         }
 
+        auto sampleByteWidth = [](int32_t type) -> size_t {
+            switch (type) {
+                case asio_abi::kInt16LSB: return 2;
+                case asio_abi::kInt24LSB: return 3;
+                case asio_abi::kInt32LSB:
+                case asio_abi::kFloat32LSB: return 4;
+                case asio_abi::kFloat64LSB: return 8;
+                default: return 4;
+            }
+        };
+
         for (int32_t o = 0; o < self->nOut_; ++o) {
-            writePlanarToAsio(self->infos_[static_cast<size_t>(self->nIn_ + o)].buffers[bufIdx],
-                              self->outTypes_[static_cast<size_t>(o)],
-                              frames,
-                              self->outPlanar_[static_cast<size_t>(o)].data());
+            void* dstBuf = self->infos_[static_cast<size_t>(self->nIn_ + o)].buffers[bufIdx];
+            if (!dstBuf) continue;
+            if (o == pL || o == pR) {
+                writePlanarToAsio(dstBuf,
+                                  self->outTypes_[static_cast<size_t>(o)],
+                                  frames,
+                                  self->outPlanar_[static_cast<size_t>(o)].data());
+            } else {
+                // Fast zero-fill for inactive hardware outputs (saves ~14ch float->int32 conversions per callback on UMC1820)
+                std::memset(dstBuf, 0, frames * sampleByteWidth(self->outTypes_[static_cast<size_t>(o)]));
+            }
         }
         if (self->drv_) self->drv_->outputReady();
     }

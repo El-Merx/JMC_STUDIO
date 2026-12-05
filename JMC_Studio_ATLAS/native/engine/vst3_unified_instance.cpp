@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -29,6 +30,26 @@ using namespace Steinberg::Vst;
 
 static std::once_flag g_hostAppOnce;
 static IPtr<HostApplication> g_hostApp;
+static std::mutex g_moduleCacheMtx;
+static std::unordered_map<std::string, std::weak_ptr<VST3::Hosting::Module>> g_moduleCache;
+
+static VST3::Hosting::Module::Ptr acquireCachedModule(const std::string& loadPath, std::string& modErr) {
+    {
+        std::lock_guard<std::mutex> lk(g_moduleCacheMtx);
+        auto it = g_moduleCache.find(loadPath);
+        if (it != g_moduleCache.end()) {
+            if (auto existing = it->second.lock()) {
+                return existing;
+            }
+        }
+    }
+    auto created = VST3::Hosting::Module::create(loadPath, modErr);
+    if (created) {
+        std::lock_guard<std::mutex> lk(g_moduleCacheMtx);
+        g_moduleCache[loadPath] = created;
+    }
+    return created;
+}
 
 void ensureVst3HostApplicationInitialized() {
     std::call_once(g_hostAppOnce, []() {
@@ -286,7 +307,7 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
     }
 #endif
     std::string modErr;
-    module_ = VST3::Hosting::Module::create(loadPath, modErr);
+    module_ = acquireCachedModule(loadPath, modErr);
     if (!module_) {
         errOut = "VST3::Hosting::Module::create fallo: " + modErr;
         return false;
@@ -349,10 +370,16 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
         }
     }
 
-    // 5. Explicit bus activation: kEvent (MIDI input) + kAudio (input + ALL multi-out buses)
+    // 5. Explicit bus activation: kEvent (MIDI input) + kAudio (main input + output buses).
+    //    Multi-out buses are activated for VSTi instruments; pure audio FX (e.g. Ozone, MANTRA)
+    //    only activate main output bus 0 so they don't burn CPU on unused aux outputs.
     const int32 numAudioIn = component_->getBusCount(kAudio, kInput);
     const int32 numAudioOut = component_->getBusCount(kAudio, kOutput);
     const int32 numEventIn = component_->getBusCount(kEvent, kInput);
+    const std::string subCats = chosen.subCategoriesString();
+    const bool detectedInstrument =
+        (subCats.find("Instrument") != std::string::npos) ||
+        (numEventIn > 0 && numAudioIn == 0);
 
     int32 inChannels = 0;
     int32 outChannels = 0;
@@ -364,7 +391,9 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
         component_->activateBus(kAudio, kInput, i, enable);
         if (enable) inChannels = std::max<int32>(bi.channelCount, 2);
     }
-    const int32 activeOutBuses = std::min<int32>(numAudioOut, 16);
+    const int32 activeOutBuses = detectedInstrument
+        ? std::min<int32>(numAudioOut, 16)
+        : std::min<int32>(numAudioOut, 1);
     for (int32 i = 0; i < numAudioOut; ++i) {
         BusInfo bi{};
         component_->getBusInfo(kAudio, kOutput, i, bi);
@@ -453,8 +482,14 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
     processData_.outputEvents = &outputEvents_;
     processData_.processContext = &processContext_;
 
-    // 8. Cache IMidiMapping table on UI thread so RT thread maps CC/PitchBend lock-free
-    cacheMidiMappingsOnUiThread();
+    // 8. Cache IMidiMapping table on UI thread ONLY for plugins that accept MIDI events
+    //    (avoids 2,080 synchronous COM calls on pure audio FX like Ozone).
+    if (numEventIn > 0 || detectedInstrument) {
+        cacheMidiMappingsOnUiThread();
+    } else {
+        for (auto& ch : midiMapping_) ch.fill(kNoParamId);
+        hasMidiMapping_ = false;
+    }
 
     // 9. Populate metadata & latency
     meta_.path = modulePath;
@@ -462,9 +497,8 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
     meta_.vendor = chosen.vendor().empty() ? factory.info().vendor() : chosen.vendor();
     meta_.version = chosen.version();
     meta_.cidHex = chosen.ID().toString();
-    meta_.subCategories = chosen.subCategoriesString();
-    meta_.isInstrument = (meta_.subCategories.find("Instrument") != std::string::npos) ||
-                         (numEventIn > 0 && numAudioIn == 0);
+    meta_.subCategories = subCats;
+    meta_.isInstrument = detectedInstrument;
     meta_.latencySamples = static_cast<int32_t>(processor_->getLatencySamples());
     meta_.tailSamples = processor_->getTailSamples();
     meta_.audioInputChannels = inChannels;
@@ -472,6 +506,7 @@ bool Vst3UnifiedInstance::loadOnUiThread(const std::string& modulePath,
     meta_.audioOutputBusCount = std::max<int32_t>(1, activeOutBuses);
     meta_.hasEventInput = numEventIn > 0;
     latencySamples_.store(meta_.latencySamples, std::memory_order_release);
+    consecutiveSilentOutSamples_ = 0;
 
     uiToRtParams_.clear();
     uiToRtEvents_.clear();
@@ -917,29 +952,41 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     processData_.numSamples = n;
 
     // 1. Copy input audio into preallocated HostProcessData input buffers (zero alloc)
+    //    and compute exact VST3 silenceFlags so heavy FX (Ozone, MANTRA) can skip idle work.
+    bool inputSilent = true;
     if (processData_.numInputs > 0 && processData_.inputs) {
         auto& bus = processData_.inputs[0];
+        uint64 silentMask = 0;
         if (bus.numChannels >= 1 && bus.channelBuffers32 && bus.channelBuffers32[0]) {
-            if (inL) std::memcpy(bus.channelBuffers32[0], inL, sizeof(float) * static_cast<size_t>(n));
-            else std::memset(bus.channelBuffers32[0], 0, sizeof(float) * static_cast<size_t>(n));
-        }
-        if (bus.numChannels >= 2 && bus.channelBuffers32 && bus.channelBuffers32[1]) {
-            if (inR) std::memcpy(bus.channelBuffers32[1], inR, sizeof(float) * static_cast<size_t>(n));
-            else if (inL) std::memcpy(bus.channelBuffers32[1], inL, sizeof(float) * static_cast<size_t>(n));
-            else std::memset(bus.channelBuffers32[1], 0, sizeof(float) * static_cast<size_t>(n));
-        }
-    }
-
-    // Clear ALL preallocated output buses before process() (multi-out safe)
-    if (processData_.numOutputs > 0 && processData_.outputs) {
-        for (int32 b = 0; b < processData_.numOutputs; ++b) {
-            auto& bus = processData_.outputs[b];
-            for (int32 ch = 0; ch < bus.numChannels; ++ch) {
-                if (bus.channelBuffers32 && bus.channelBuffers32[ch]) {
-                    std::memset(bus.channelBuffers32[ch], 0, sizeof(float) * static_cast<size_t>(n));
+            if (inL) {
+                std::memcpy(bus.channelBuffers32[0], inL, sizeof(float) * static_cast<size_t>(n));
+                bool chSilent = true;
+                for (int32_t i = 0; i < n; ++i) {
+                    if (std::fabs(inL[i]) > 1e-7f) { chSilent = false; break; }
                 }
+                if (chSilent) silentMask |= 1ULL;
+                else inputSilent = false;
+            } else {
+                std::memset(bus.channelBuffers32[0], 0, sizeof(float) * static_cast<size_t>(n));
+                silentMask |= 1ULL;
             }
         }
+        if (bus.numChannels >= 2 && bus.channelBuffers32 && bus.channelBuffers32[1]) {
+            const float* srcR = inR ? inR : inL;
+            if (srcR) {
+                std::memcpy(bus.channelBuffers32[1], srcR, sizeof(float) * static_cast<size_t>(n));
+                bool chSilent = true;
+                for (int32_t i = 0; i < n; ++i) {
+                    if (std::fabs(srcR[i]) > 1e-7f) { chSilent = false; break; }
+                }
+                if (chSilent) silentMask |= 2ULL;
+                else inputSilent = false;
+            } else {
+                std::memset(bus.channelBuffers32[1], 0, sizeof(float) * static_cast<size_t>(n));
+                silentMask |= 2ULL;
+            }
+        }
+        bus.silenceFlags = silentMask;
     }
 
     // 2. Drain lock-free UI->RT parameter changes and MIDI events
@@ -948,8 +995,10 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     inputEvents_.clear();
     outputEvents_.clear();
 
+    bool hadParamOrEvent = false;
     RtParamChange pc{};
     while (uiToRtParams_.pop(pc)) {
+        hadParamOrEvent = true;
         int32 qIdx = 0;
         IParamValueQueue* q = inputParamChanges_.addParameterData(pc.id, qIdx);
         if (q) {
@@ -961,6 +1010,7 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     uint64_t drainedEvents = 0;
     RtMidiEvent me{};
     while (uiToRtEvents_.pop(me)) {
+        hadParamOrEvent = true;
         ++drainedEvents;
         const int32 off = std::max<int32>(0, std::min<int32>(n - 1, me.sampleOffset));
         const int16 ch = static_cast<int16>(me.channel & 0x0F);
@@ -1010,6 +1060,36 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     }
     if (drainedEvents > 0) {
         rtEventsProcessed_.fetch_add(drainedEvents, std::memory_order_relaxed);
+    }
+
+    // Safe idle-tail bypass for pure audio FX (never for instruments, MIDI-capable FX, or kInfiniteTail)
+    if (!inputSilent || hadParamOrEvent) {
+        consecutiveSilentOutSamples_ = 0;
+    } else if (!offlineMode_ && !meta_.isInstrument && !meta_.hasEventInput &&
+               meta_.tailSamples != kInfiniteTail && !editorOpen_.load(std::memory_order_relaxed)) {
+        const uint64_t tailHold = std::max<uint64_t>(
+            static_cast<uint64_t>(meta_.tailSamples) + static_cast<uint64_t>(std::max<int32_t>(0, latencySamples_.load(std::memory_order_relaxed))),
+            static_cast<uint64_t>(sampleRate_ * 2.0));
+        if (consecutiveSilentOutSamples_ > tailHold) {
+            std::memset(outL, 0, sizeof(float) * static_cast<size_t>(numSamples));
+            std::memset(outR, 0, sizeof(float) * static_cast<size_t>(numSamples));
+            rtBlocksProcessed_.fetch_add(1, std::memory_order_relaxed);
+            rtInProgress_.store(false, std::memory_order_release);
+            return;
+        }
+    }
+
+    // Clear active preallocated output buses before process() (multi-out safe)
+    if (processData_.numOutputs > 0 && processData_.outputs) {
+        for (int32 b = 0; b < processData_.numOutputs; ++b) {
+            auto& bus = processData_.outputs[b];
+            bus.silenceFlags = 0;
+            for (int32 ch = 0; ch < bus.numChannels; ++ch) {
+                if (bus.channelBuffers32 && bus.channelBuffers32[ch]) {
+                    std::memset(bus.channelBuffers32[ch], 0, sizeof(float) * static_cast<size_t>(n));
+                }
+            }
+        }
     }
 
     // 3. Populate full ProcessContext (kPlaying is strictly honest!)
@@ -1067,6 +1147,9 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     }
     if (produced) {
         rtAudioProduced_.store(true, std::memory_order_relaxed);
+        consecutiveSilentOutSamples_ = 0;
+    } else if (inputSilent) {
+        consecutiveSilentOutSamples_ += static_cast<uint64_t>(n);
     }
     if (n < numSamples) {
         std::memset(outL + n, 0, sizeof(float) * static_cast<size_t>(numSamples - n));

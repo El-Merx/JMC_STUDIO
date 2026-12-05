@@ -10,7 +10,13 @@ import { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
 import { ensureVstSlotInstance } from '../audio/vstGraphBridge';
-import { SIGNAL_DSP_CATALOG, createDefaultDspSlot } from '../audio/signalDspRack';
+import {
+  DEFAULT_CHANNEL_SIGNAL_FX_SPECS,
+  SIGNAL_DSP_CATALOG,
+  createDefaultDspSlot,
+  ensureDefaultChannelSignalFx,
+} from '../audio/signalDspRack';
+import { RotaryControl } from './RotaryControl';
 import {
   createVst3Instance,
   deleteVst3Instance,
@@ -1474,6 +1480,96 @@ export function MixerPanel(props: MixerPanelProps) {
 
       {!rackOnly && <div className="jmc-console-view flex items-stretch">
         <div className="flex-1 min-w-0 flex flex-col">
+          {!isMasterTarget && channel && (
+            <div
+              className="jmc-channel-signal-fx-bar flex items-center gap-2 px-2.5 py-1.5 bg-[#0D1119] border-b border-[#252C3D] overflow-x-auto shrink-0"
+              data-testid="channel-signal-fx-knobs"
+              aria-label={`JMC SIGNAL FX de ${channel.name}`}
+            >
+              <div className="flex flex-col shrink-0 pr-2 border-r border-white/10">
+                <span className="font-mono text-[10px] font-bold tracking-wider text-[#52D9C7]">JMC SIGNAL FX</span>
+                <span className="text-[10px] text-[#9BA6B8] truncate max-w-[110px]" title={channel.name}>{channel.name}</span>
+              </div>
+              {(() => {
+                const ensured = ensureDefaultChannelSignalFx(channel.mix.dspChain);
+                const commitChannelDsp = (nextDsp: typeof ensured) => {
+                  const baseInserts = resolveOrderedInserts(channel.mix);
+                  const nonDefaultVst = baseInserts.filter((it) => it.kind === 'vst3');
+                  const mergedInserts: ChannelInsertItem[] = [
+                    ...nextDsp.map((dsp) => ({ id: dsp.id, kind: 'dsp' as const, dsp })),
+                    ...nonDefaultVst,
+                  ];
+                  const split = splitInsertsToLegacy(mergedInserts);
+                  props.onUpdateTrackMix(channel.id, {
+                    inserts: split.inserts,
+                    dspChain: split.dspChain,
+                    vstInserts: split.vstInserts,
+                  });
+                };
+                return DEFAULT_CHANNEL_SIGNAL_FX_SPECS.map((spec) => {
+                  const slot = ensured.find((s) => s.id === spec.id || s.type === spec.type) ?? ensured[0];
+                  const rawVal = spec.knobTarget === 'dryWet'
+                    ? (slot.dryWet ?? spec.resetValue)
+                    : Number(slot.params?.[spec.knobTarget] ?? spec.resetValue);
+                  const val = Number.isFinite(rawVal) ? rawVal : spec.resetValue;
+                  const display = `${val.toFixed(spec.step < 1 ? 1 : 0)}${spec.unit}`;
+                  return (
+                    <div
+                      key={spec.id}
+                      data-testid={`signal-fx-knob-${spec.type}`}
+                      className={`flex flex-col items-center gap-0.5 px-1.5 py-1 rounded border transition-colors shrink-0 ${
+                        slot.enabled
+                          ? 'bg-[#151D2B] border-[#52D9C7]/50'
+                          : 'bg-[#0B0E15] border-white/10 opacity-80'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        disabled={props.locked}
+                        aria-pressed={slot.enabled}
+                        data-testid={`signal-fx-toggle-${spec.type}`}
+                        title={`${spec.label} (${slot.enabled ? 'Activo' : 'Desactivado'})`}
+                        onClick={() => {
+                          const next = ensured.map((s) =>
+                            s.id === slot.id ? { ...s, enabled: !s.enabled } : s
+                          );
+                          commitChannelDsp(next);
+                        }}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold tracking-wider border ${
+                          slot.enabled
+                            ? 'bg-[#52D9C7] text-[#081014] border-[#52D9C7]'
+                            : 'bg-[#141925] text-[#8E9BB0] border-[#2A3346] hover:text-white'
+                        }`}
+                      >
+                        {spec.shortLabel} {slot.enabled ? 'ON' : 'OFF'}
+                      </button>
+                      <RotaryControl
+                        label={spec.label}
+                        value={val}
+                        min={spec.min}
+                        max={spec.max}
+                        step={spec.step}
+                        reset={spec.resetValue}
+                        display={display}
+                        accent={slot.enabled ? spec.accent : '#64748B'}
+                        onChange={(nextVal) => {
+                          if (props.locked) return;
+                          const next = ensured.map((s) => {
+                            if (s.id !== slot.id) return s;
+                            if (spec.knobTarget === 'dryWet') {
+                              return { ...s, dryWet: nextVal };
+                            }
+                            return { ...s, params: { ...s.params, [spec.knobTarget]: nextVal } };
+                          });
+                          commitChannelDsp(next);
+                        }}
+                      />
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          )}
           <SignalConsoleStrips
             {...props}
             density={density}
@@ -1516,24 +1612,35 @@ export function MixerPanel(props: MixerPanelProps) {
                 {activeInsert && activeInsert.kind === 'dsp' && (
                   <section aria-label="Parámetros del inserto JMC DSP">
                     <h3>JMC DSP · {SIGNAL_DSP_CATALOG[activeInsert.dsp.type]?.label || activeInsert.dsp.type}</h3>
-                    {Object.entries(activeInsert.dsp.params).map(([pk, pv]) => (
-                      <label key={pk}>
-                        <span>
-                          {pk}
-                          <output>{Number(pv).toFixed(2)}</output>
-                        </span>
-                        <input
-                          type="range"
-                          aria-label={`${pk} · ${activeInsert.dsp.type}`}
-                          min={pk.toLowerCase().includes('freq') ? 20 : pk.toLowerCase().includes('gain') || pk.toLowerCase().includes('thresh') ? -36 : 0}
-                          max={pk.toLowerCase().includes('freq') ? 20000 : pk.toLowerCase().includes('gain') ? 24 : pk.toLowerCase().includes('ratio') ? 20 : 100}
-                          step={pk.toLowerCase().includes('freq') ? 10 : 0.5}
-                          value={Number(pv)}
-                          disabled={props.locked}
-                          onChange={(e) => updateDspParam(activeInsert.id, pk, Number(e.target.value))}
-                        />
-                      </label>
-                    ))}
+                    {(() => {
+                      const catalogMeta = SIGNAL_DSP_CATALOG[activeInsert.dsp.type];
+                      const specs = catalogMeta?.params ?? [];
+                      const keys = specs.length > 0
+                        ? specs.map((p) => p.key)
+                        : Object.keys(activeInsert.dsp.params);
+                      return keys.map((pk) => {
+                        const pSpec = specs.find((p) => p.key === pk);
+                        const pv = Number(activeInsert.dsp.params[pk] ?? pSpec?.defaultValue ?? 0);
+                        return (
+                          <label key={pk}>
+                            <span>
+                              {pSpec?.label ?? pk}
+                              <output>{Number(pv).toFixed(pSpec && pSpec.step < 1 ? 2 : 1)}{pSpec?.unit ? ` ${pSpec.unit}` : ''}</output>
+                            </span>
+                            <input
+                              type="range"
+                              aria-label={`${pSpec?.label ?? pk} · ${activeInsert.dsp.type}`}
+                              min={pSpec?.min ?? (pk.toLowerCase().includes('freq') ? 20 : -36)}
+                              max={pSpec?.max ?? (pk.toLowerCase().includes('freq') ? 20000 : 100)}
+                              step={pSpec?.step ?? (pk.toLowerCase().includes('freq') ? 10 : 0.5)}
+                              value={Number(pv)}
+                              disabled={props.locked}
+                              onChange={(e) => updateDspParam(activeInsert.id, pk, Number(e.target.value))}
+                            />
+                          </label>
+                        );
+                      });
+                    })()}
                   </section>
                 )}
 

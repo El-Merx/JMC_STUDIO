@@ -34,6 +34,26 @@ export interface OfflineTrackSource extends TrackRouteInput {
   readBlock?: (startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void;
   /** Optional legacy 3-band EQ preserved when rendering through SIGNAL graph. */
   legacyEq?: { lowDb: number; midDb: number; highDb: number };
+  /** Optional legacy nativeFx / channel-strip settings (HPF, Comp, Gate, Reverb send). */
+  legacyNativeFx?: {
+    hpfHz?: number;
+    lowHz?: number;
+    midHz?: number;
+    midQ?: number;
+    highHz?: number;
+    compEnabled?: boolean;
+    thresholdDb?: number;
+    ratio?: number;
+    attackMs?: number;
+    releaseMs?: number;
+    makeupDb?: number;
+    gateEnabled?: boolean;
+    gateThresholdDb?: number;
+    gateFloorDb?: number;
+    gateAttackMs?: number;
+    gateReleaseMs?: number;
+    reverbSend?: number;
+  };
   /** Optional automation lanes (volume/pan) evaluated per block. */
   automationLanes?: readonly AutomationLane[];
   /** Optional MIDI clip & VSTi slot for virtual instrument synthesis. */
@@ -119,6 +139,30 @@ function readTrackSource(
 
 function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
   const slots: SignalDspSlot[] = [];
+  const nf = t.legacyNativeFx;
+  if (nf?.hpfHz && nf.hpfHz > 15) {
+    slots.push({
+      id: `__legacy_hpf_${t.id}`,
+      type: 'hpf',
+      enabled: true,
+      dryWet: 100,
+      params: { freq: nf.hpfHz, q: 0.707 },
+    });
+  }
+  if (nf?.gateEnabled) {
+    slots.push({
+      id: `__legacy_gate_${t.id}`,
+      type: 'noise_gate',
+      enabled: true,
+      dryWet: 100,
+      params: {
+        threshold: nf.gateThresholdDb ?? -44,
+        rangeDb: nf.gateFloorDb ?? -30,
+        attackMs: nf.gateAttackMs ?? 8,
+        releaseMs: nf.gateReleaseMs ?? 110,
+      },
+    });
+  }
   if (t.legacyEq && (t.legacyEq.lowDb !== 0 || t.legacyEq.midDb !== 0 || t.legacyEq.highDb !== 0)) {
     slots.push({
       id: `__legacy_eq_${t.id}`,
@@ -126,16 +170,44 @@ function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
       enabled: true,
       dryWet: 100,
       params: {
-        lowGainDb: t.legacyEq.lowDb,
-        midGainDb: t.legacyEq.midDb,
-        highGainDb: t.legacyEq.highDb,
-        lowFreq: 160,
-        midFreq: 1000,
-        highFreq: 4200,
+        lowGain: t.legacyEq.lowDb,
+        midGain: t.legacyEq.midDb,
+        highGain: t.legacyEq.highDb,
+        lowFreq: nf?.lowHz ?? 120,
+        midFreq: nf?.midHz ?? 1000,
+        midQ: nf?.midQ ?? 1.0,
+        highFreq: nf?.highHz ?? 6000,
+      },
+    });
+  }
+  if (nf?.compEnabled) {
+    slots.push({
+      id: `__legacy_comp_${t.id}`,
+      type: 'compressor',
+      enabled: true,
+      dryWet: 100,
+      params: {
+        threshold: nf.thresholdDb ?? -20,
+        ratio: nf.ratio ?? 4,
+        attackMs: nf.attackMs ?? 5,
+        releaseMs: nf.releaseMs ?? 140,
+        makeupDb: nf.makeupDb ?? 0,
       },
     });
   }
   for (const s of t.dspSlots) slots.push(s);
+  if (nf?.reverbSend && nf.reverbSend > 0) {
+    const hasExplicitReverb = t.dspSlots.some((s) => s.type === 'reverb' && s.enabled);
+    if (!hasExplicitReverb) {
+      slots.push({
+        id: `__legacy_rev_${t.id}`,
+        type: 'reverb',
+        enabled: true,
+        dryWet: Math.max(0, Math.min(100, nf.reverbSend * 0.45)),
+        params: { roomSize: 0.62, damping: 0.45, preDelayMs: 12 },
+      });
+    }
+  }
   return slots;
 }
 

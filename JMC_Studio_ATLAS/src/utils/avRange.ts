@@ -4,11 +4,16 @@ import {clipRegions,regionStart,regionEnd,hasMovedClips,clipSourceTime} from './
 export type ExportScope='takes'|'full';
 export function exportRange(tracks:TrackState[],duration:number,scope:ExportScope='takes'){
  const full=Math.max(0,Number.isFinite(duration)?duration:0);
- const spans=tracks.filter(t=>t.videoUrl&&!t.audioOnly).flatMap(t=>clipRegions(t.durationSec,t.clipRegions).map(r=>{const offset=(t.startSec??0)+(t.mix.syncOffsetMs??0)/1000;return [Math.max(0,offset+regionStart(r)),Math.max(0,offset+regionEnd(r))] as const;})).filter(([a,b])=>b>a);
- const end=Math.max(full,...spans.map(x=>x[1]));
- if(scope==='full'||!tracks.some(t=>t.videoUrl&&!t.audioOnly))return {start:0,end,duration:end};
- if(!spans.length)return {start:0,end:0,duration:0};
- const start=Math.min(...spans.map(x=>x[0])),last=Math.max(...spans.map(x=>x[1]));return {start,end:last,duration:last-start};
+ const videoSpans=tracks.filter(t=>t.videoUrl&&!t.audioOnly).flatMap(t=>clipRegions(t.durationSec,t.clipRegions).map(r=>{const offset=(t.startSec??0)+(t.mix.syncOffsetMs??0)/1000;return [Math.max(0,offset+regionStart(r)),Math.max(0,offset+regionEnd(r))] as const;})).filter(([a,b])=>b>a);
+ const audioSpans=tracks.filter(t=>t.audioOnly&&(t.audioBuffer||t.blob||t.videoUrl)).flatMap(t=>{const dur=t.durationSec||(t.audioBuffer?.duration??0);return clipRegions(dur,t.clipRegions).map(r=>{const offset=(t.startSec??0)+(t.mix.syncOffsetMs??0)/1000;return [Math.max(0,offset+regionStart(r)),Math.max(0,offset+regionEnd(r))] as const;});}).filter(([a,b])=>b>a);
+ const midiSpans=tracks.flatMap(t=>{const notes=t.midiClip?.notes;if(!notes?.length)return [];let minS=Infinity,maxE=0;for(const n of notes){const s=Math.max(0,n.startSec);const e=s+Math.max(0.01,n.durationSec);if(s<minS)minS=s;if(e>maxE)maxE=e;}return maxE>minS?[[minS,maxE] as const]:[];});
+ const allSpans=[...videoSpans,...audioSpans,...midiSpans];
+ const end=Math.max(full,...allSpans.map(x=>x[1]));
+ if(scope==='full')return {start:0,end,duration:end};
+ const hasVisual=tracks.some(t=>t.videoUrl&&!t.audioOnly);
+ const primarySpans=hasVisual?videoSpans:allSpans;
+ if(!primarySpans.length)return hasVisual?{start:0,end:0,duration:0}:{start:0,end,duration:end};
+ const start=Math.min(...primarySpans.map(x=>x[0])),last=Math.max(...primarySpans.map(x=>x[1]));return {start,end:last,duration:last-start};
 }
 // Positive adjustment advances video only, without moving the PCM, beat map or clip positions.
 export function visualPlan(time:number,t:TrackState){

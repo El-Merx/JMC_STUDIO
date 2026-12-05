@@ -13,13 +13,55 @@ export function validateReport(r,platform=process.platform){
  if(r.memoryTotal!==null&&r.memoryAvailable!==null&&r.memoryAvailable>r.memoryTotal)throw Error('Memoria nativa incoherente.');
  return r;
 }
+export function computeHardwareProfile({ logicalCpu = 4, memoryTotal = 0, memoryAvailable = 0, diskAvailable = null, gpus = null } = {}) {
+ const cores = Math.max(1, Number(logicalCpu) || 1);
+ const ramGb = memoryTotal > 0 ? memoryTotal / (1024 ** 3) : 0;
+ const freeRamGb = memoryAvailable > 0 ? memoryAvailable / (1024 ** 3) : 0;
+ const diskGb = typeof diskAvailable === 'number' && diskAvailable >= 0 ? diskAvailable / (1024 ** 3) : null;
+ const hwGpus = Array.isArray(gpus) ? gpus.filter(g => g && !g.software) : [];
+ const nvidia = hwGpus.find(g => g.vendor === 0x10de || /nvidia|geforce|rtx|gtx|quadro/i.test(g.name || ''));
+ const intel = hwGpus.find(g => g.vendor === 0x8086 || /intel|uhd|iris|arc/i.test(g.name || ''));
+ const amd = hwGpus.find(g => g.vendor === 0x1002 || /amd|radeon/i.test(g.name || ''));
+ const primaryGpu = nvidia || amd || intel || hwGpus[0] || null;
+ const vramMb = primaryGpu ? Math.round((primaryGpu.dedicatedMemory || 0) / (1024 ** 2)) : 0;
+ const preferredVideoEncoder = nvidia ? 'nvenc' : intel ? 'qsv' : amd ? 'amf' : 'cpu';
+ // Always reserve at least 2 logical threads for realtime audio/ASIO when >= 6 threads exist
+ const ffmpegThreads = cores >= 6 ? Math.min(12, cores - 2) : Math.max(2, cores - 1);
+ const maxConcurrentVideoDecoders = (cores >= 8 && ramGb >= 14 && (vramMb >= 2048 || Boolean(nvidia || intel))) ? 8
+  : (cores >= 4 && ramGb >= 7) ? 6 : 4;
+ const proxyCacheLimitMb = diskGb === null ? 1024
+  : Math.max(256, Math.min(4096, Math.round(diskGb * 1024 * 0.08)));
+ const profile = (freeRamGb > 0 && freeRamGb < 2) || cores < 4 ? 'Performance'
+  : (cores >= 8 && ramGb >= 15 && (vramMb >= 3072 || Boolean(nvidia))) ? 'Studio' : 'Balanced';
+ return {
+  profile,
+  logicalCpu: cores,
+  ramTotalGb: Number(ramGb.toFixed(1)),
+  ramAvailableGb: Number(freeRamGb.toFixed(1)),
+  diskAvailableGb: diskGb !== null ? Number(diskGb.toFixed(1)) : null,
+  gpuName: primaryGpu?.name || null,
+  gpuVendor: nvidia ? 'nvidia' : intel ? 'intel' : amd ? 'amd' : primaryGpu ? 'other' : 'none',
+  vramMb,
+  preferredVideoEncoder,
+  ffmpegThreads,
+  maxConcurrentVideoDecoders,
+  proxyCacheLimitMb,
+ };
+}
+
 export async function systemReport(){
  let native=null,nativeError=null;
  if(!['win32','linux'].includes(process.platform)||process.arch!=='x64')nativeError='Binario nativo no distribuido para esta plataforma.';
  else try{const {stdout}=await exec(executable,['diagnose'],{cwd:root,windowsHide:true,timeout:5000,maxBuffer:65536,env:{...process.env,JMC_DESKTOP_TOKEN:''}});native=validateReport(JSON.parse(stdout));}catch{nativeError='El diagnóstico nativo no respondió o es incompatible. El motor anterior sigue disponible.';}
  const cpus=os.cpus();const total=native?.memoryTotal??os.totalmem(),free=native?.memoryAvailable??os.freemem();
- const profile=free<2*1024**3||cpus.length<4?'Performance':'Balanced';
- return {schema:1,capturedAt:new Date().toISOString(),native,nativeError,system:{platform:process.platform,arch:process.arch,cpuModel:cpus[0]?.model??null,logicalCpu:cpus.length||null,memoryTotal:total,memoryAvailable:free,serverRss:process.memoryUsage().rss},recommendation:{profile,reason:profile==='Performance'?'Pocos hilos o menos de 2 GiB libres: reducir trabajo visual.':'Configuración equilibrada como punto de partida; medir una sesión real antes de aumentar calidad.'},engines:{audio:'Motor Web Audio existente; streaming nativo no integrado',video:'Render FFmpeg existente; captura y composición actual conservadas',plugins:'Inventario existente; host VST3 no integrado',smart:'Motor Python existente; aceleración IA no comprobada'}};
+ const hw=computeHardwareProfile({logicalCpu:native?.logicalCpu??cpus.length,memoryTotal:total,memoryAvailable:free,diskAvailable:native?.diskAvailable??null,gpus:native?.gpus??null});
+ const profile=hw.profile==='Performance'?'Performance':'Balanced';
+ const reason=hw.profile==='Performance'
+  ?'Pocos hilos o menos de 2 GiB libres: priorizar estabilidad de audio y reducir carga visual.'
+  :hw.profile==='Studio'
+  ?`Hardware de alto rendimiento (${hw.logicalCpu} hilos, ${hw.ramTotalGb} GiB RAM${hw.gpuName?`, ${hw.gpuName}`:''}): aceleración ${hw.preferredVideoEncoder.toUpperCase()} y hasta ${hw.maxConcurrentVideoDecoders} videos simultáneos.`
+  :`Configuración equilibrada (${hw.logicalCpu} hilos, codificador ${hw.preferredVideoEncoder.toUpperCase()}, ${hw.ffmpegThreads} hilos FFmpeg reservando margen al audio).`;
+ return {schema:1,capturedAt:new Date().toISOString(),native,nativeError,system:{platform:process.platform,arch:process.arch,cpuModel:cpus[0]?.model??null,logicalCpu:cpus.length||null,memoryTotal:total,memoryAvailable:free,serverRss:process.memoryUsage().rss},hardwareProfile:hw,recommendation:{profile,reason},engines:{audio:'Motor C++17 unificado (ASIO/WASAPI + JMC SIGNAL FX) con respaldo WebAudio',video:`Render FFmpeg nativo (${hw.preferredVideoEncoder.toUpperCase()} / ${hw.ffmpegThreads} hilos) + proxies adaptativos`,plugins:'Host VST3 SDK 3.8 unificado instancia única con optimización silenceFlags',smart:'Motor Python local (análisis y separación)'}};
 }
 
 const WAV_LIMIT=16*1024*1024;

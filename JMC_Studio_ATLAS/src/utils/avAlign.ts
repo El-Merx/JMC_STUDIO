@@ -40,3 +40,33 @@ export function countInPhase(position:number,interval:number,beats?:readonly num
 export function plausibleAvMatch<T extends {offsetSec:number;score:number}>(match:T|null,expectedSec:number):T|null {
  return match&&Number.isFinite(expectedSec)&&Math.abs(match.offsetSec-expectedSec)<=.35?match:null;
 }
+
+export type CameraSourceKind = 'scrcpy' | 'obs_virtual' | 'physical';
+
+/** Classify camera pipeline by device label to suggest realistic image delay compensation (video-only, never alters audio). */
+export function detectCameraSourceKind(label?: string | null): CameraSourceKind {
+ const s = String(label || '').toLowerCase();
+ if (/scrcpy|android|droidcam|iriun|camo|epoccam|ivcam/.test(s)) return 'scrcpy';
+ if (/obs\s*virtual|obs-camera|obs\s*camera|virtual\s*cam|snap\s*camera|ndi\s*webcam/.test(s)) return 'obs_virtual';
+ return 'physical';
+}
+
+export function defaultVideoLatencyMsForCamera(label?: string | null): number {
+ const kind = detectCameraSourceKind(label);
+ if (kind === 'scrcpy') return 140;
+ if (kind === 'obs_virtual') return 100;
+ return 45;
+}
+
+export function resolveVideoDeviceLatencyMs(
+ deviceId: string | null | undefined,
+ label: string | null | undefined,
+ overrides?: Record<string, number> | null
+): number {
+ const key = deviceId && deviceId.trim() ? deviceId.trim() : '__default__';
+ const raw = overrides?.[key];
+ if (typeof raw === 'number' && Number.isFinite(raw)) {
+  return Math.max(-500, Math.min(1000, Math.round(raw)));
+ }
+ return defaultVideoLatencyMsForCamera(label);
+}

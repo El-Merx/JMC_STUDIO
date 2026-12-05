@@ -1206,6 +1206,15 @@ export class StudioAudioEngine {
           )
         : undefined;
 
+      const resolvedFx = jmcResolveFx(track.mix);
+      const eqActive = resolvedFx.eqEnabled !== false && (track.mix.eqLow || track.mix.eqMid || track.mix.eqHigh);
+      const orderedDsp = track.mix.inserts?.length
+        ? track.mix.inserts.filter((it): it is Extract<typeof it, { kind: 'dsp' }> => it.kind === 'dsp').map((it) => it.dsp)
+        : (track.mix.dspChain ?? []);
+      const orderedVst = track.mix.inserts?.length
+        ? track.mix.inserts.filter((it): it is Extract<typeof it, { kind: 'vst3' }> => it.kind === 'vst3').map((it) => it.vst)
+        : (track.mix.vstInserts ?? []);
+
       offlineSources.push({
         id: track.id,
         name: track.name,
@@ -1215,14 +1224,32 @@ export class StudioAudioEngine {
         pan: track.mix.pan,
         outputBusId: track.mix.busId || 'master',
         auxSends: track.mix.auxSends ?? [],
-        dspSlots: track.mix.dspChain ?? [],
-        vstSlots: track.mix.vstInserts ?? [],
+        dspSlots: orderedDsp,
+        vstSlots: orderedVst,
         sidechainSourceTrackId: track.mix.sidechainSourceTrackId ?? null,
         readBlock: reader,
-        legacyEq:
-          track.mix.eqLow || track.mix.eqMid || track.mix.eqHigh
-            ? { lowDb: track.mix.eqLow, midDb: track.mix.eqMid, highDb: track.mix.eqHigh }
-            : undefined,
+        legacyEq: eqActive
+          ? { lowDb: track.mix.eqLow, midDb: track.mix.eqMid, highDb: track.mix.eqHigh }
+          : undefined,
+        legacyNativeFx: {
+          hpfHz: resolvedFx.hpfHz,
+          lowHz: resolvedFx.lowHz,
+          midHz: resolvedFx.midHz,
+          midQ: resolvedFx.midQ,
+          highHz: resolvedFx.highHz,
+          compEnabled: track.mix.compEnabled,
+          thresholdDb: resolvedFx.thresholdDb,
+          ratio: resolvedFx.ratio,
+          attackMs: resolvedFx.attackMs,
+          releaseMs: resolvedFx.releaseMs,
+          makeupDb: resolvedFx.makeupDb,
+          gateEnabled: track.mix.gateEnabled,
+          gateThresholdDb: resolvedFx.gateThresholdDb,
+          gateFloorDb: resolvedFx.gateFloorDb,
+          gateAttackMs: resolvedFx.gateAttackMs,
+          gateReleaseMs: resolvedFx.gateReleaseMs,
+          reverbSend: track.mix.reverbSend,
+        },
         automationLanes: track.automationLanes,
         midiClip: track.midiClip,
         vstiInstrument: track.mix.vstiInstrument ?? null,
@@ -1231,7 +1258,28 @@ export class StudioAudioEngine {
 
     const master = this.lastMasterSettings;
     const buses = opts?.buses ?? master?.buses ?? [];
-    const masterDsp = opts?.masterDsp ?? master?.dspChain ?? [];
+    const baseMasterDsp = opts?.masterDsp ?? master?.dspChain ?? [];
+    const extraMasterDsp: SignalDspSlot[] = [];
+    if (master?.compressorEnabled) {
+      extraMasterDsp.push({
+        id: '__master_studio_comp',
+        type: 'compressor',
+        enabled: true,
+        dryWet: 100,
+        params: { threshold: -14, ratio: 2.5, attackMs: 12, releaseMs: 160, makeupDb: 0 },
+      });
+    }
+    if (master?.nativeFx?.peakGuard) {
+      extraMasterDsp.push({
+        id: '__master_peak_guard',
+        type: 'limiter',
+        enabled: true,
+        dryWet: 100,
+        params: { ceilingDb: master.nativeFx.ceilingDb ?? -1.0, driveDb: 0, releaseMs: 40 },
+        latencySamples: 64,
+      });
+    }
+    const masterDsp = extraMasterDsp.length > 0 ? [...baseMasterDsp, ...extraMasterDsp] : baseMasterDsp;
     const masterVst = opts?.masterVst ?? master?.vstInserts ?? [];
     const masterVolume =
       opts?.masterVolume ?? (master ? faderToGain(master.volume) : 1);

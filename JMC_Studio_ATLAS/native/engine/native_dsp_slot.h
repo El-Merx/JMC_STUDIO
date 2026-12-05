@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -92,9 +93,10 @@ class NativeDspSlot {
         a2 = (1 - alpha) / a0;
       }
       double tick(double x) {
-        const double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        if (!std::isfinite(y) || std::fabs(y) < 1e-24) y = 0.0;
         x2 = x1; x1 = x;
-        y2 = y1; y1 = std::isfinite(y) ? y : 0;
+        y2 = y1; y1 = y;
         return y1;
       }
     };
@@ -112,9 +114,14 @@ class NativeDspSlot {
     std::array<DelayStage, 2> apsL{}, apsR{};
     std::vector<float> delayL, delayR, lookL, lookR, dryL, dryR, dryLookL, dryLookR;
     int delayIdx = 0, lookIdx = 0;
-    std::vector<std::pair<std::string, double>> params_;
+    // Double-buffered param banks for lock-free RT reads while control thread updates knobs
+    std::array<std::vector<std::pair<std::string, double>>, 2> paramBanks_;
+    std::atomic<uint32_t> activeBank_{0};
+    std::atomic<bool> bypassed_{false};
+    std::atomic<double> wet_{1.0};
     double param(const char* name, double fallback) const noexcept {
-        for (const auto& p : params_) if (p.first == name) return p.second;
+        const auto& bank = paramBanks_[activeBank_.load(std::memory_order_acquire) & 1u];
+        for (const auto& p : bank) if (p.first == name) return p.second;
         return fallback;
     }
 
@@ -147,7 +154,9 @@ public:
 
     NativeDspSlot(const std::string& type, double sampleRate, int blockSize,
                   const std::vector<std::pair<std::string, double>>& params)
-        : type_(parseKind(type)), fs(sampleRate), dryL(blockSize), dryR(blockSize), params_(params) {
+        : type_(parseKind(type)), fs(sampleRate), dryL(blockSize), dryR(blockSize) {
+        paramBanks_[0] = params;
+        paramBanks_[1] = params;
         if (type_ == Kind::delay || type_ == Kind::chorus || type_ == Kind::flanger) {
             delayL.resize(static_cast<size_t>(std::ceil(fs * 2)) + 16);
             delayR.resize(delayL.size());
@@ -159,6 +168,9 @@ public:
             dryLookR.resize(lookR.size());
         }
         if (type_ == Kind::reverb) {
+            // Pre-delay buffer up to 150 ms
+            delayL.resize(static_cast<size_t>(std::ceil(fs * 0.16)) + 16, 0.0f);
+            delayR.resize(delayL.size(), 0.0f);
             constexpr int combTunings[] = {1116, 1188, 1277, 1356};
             constexpr int allPassTunings[] = {556, 441};
             auto prepare = [sampleRate](auto& stages, const auto& tunings, int offset, int minimum) {
@@ -172,10 +184,26 @@ public:
         }
     }
 
-    void setParams(std::vector<std::pair<std::string, double>>& params) noexcept { params_.swap(params); }
+    // Lock-free parameter update: control thread writes inactive bank and flips atomic index.
+    void setParams(std::vector<std::pair<std::string, double>>& params) noexcept {
+        const uint32_t cur = activeBank_.load(std::memory_order_relaxed) & 1u;
+        const uint32_t next = cur ^ 1u;
+        paramBanks_[next].swap(params);
+        activeBank_.store(next, std::memory_order_release);
+    }
+    void setParamsCopy(const std::vector<std::pair<std::string, double>>& params) {
+        auto copy = params;
+        setParams(copy);
+    }
+    void setBypassed(bool b) noexcept { bypassed_.store(b, std::memory_order_release); }
+    bool isBypassed() const noexcept { return bypassed_.load(std::memory_order_acquire); }
+    void setWet(double w) noexcept { wet_.store(std::max(0.0, std::min(1.0, w)), std::memory_order_release); }
+    double wet() const noexcept { return wet_.load(std::memory_order_acquire); }
     int latencySamples() const noexcept { return type_ == Kind::limiter ? 64 : 0; }
 
-    void process(float* left, float* right, int n, double wet) noexcept {
+    void process(float* left, float* right, int n, double wetOverride) noexcept {
+        if (bypassed_.load(std::memory_order_acquire)) return;
+        const double wet = wetOverride >= 0.0 ? wetOverride : wet_.load(std::memory_order_acquire);
         if (wet <= 0.0 || static_cast<size_t>(n) > dryL.size()) return;
         if (!dryLookL.empty()) {
             auto index = lookIdx;
@@ -193,8 +221,8 @@ public:
         processSlot(left, right, n);
         if (wet < 0.9999) {
             for (int i = 0; i < n; ++i) {
-                left[i] = dryL[i] * (1.0 - wet) + left[i] * wet;
-                right[i] = dryR[i] * (1.0 - wet) + right[i] * wet;
+                left[i] = static_cast<float>(dryL[i] * (1.0 - wet) + left[i] * wet);
+                right[i] = static_cast<float>(dryR[i] * (1.0 - wet) + right[i] * wet);
             }
         }
     }
@@ -336,36 +364,58 @@ private:
       case Kind::reverb: {
         const double fb = min(0.96, 0.5 + param("roomSize", 0.6) * 0.45);
         const double damp = param("damping", 0.45);
+        const int pdLen = static_cast<int>(delayL.size());
+        const int pdSamples = pdLen > 2
+            ? static_cast<int>(max(0.0, min(static_cast<double>(pdLen - 2), std::round(param("preDelayMs", 12) * fs / 1000.0))))
+            : 0;
         for (int i = 0; i < n; i++) {
-          const double inp = (L[i] + R[i]) * 0.15;
+          double monoIn = (L[i] + R[i]) * 0.15;
+          if (pdLen > 2 && pdSamples > 0) {
+            const int rd = (delayIdx - pdSamples + pdLen) % pdLen;
+            const double delayed = delayL[rd];
+            delayL[delayIdx] = static_cast<float>(monoIn);
+            delayIdx = (delayIdx + 1) % pdLen;
+            monoIn = delayed;
+          }
+          const double inp = monoIn;
           double outL = 0, outR = 0;
           for (int c = 0; c < 4; c++) {
             auto& cl = combsL[c];
             const double yl = cl.buf[cl.idx];
             cl.lp = yl * (1 - damp) + cl.lp * damp;
-            cl.buf[cl.idx] = inp + cl.lp * fb;
+            if (std::fabs(cl.lp) < 1e-24) cl.lp = 0.0;
+            double nextL = inp + cl.lp * fb;
+            if (std::fabs(nextL) < 1e-24) nextL = 0.0;
+            cl.buf[cl.idx] = static_cast<float>(nextL);
             cl.idx = (cl.idx + 1) % cl.buf.size();
             outL += yl;
             auto& cr = combsR[c];
             const double yr = cr.buf[cr.idx];
             cr.lp = yr * (1 - damp) + cr.lp * damp;
-            cr.buf[cr.idx] = inp + cr.lp * fb;
+            if (std::fabs(cr.lp) < 1e-24) cr.lp = 0.0;
+            double nextR = inp + cr.lp * fb;
+            if (std::fabs(nextR) < 1e-24) nextR = 0.0;
+            cr.buf[cr.idx] = static_cast<float>(nextR);
             cr.idx = (cr.idx + 1) % cr.buf.size();
             outR += yr;
           }
           for (int a = 0; a < 2; a++) {
             auto& al = apsL[a];
             const double bl = al.buf[al.idx];
-            al.buf[al.idx] = outL + bl * 0.5;
+            double nextL = outL + bl * 0.5;
+            if (std::fabs(nextL) < 1e-24) nextL = 0.0;
+            al.buf[al.idx] = static_cast<float>(nextL);
             outL = bl - outL * 0.5;
             al.idx = (al.idx + 1) % al.buf.size();
             auto& ar = apsR[a];
             const double br = ar.buf[ar.idx];
-            ar.buf[ar.idx] = outR + br * 0.5;
+            double nextR = outR + br * 0.5;
+            if (std::fabs(nextR) < 1e-24) nextR = 0.0;
+            ar.buf[ar.idx] = static_cast<float>(nextR);
             outR = br - outR * 0.5;
             ar.idx = (ar.idx + 1) % ar.buf.size();
           }
-          L[i] = outL; R[i] = outR;
+          L[i] = static_cast<float>(outL); R[i] = static_cast<float>(outR);
         }
         break;
       }
