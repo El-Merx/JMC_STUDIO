@@ -494,3 +494,47 @@ test('Export bus faders and aux percentages match the studio controls', async ()
   const asyncMix=await renderMixOfflineAsync({sampleRate,totalFrames,tracks:[track],buses:[{...bus,volume:40}]});
   assert.deepEqual(asyncMix.left,render(40).left);
 });
+
+
+test('Async streaming preserves PCM, awaits writer backpressure and skips redundant output buffers in all renderer paths', async () => {
+  const totalFrames=1031,sampleRate=48000,blockSize=128;
+  const track={id:1,name:'Streaming',muted:false,solo:false,volume:0.8,pan:0.2,outputBusId:'master',auxSends:[],dspSlots:[],vstSlots:[],
+    readBlock:(start,count,l,r)=>{for(let i=0;i<count;i++){l[i]=(start+i<totalFrames)?Math.sin((start+i)*.031)*.3:0;r[i]=(start+i<totalFrames)?Math.cos((start+i)*.019)*.2:0;}}};
+  // Deterministic test-double for the async host contract, not a physical plugin test.
+  const vst={instanceId:'stream-fx',pluginName:'Test gain',enabled:true,bypassed:false,isInstrument:false,dryWet:100,latencySamples:0};
+  const processVstChain=async(_scope,_slots,left,right)=>({left:Float32Array.from(left,x=>x*.7),right:Float32Array.from(right,x=>x*.7),appliedLatencySamples:0});
+  const common={sampleRate,totalFrames,blockSize,processVstChain};
+  for(const variant of [
+    {tracks:[track]},
+    {tracks:[{...track,vstSlots:[vst]}]},
+    {tracks:[track],masterVst:[vst]},
+  ]){
+    const options={...common,...variant};
+    const expected=await renderMixOfflineAsync(options);
+    const actualL=new Float32Array(totalFrames),actualR=new Float32Array(totalFrames);
+    let next=0,inFlight=0;
+    const streamed=await renderMixOfflineAsync({...options,skipOutputBuffer:true,onOutputBlock:async(l,r,offset)=>{
+      assert.equal(inFlight++,0,'No overlapping writes');
+      assert.equal(offset,next,'No omitted or reordered blocks');
+      const beforeL=l.slice(),beforeR=r.slice();
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(l,beforeL,'Scratch memory must remain valid until write resolves');
+      assert.deepEqual(r,beforeR);
+      actualL.set(l,offset);actualR.set(r,offset);next+=l.length;inFlight--;
+    }});
+    assert.equal(next,totalFrames);
+    assert.equal(inFlight,0);
+    assert.equal(streamed.left.length,0);
+    assert.equal(streamed.right.length,0);
+    assert.deepEqual(actualL,expected.left);
+    assert.deepEqual(actualR,expected.right);
+    assert.deepEqual(streamed.meters,expected.meters);
+    const abort=new AbortController();
+    let writes=0;
+    await assert.rejects(renderMixOfflineAsync({...options,signal:abort.signal,skipOutputBuffer:true,onOutputBlock:async()=>{
+      await new Promise(resolve=>setImmediate(resolve));writes++;abort.abort();
+    }}),{name:'AbortError'});
+    assert.equal(writes,1,'Cancellation stops subsequent writes');
+    await assert.rejects(renderMixOfflineAsync({...options,skipOutputBuffer:true,onOutputBlock:async()=>{throw Error('writer failed');}}),/writer failed/);
+  }
+});

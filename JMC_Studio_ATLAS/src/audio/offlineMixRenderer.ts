@@ -167,6 +167,18 @@ function activeFxVstSlots(slots: readonly VstPluginSlot[] | undefined): VstPlugi
  * so phantom latency compensation can never occur. Use `renderMixOfflineAsync` when VST3/VSTi are active.
  */
 export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
+  const iterator = renderMixBlocks(opts);
+  for (;;) {
+    const next = iterator.next();
+    if (next.done) return next.value;
+    opts.onOutputBlock?.(...next.value);
+  }
+}
+
+// The same DSP-only algorithm serves synchronous consumers and asynchronous
+// sinks. Yield before reusing scratch buffers, so a slow writer cannot
+// observe overwritten PCM or accumulate an unbounded queue of writes.
+function* renderMixBlocks(opts: OfflineMixOptions): Generator<[Float32Array, Float32Array, number], OfflineMixResult, void> {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const fs = opts.sampleRate || 48000;
   const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
@@ -361,8 +373,8 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
           outL.set(sliceL, outOffset);
           outR.set(sliceR, outOffset);
         }
-        opts.onOutputBlock?.(sliceL, sliceR, outOffset);
         meters.analyzeBlock(sliceL, sliceR);
+        if (opts.onOutputBlock) yield [sliceL, sliceR, outOffset];
       }
     }
 
@@ -427,20 +439,19 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       Boolean(t.vstiInstrument || t.vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed))
   );
 
-  // Fast path: if no VST3/VSTi is active and no async output sink, run synchronous O(blockSize) engine directly
+  // DSP-only export uses the same block generator as the synchronous API.
+  // Await each asynchronous write before the next block can reuse its memory.
   if (!hasTrackVst && !hasBusVst && !hasMasterVst && !hasVsti) {
-    return renderMixOffline({
-      ...opts,
-      tracks,
-      buses,
-      masterDsp,
-      masterVst: [],
-      onOutputBlock: opts.onOutputBlock
-        ? (l, r, off) => {
-            void opts.onOutputBlock!(l, r, off);
-          }
-        : undefined,
+    const iterator = renderMixBlocks({
+      ...opts, tracks, buses, masterDsp, masterVst: [],
+      onOutputBlock: opts.onOutputBlock ? () => {} : undefined,
     });
+    for (;;) {
+      const next = iterator.next();
+      if (next.done) return next.value;
+      await opts.onOutputBlock!(...next.value);
+      opts.signal?.throwIfAborted();
+    }
   }
 
   if ((hasTrackVst || hasBusVst || hasMasterVst) && !opts.processVstChain) {
@@ -596,8 +607,9 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   // Allocate per-node planar accumulators when buses or master have VST3, else use standard blockwise pass
   if (!hasBusVst && !hasMasterVst) {
     // Evaluate tracks -> buses -> master with exact PDC including track VST latencies
-    const outL = new Float32Array(totalFrames);
-    const outR = new Float32Array(totalFrames);
+    const allocateOut = !(opts.skipOutputBuffer && opts.onOutputBlock);
+    const outL = new Float32Array(allocateOut ? totalFrames : 0);
+    const outR = new Float32Array(allocateOut ? totalFrames : 0);
     const meters = new SignalMeterSuite(fs);
     const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
 
@@ -737,10 +749,13 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
           const outOffset = pos + validStart - skip;
           const sliceL = mL.subarray(validStart, validEnd);
           const sliceR = mR.subarray(validStart, validEnd);
-          outL.set(sliceL, outOffset);
-          outR.set(sliceR, outOffset);
-          if (opts.onOutputBlock) await opts.onOutputBlock(sliceL, sliceR, outOffset);
+          if (allocateOut) {
+            outL.set(sliceL, outOffset);
+            outR.set(sliceR, outOffset);
+          }
           meters.analyzeBlock(sliceL, sliceR);
+          if (opts.onOutputBlock) await opts.onOutputBlock(sliceL, sliceR, outOffset);
+          opts.signal?.throwIfAborted();
         }
       }
       opts.onProgress?.(Math.min(1, (pos + n) / Math.max(1, renderFrames)));
@@ -881,22 +896,28 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     'master', nodeBufL.get('master')!, nodeBufR.get('master')!, opts.masterInserts, masterDsp, masterVst,
   );
 
-  const outL = new Float32Array(totalFrames);
-  const outR = new Float32Array(totalFrames);
+  const allocateOut = !(opts.skipOutputBuffer && opts.onOutputBlock);
+  const outL = new Float32Array(allocateOut ? totalFrames : 0);
+  const outR = new Float32Array(allocateOut ? totalFrames : 0);
   const meters = new SignalMeterSuite(fs);
-  for (let i = 0; i < totalFrames; i++) {
-    const srcIdx = i + skip;
-    const l = srcIdx < mL.length ? mL[srcIdx] * masterGain : 0;
-    const r = srcIdx < mR.length ? mR[srcIdx] * masterGain : 0;
-    outL[i] = Number.isFinite(l) ? l : 0;
-    outR[i] = Number.isFinite(r) ? r : 0;
-  }
+  const scratchL = new Float32Array(blockSize);
+  const scratchR = new Float32Array(blockSize);
   for (let pos = 0; pos < totalFrames; pos += blockSize) {
+    opts.signal?.throwIfAborted();
     const n = Math.min(blockSize, totalFrames - pos);
-    const sL = outL.subarray(pos, pos + n);
-    const sR = outR.subarray(pos, pos + n);
-    if (opts.onOutputBlock) await opts.onOutputBlock(sL, sR, pos);
+    const sL = scratchL.subarray(0, n);
+    const sR = scratchR.subarray(0, n);
+    for (let i = 0; i < n; i++) {
+      const srcIdx = pos + i + skip;
+      const l = srcIdx < mL.length ? mL[srcIdx] * masterGain : 0;
+      const r = srcIdx < mR.length ? mR[srcIdx] * masterGain : 0;
+      sL[i] = Number.isFinite(l) ? l : 0;
+      sR[i] = Number.isFinite(r) ? r : 0;
+    }
+    if (allocateOut) { outL.set(sL, pos); outR.set(sR, pos); }
     meters.analyzeBlock(sL, sR);
+    if (opts.onOutputBlock) await opts.onOutputBlock(sL, sR, pos);
+    opts.signal?.throwIfAborted();
   }
   opts.onProgress?.(1);
 
