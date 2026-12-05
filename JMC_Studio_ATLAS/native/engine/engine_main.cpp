@@ -668,6 +668,10 @@ int main(int argc, char** argv) {
             int slot = static_cast<int>(jNum(msg, "slot", 0));
             bool bypassed = jBool(msg, "bypassed", false);
             ack(graph.setInsertBypass(tid, slot, bypassed));
+        } else if (cmd == "set_insert_wet") {
+            int32_t tid = static_cast<int32_t>(jNum(msg, "trackId", 1));
+            int slot = static_cast<int>(jNum(msg, "slot", 0));
+            ack(graph.setInsertWet(tid, slot, jNum(msg, "wet", -1)));
         } else if (cmd == "open_rack_editor" || cmd == "close_rack_editor" || cmd == "capture_rack_state") {
             auto* insert = graph.findBusRackInsert(jStr(msg, "busId"), jStr(msg, "instanceId"));
             if (!insert) {

@@ -54,6 +54,12 @@ void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockS
         t->scratchLiveR.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChL.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChR.assign(static_cast<size_t>(bs), 0.0f);
+        for (auto& dry : t->insertDryMix) {
+            if (!dry) continue;
+            dry->left.assign(static_cast<size_t>(bs), 0.0f);
+            dry->right.assign(static_cast<size_t>(bs), 0.0f);
+            dry->delay.reset();
+        }
     }
     for (auto& b : buses_) {
         b->bufL.assign(static_cast<size_t>(bs), 0.0f);
@@ -224,8 +230,10 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const auto& ins = t->inserts[idx];
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
-            if (!bypassed && ins && ins->isLoaded()) {
-                lat += std::max<int32_t>(0, ins->latencySamples());
+            if (!bypassed && t->insertWet[idx] > 0 && ins && ins->isLoaded()) {
+                const auto latency = std::max<int32_t>(0, ins->latencySamples());
+                if (t->insertDryMix[idx]) t->insertDryMix[idx]->delay.setDelaySamples(latency);
+                lat += latency;
             }
         }
         lat += rackLatency(t->dspRack) + busPathLatency(t->outputBusId);
@@ -513,10 +521,14 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
             if (static_cast<size_t>(slotIndex) >= t->inserts.size()) {
                 t->inserts.resize(static_cast<size_t>(slotIndex) + 1);
                 t->insertBypassed.resize(static_cast<size_t>(slotIndex) + 1, 0);
+                t->insertWet.resize(static_cast<size_t>(slotIndex) + 1, 1.0);
+                t->insertDryMix.resize(static_cast<size_t>(slotIndex) + 1);
             }
             oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
             t->inserts[static_cast<size_t>(slotIndex)] = std::move(inst);
             t->insertBypassed[static_cast<size_t>(slotIndex)] = 0;
+            t->insertWet[static_cast<size_t>(slotIndex)] = 1.0;
+            t->insertDryMix[static_cast<size_t>(slotIndex)].reset();
             recomputePdcLocked();
             ok = true;
         } else {
@@ -542,6 +554,8 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
                 oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
                 if (static_cast<size_t>(slotIndex) < t->insertBypassed.size()) {
                     t->insertBypassed[static_cast<size_t>(slotIndex)] = 0;
+                    t->insertWet[static_cast<size_t>(slotIndex)] = 1.0;
+                    t->insertDryMix[static_cast<size_t>(slotIndex)].reset();
                 }
                 recomputePdcLocked();
                 ok = true;
@@ -570,6 +584,39 @@ bool AudioGraphEngine::setInsertBypass(int32_t trackId, int slotIndex, bool bypa
         if (auto* t = findTrackLocked(trackId)) {
             if (slotIndex >= 0 && slotIndex < static_cast<int>(t->insertBypassed.size())) {
                 t->insertBypassed[static_cast<size_t>(slotIndex)] = desired;
+                recomputePdcLocked();
+                ok = true;
+            }
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    return ok;
+}
+
+bool AudioGraphEngine::setInsertWet(int32_t trackId, int slotIndex, double wet) {
+    if (!std::isfinite(wet) || wet < 0.0 || wet > 1.0) return false;
+    bool needsDry = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        auto* t = findTrackLocked(trackId);
+        if (!t || slotIndex < 0 || slotIndex >= static_cast<int>(t->inserts.size()) ||
+            !t->inserts[slotIndex]) return false;
+        if (t->insertWet[slotIndex] == wet) return true;
+        needsDry = wet > 0 && wet < 1 && !t->insertDryMix[slotIndex];
+    }
+    // Reserve delay and scratch memory on the control thread, before the RT barrier.
+    auto prepared = needsDry ? std::make_unique<RackDryMix>(maxBlockSize_.load()) : nullptr;
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* t = findTrackLocked(trackId)) {
+            if (slotIndex >= 0 && slotIndex < static_cast<int>(t->inserts.size()) && t->inserts[slotIndex]) {
+                if (prepared) t->insertDryMix[slotIndex] = std::move(prepared);
+                if (t->insertWet[slotIndex] == 0 && t->insertDryMix[slotIndex])
+                    t->insertDryMix[slotIndex]->delay.reset();
+                t->insertWet[slotIndex] = wet;
                 recomputePdcLocked();
                 ok = true;
             }
@@ -1530,13 +1577,27 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 processNextDsp();
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
             auto& ins = t->inserts[idx];
-            if (!bypassed && ins && ins->isLoaded()) {
+            const double wet = t->insertWet[idx];
+            if (!bypassed && wet > 0 && ins && ins->isLoaded()) {
                 if (lowLatencyInput && ins->latencySamples() > monitorLatencyBudget) {
                     if (idx < 64) skippedInserts |= uint64_t{1} << idx;
                     continue;
                 }
                 const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, static_cast<int32_t>(idx));
+                auto* dry = t->insertDryMix[idx].get();
+                if (dry && static_cast<size_t>(numFrames) <= dry->left.size()) {
+                    std::copy_n(chL, numFrames, dry->left.data());
+                    std::copy_n(chR, numFrames, dry->right.data());
+                    dry->delay.processInPlace(dry->left.data(), dry->right.data(), numFrames);
+                }
                 ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
+                if (wet < 1.0 && dry && static_cast<size_t>(numFrames) <= dry->left.size()) {
+                    const float w = static_cast<float>(wet), d = 1.0f - w;
+                    for (int32_t i = 0; i < numFrames; ++i) {
+                        chL[i] = chL[i] * w + dry->left[i] * d;
+                        chR[i] = chR[i] * w + dry->right[i] * d;
+                    }
+                }
             }
         }
 
@@ -1949,7 +2010,10 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
             WavHeaderSpec spec{static_cast<uint32_t>(sr), 2, !pcm24};
             ok = static_cast<uint64_t>(totalFrames) <= maxWavFrames(spec) && writeWavHeader(f, 0, spec);
 
-            for (auto& t : tracks_) t->pdcDelay.reset();
+            for (auto& t : tracks_) {
+                t->pdcDelay.reset();
+                for (auto& dry : t->insertDryMix) if (dry) dry->delay.reset();
+            }
             loopEnabled_.store(false, std::memory_order_release);
             projectSamplePos_.store(startSample, std::memory_order_release);
 

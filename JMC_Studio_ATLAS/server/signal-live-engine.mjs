@@ -470,6 +470,11 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           slot,
           bypassed: Boolean(spec.bypassed),
         }).catch(() => {});
+        const wetPct = Number.isFinite(Number(spec.dryWet)) ? Math.max(0, Math.min(100, Number(spec.dryWet))) : 100;
+        if (wetPct !== 100) {
+          const wetResult = await unifiedBridge.setInsertWet({ trackId: numericTid, slot, wet: wetPct / 100 });
+          if (!wetResult?.ok) throw new Error(wetResult?.error || 'El motor rechazó la mezcla dry/wet VST3.');
+        }
         unifiedChain.push({
           instanceId: spec.instanceId ? String(spec.instanceId) : null,
           pluginPath: spec.pluginPath,
@@ -713,6 +718,10 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         const address = { trackId: track, slot: insert.slot, isInstrument: false };
         if (typeof patch.bypassed === 'boolean' && patch.bypassed !== insert.bypassed) {
           await check(bridge.setInsertBypass({ ...address, bypassed: patch.bypassed }));
+        }
+        if (patch.dryWet != null && Number.isFinite(Number(patch.dryWet))) {
+          const wet = Math.max(0, Math.min(100, Number(patch.dryWet)));
+          if (wet !== insert.dryWet) await check(bridge.setInsertWet({ ...address, wet: wet / 100 }));
         }
         for (const [key, value] of Object.entries(patch.params ?? {})) {
           const paramId = Number(key);

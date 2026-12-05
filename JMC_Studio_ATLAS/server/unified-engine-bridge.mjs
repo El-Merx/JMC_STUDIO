@@ -212,6 +212,7 @@ export function createUnifiedEngineBridge({ binaryPath = UNIFIED_ENGINE_BIN, ext
     loadPlugin: (opts) => sendCommand({ cmd: 'load_plugin', ...opts }),
     unloadPlugin: (opts) => sendCommand({ cmd: 'unload_plugin', ...opts }),
     setInsertBypass: (opts) => sendCommand({ cmd: 'set_insert_bypass', ...opts }),
+    setInsertWet: (opts) => sendCommand({ cmd: 'set_insert_wet', ...opts }),
     openRackEditor: (opts) => sendCommand({ cmd: 'open_rack_editor', ...opts }),
     closeRackEditor: (opts) => sendCommand({ cmd: 'close_rack_editor', ...opts }),
     captureRackState: (opts) => sendCommand({ cmd: 'capture_rack_state', ...opts }),

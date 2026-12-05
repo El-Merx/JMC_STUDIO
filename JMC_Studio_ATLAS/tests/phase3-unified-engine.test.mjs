@@ -567,6 +567,17 @@ test('Native VST3 remains on clip playback with the input monitor off', async ()
     await live.syncMonitorParams(1, { monitorMode: 'off', instanceId: 'fx', params: { 0: -6.02 } });
     const after = await bounce('off');
     assert.ok(Math.abs(after / before - 0.5) < 0.02, `before=${before}, after=${after}`);
+    await live.syncMonitorParams(1, { instanceId: 'fx', dryWet: 50 });
+    const half = await bounce('half-wet');
+    assert.ok(Math.abs(half / before - 0.75) < 0.02, 'Latency-aligned dry/wet must sum at one sample');
+    assert.equal(readMonoFloat32Wav(path.join(directory,'half-wet.wav')).samples.findIndex(x=>Math.abs(x)>0.1),1064);
+    assert.equal((await bridge.getStatus()).maxGraphLatencySamples,64);
+    await live.syncMonitorParams(1, { instanceId: 'fx', dryWet: 0 });
+    assert.ok(Math.abs((await bounce('zero-wet')) - before) < 0.001);
+    assert.equal(readMonoFloat32Wav(path.join(directory,'zero-wet.wav')).samples.findIndex(x=>Math.abs(x)>0.1),1000);
+    assert.equal((await bridge.getStatus()).maxGraphLatencySamples,0);
+    await live.syncMonitorParams(1, { instanceId: 'fx', dryWet: 100 });
+    assert.ok(Math.abs((await bounce('full-wet')) - after) < 0.001);
     await live.syncMonitorParams(1, { instanceId: 'fx', bypassed: true });
     assert.ok(Math.abs((await bounce('bypassed')) - before) < 0.001);
   } finally {

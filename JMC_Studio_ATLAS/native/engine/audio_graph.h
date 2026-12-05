@@ -279,6 +279,8 @@ struct EngineTrack {
     std::unique_ptr<Vst3UnifiedInstance> instrument;
     std::vector<std::unique_ptr<Vst3UnifiedInstance>> inserts;
     std::vector<uint8_t> insertBypassed;
+    std::vector<double> insertWet;
+    std::vector<std::unique_ptr<RackDryMix>> insertDryMix;
     std::vector<BusVstInsert> dspRack;
     std::atomic<uint64_t> lowLatencySkippedMask{0};
     PdcDelayLine pdcDelay;
@@ -336,6 +338,7 @@ public:
     bool loadInsert(int32_t trackId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
     bool unloadInsert(int32_t trackId, int slotIndex);
     bool setInsertBypass(int32_t trackId, int slotIndex, bool bypassed);
+    bool setInsertWet(int32_t trackId, int slotIndex, double wet);
 
     // Bus Plugins
     bool loadBusInsert(const std::string& busId, int slotIndex, const std::string& pluginPath, int classIndex, std::string& errOut);
