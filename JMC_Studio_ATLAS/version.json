@@ -1,12 +1,12 @@
 {
-  "version": "4.1.2",
-  "codename": "UNIFIED AUDIO ARCHITECTURE",
-  "releaseDate": "2026-12-02",
+  "version": "4.1.3",
+  "codename": "PERFORMANCE & AUDIO FIDELITY",
+  "releaseDate": "2026-12-04",
   "highlights": [
-    "Motor de audio C++ unificado (jmc-audio-engine) con ASIO / WASAPI Exclusive y WinMM MIDI",
-    "Host VST3 SDK 3.8.1 (MIT) instancia única (IComponent + IAudioProcessor + IEditController) con multi-out",
-    "Buses de grupo persistentes, PDC automático, relojes formales separados y bounce WAV offline",
-    "Estado canónico estilo Studio One, sincronía A/V por clip y telemetría honesta SIGNAL TRACE",
-    "Instalador comercial Windows x64 compilado con MSVC x64 y suite de certificación física incluida"
+    "Exportación MIDI/VSTi y mezcla con insertos DSP y VST3 ordenados",
+    "SIGNAL FX con controles por canal y monitorización de baja latencia",
+    "Optimización de memoria de exportación y reproducción audiovisual multicuadro",
+    "CANVAS V y sincronización de audio conservados",
+    "Instalador Windows x64; validación física de hardware y plugins por separado"
   ]
 }

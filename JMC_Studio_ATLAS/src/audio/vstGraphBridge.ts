@@ -258,7 +258,8 @@ export async function processVstChainViaHost(
 
   for (const slot of slots) {
     signal?.throwIfAborted();
-    if (!slot.enabled || slot.bypassed || slot.missingOnSystem || slot.isInstrument) continue;
+    if (!slot.enabled || slot.bypassed || slot.isInstrument || (slot.dryWet ?? 100) <= 0) continue;
+    if (slot.missingOnSystem) throw new Error(`No se puede exportar ${scopeKey}: falta el efecto "${slot.pluginName}".`);
     const dryL = curL;
     const dryR = curR;
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);

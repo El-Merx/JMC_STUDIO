@@ -582,3 +582,15 @@ test('Offline bus routing preserves stereo PCM across block boundaries and paral
     assert.ok(Math.abs(a.right[i]-reference.right[i])<1e-6,'Right PDC mismatch at '+i);
   }
 });
+
+
+test('Direct VST export skips zero wet without creating a host instance and reports missing active FX', async () => {
+  const left=Float32Array.from([.25,-.2,.1]);
+  const right=Float32Array.from([-.1,.2,.3]);
+  const slot={instanceId:'not-installed',pluginName:'Unavailable FX',enabled:true,bypassed:false,isInstrument:false,missingOnSystem:true,latencySamples:512,dryWet:0};
+  const result=await processVstChainViaHost('track:1',[slot],left,right,48000);
+  assert.equal(result.left,left);
+  assert.equal(result.right,right);
+  assert.equal(result.appliedLatencySamples,0);
+  await assert.rejects(processVstChainViaHost('track:1',[{...slot,dryWet:100}],left,right,48000),/Unavailable FX/);
+});
