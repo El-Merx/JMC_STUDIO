@@ -213,3 +213,26 @@ Estos resultados miden el coste de decodificar archivos completos sin pacing ni 
 ### Entrega secuencial de proxies en CANVAS V
 
 En Chromium, la segunda solicitud de cuatro proxies recibió HTTP 409 después de que el navegador había consumido la respuesta anterior. El servidor retenía la exclusión durante la transferencia y la eliminación asíncrona del directorio. Se libera cuando terminan FFmpeg, la inspección y la validación del archivo, antes de entregar los bytes. La limpieza sigue ligada a cada archivo y solo un codificador de proxies puede estar activo. Pasó la prueba dirigida de dos solicitudes consecutivas por HTTP. El SHA validado anteriormente `3dc9985` superó ambos jobs en [CI 47511692794](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47511692794).
+
+### Reproducción en CANVAS V después de c7ad4c2
+
+En Chromium Linux sin GPU, la revisión sirvió los 12 proxies solicitados con HTTP 200. Las cuatro y las ocho tomas usaron 854 px de ancho al activar el modo adaptativo y 1280 px en el modo original. Se compararon dos ventanas de 6 s por escenario, con perfil Balanced y el mismo fixture VP8/Opus de 720p30. El banco registró estos contadores por corrida.
+
+| Tomas | Modo | Cuadros descartados | Seeks | p95 del intervalo rAF |
+| ---: | --- | --- | --- | --- |
+| 4 | Original | 37 / 27 | 16 / 12 | 33,3 / 16,8 ms |
+| 4 | Adaptativo | 0 / 16 | 0 / 0 | 33,4 / 33,4 ms |
+| 8 | Original | 44 / 67 | 26 / 22 | 33,4 / 33,3 ms |
+| 8 | Adaptativo | 70 / 24 | 5 / 0 | 33,4 / 33,4 ms |
+
+Bajaron las búsquedas correctivas. Los cuadros descartados variaron entre corridas y el p95 de composición no mejoró sistemáticamente. Los contadores de cuadros pueden incluir decodificación posterior a un seek. La medición requiere ampliación con GPU física, más repeticiones y carga de audio real.
+
+La revisión de código `64974cf` cerró ambos jobs en verde, incluida integración Electron, el benchmark Windows de cuatro y ocho cámaras y las seis corridas T-04 entre Linux y Windows. `c7ad4c2` activó [CI 47512545527](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47512545527) con empaquetado deshabilitado. [Resultados de 64974cf](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47511941466)
+
+### Trabajo pendiente para cerrar la entrega
+
+El grafo C++ enruta cada pista a un único bus de salida o al máster. El render offline evalúa además envíos auxiliares y sidechain. La equivalencia integral exige llevar ambos a una ruta compartida o implementar y medir los mismos taps, ganancias y compensaciones en el grafo nativo. Quedan también pendientes colas, automatización de plugins y eventos MIDI sin representación común. Las mediciones de latencia y carga de MANTRA/Ozone, la calibración visual con dispositivos reales y la regresión audiovisual física siguen en el [protocolo separado](atlas-4.1.3-validacion-fisica.md). Estos puntos mantienen bloqueado el instalador de liberación.
+
+La revisión `c7ad4c2` completó los 278 casos Node en Linux por grupos, incluida una repetición del grupo de almacenamiento sin la variable global `JMC_LIBRARY_DIR`, que había hecho que el fixture de migración leyera la biblioteca compartida de las demás pruebas. T-04 de esa regresión pasó con cero XRuns, cero overruns, ocho WAV y p99 de 0,076 ms. Las cuatro suites MIDI Python también pasaron con las versiones de dependencias que usa CI.
+
+Resultado final de CI para `c7ad4c2`: Linux y Windows en verde. Pasaron MSVC, las regresiones, TypeScript, los builds reproducibles, MIDI Python, Electron desde fuente, el ensayo sostenido de cuatro y ocho cámaras y las tres corridas T-04 originales por sistema. Los pasos de empaquetado quedaron omitidos. [GitHub Actions](https://github.com/El-Merx/JMC_STUDIO/actions/runs/47512545527)
