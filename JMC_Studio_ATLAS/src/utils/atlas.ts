@@ -18,3 +18,9 @@ export function uiInterval():number {const hz=(globalThis as any).JMCOrigin?.get
 export function shouldSuspendPreview(singleTrackId:number|null,trackId:number,hasIndependentPcm:boolean):boolean {
  return hasIndependentPcm && singleTrackId!==null && trackId!==singleTrackId;
 }
+
+/** Continuous visual corrections share a decoder budget. User seeks and real
+ * clip boundaries are not governed by this helper. No audio clock mutation. */
+export function allowPreviewDriftSeek(nowMs:number,lastGlobalMs:number,lastTrackMs?:number):boolean {
+ return nowMs-lastGlobalMs>=160 && nowMs-(lastTrackMs??-Infinity)>=1500;
+}

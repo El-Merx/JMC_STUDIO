@@ -5,7 +5,7 @@ import versionInfo from '../version.json';
 import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
 import { nativeMasterClock } from './audio/nativeMasterClock';
 import { unifiedEngineClient } from './audio/unifiedEngineClient';
-import {mapSequential,recordingAnchor,uiInterval,shouldSuspendPreview} from "./utils/atlas";
+import {mapSequential,recordingAnchor,uiInterval,shouldSuspendPreview,allowPreviewDriftSeek} from "./utils/atlas";
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
 import { origin } from './utils/originRuntime';
@@ -430,6 +430,7 @@ export default function App() {
   const recordingTrackIdRef = useRef<number | null>(null);
   const preparingRecordingRef=useRef(false);
   const lastDriftFixMsRef = useRef<Map<number, number>>(new Map());
+  const lastPreviewSeekMsRef = useRef(-Infinity);
   const [audioSessionKey, setAudioSessionKey] = useState('initial');
 
   // ATLAS 4.1.2 P0: Feed authoritative C++ sample clock telemetry into nativeMasterClock.
@@ -831,6 +832,12 @@ export default function App() {
         el.loop = false;
         el.playbackRate=1;
         el.muted = Boolean(track.audioBuffer);
+        // Avoid seeking a decoder that cannot be seen in single-take playback.
+        // Overdub and source-audio-only tracks retain the original cue behavior.
+        if (excludeTrackId === null && shouldSuspendPreview(singlePreviewTrackRef.current, track.id, Boolean(track.audioBuffer))) {
+          suspendedPreviewRef.current.add(el);
+          return;
+        }
 
         const plan = visualPlan(fromTimeSec,track);
         const desiredVisual = plan.shouldPlay ? plan.mediaTimeSec : 0;
@@ -1569,6 +1576,11 @@ export default function App() {
         if (delaySec > 0.012) {
           const timer = window.setTimeout(() => {
             if (statusRef.current === 'playing' || statusRef.current === 'recording') {
+              if (excludeTrackId === null && statusRef.current === 'playing' &&
+                  shouldSuspendPreview(singlePreviewTrackRef.current,track.id,Boolean(track.audioBuffer))) {
+                suspendedPreviewRef.current.add(el);
+                return;
+              }
               void el.play().catch(() => {});
             }
           }, Math.round(delaySec * 1000));
@@ -1583,7 +1595,39 @@ export default function App() {
 
   // Only edited/moved cameras need segment-aware seeking. No changes to the audio clock.
   const movedRegionRef=useRef(new WeakMap<HTMLVideoElement,number>());
-  const syncMovedVideo=useCallback((track:TrackState,time:number)=>{if(!hasMovedClips(track)||!track.videoUrl||track.audioOnly)return;const el=videoElementsRef.current.get(track.id);if(!el||el.seeking||el.readyState<2)return;const local=clipSourceTime(track,time),p=visualPlan(time,track),at=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);try{if(local===null||p.delayBeforePlaySec>.01){if(!el.paused)el.pause();movedRegionRef.current.delete(el);if(p.shouldPlay&&Math.abs(el.currentTime-at)>.04)el.currentTime=at;return;}const projectLocal=time-(track.startSec??0)-track.mix.syncOffsetMs/1000,region=track.clipRegions?.findIndex(r=>projectLocal>=regionStart(r)&&projectLocal<regionStart(r)+r.end-r.start)??-1,changed=movedRegionRef.current.get(el)!==region,drift=at-el.currentTime; movedRegionRef.current.set(el,region);if((changed&&Math.abs(drift)>.025)||Math.abs(drift)>.12){el.playbackRate=1;el.currentTime=at;}else{const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}if(el.paused&&!el.seeking)void el.play().catch(()=>{});}catch{}},[]);
+  const syncMovedVideo = useCallback((track: TrackState,time: number) => {
+    if (!hasMovedClips(track) || !track.videoUrl || track.audioOnly) return;
+    const el=videoElementsRef.current.get(track.id);
+    if (!el || el.seeking || el.readyState<2) return;
+    const local=clipSourceTime(track,time), plan=visualPlan(time,track);
+    const at=Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec);
+    try {
+      if (local===null || plan.delayBeforePlaySec>.01) {
+        if (!el.paused) el.pause();
+        movedRegionRef.current.delete(el);
+        if (plan.shouldPlay && Math.abs(el.currentTime-at)>.04) el.currentTime=at;
+        return;
+      }
+      const projectLocal=time-(track.startSec??0)-track.mix.syncOffsetMs/1000;
+      const region=track.clipRegions?.findIndex(r=>projectLocal>=regionStart(r)&&projectLocal<regionStart(r)+r.end-r.start)??-1;
+      const changed=movedRegionRef.current.get(el)!==region, drift=at-el.currentTime;
+      movedRegionRef.current.set(el,region);
+      const now=performance.now();
+      const correctionAllowed=!track.audioBuffer || allowPreviewDriftSeek(now,lastPreviewSeekMsRef.current,lastDriftFixMsRef.current.get(track.id));
+      // True edit boundaries must remain immediate. Only continuous drift
+      // corrections are rate-limited on independently PCM-backed video.
+      if ((changed && Math.abs(drift)>.025) || (Math.abs(drift)>.12 && correctionAllowed)) {
+        lastPreviewSeekMsRef.current=now;
+        lastDriftFixMsRef.current.set(track.id,now);
+        el.playbackRate=1;
+        el.currentTime=at;
+      } else {
+        const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));
+        if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;
+      }
+      if(el.paused&&!el.seeking)void el.play().catch(()=>{});
+    } catch {}
+  },[]);
   const stopAll = useCallback(() => {
     playGenerationRef.current++;
     rehearsalAbortRef.current?.abort();
@@ -1646,7 +1690,7 @@ export default function App() {
       playbackStartAudioRef.current = anchorAudioTime;
       playbackBaseOffsetRef.current = fromSec;
       lastDriftFixMsRef.current.clear();
-      let lastDriftSeek = -Infinity;
+      lastPreviewSeekMsRef.current = -Infinity;
       let lastUi=0; let lastVisual=0;
 
       const tick = () => {
@@ -1732,9 +1776,9 @@ export default function App() {
               }
               const target=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));
               // Stagger resume seeks instead of waking all decoders on the same frame.
-              if(nowPerfMs-lastDriftSeek<80) return;
+              if(nowPerfMs-lastPreviewSeekMsRef.current<80) return;
               try {
-                lastDriftSeek=nowPerfMs;
+                lastPreviewSeekMsRef.current=nowPerfMs;
                 lastDriftFixMsRef.current.set(track.id,nowPerfMs);
                 el.playbackRate=1;
                 if(Math.abs(el.currentTime-target)>.025)el.currentTime=target;
@@ -1747,8 +1791,8 @@ export default function App() {
             const plan=visualPlan(visualElapsed,track);const target=plan.shouldPlay&&plan.delayBeforePlaySec===0?Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec):null;
             const drift=target===null?0:target-el.currentTime;
             try{
-              if(target!==null&&Math.abs(drift)>.10&&el.readyState>=3&&nowPerfMs-lastDriftSeek>=160&&nowPerfMs-(lastDriftFixMsRef.current.get(track.id)??0)>1500){
-                lastDriftSeek=nowPerfMs;
+              if(target!==null&&Math.abs(drift)>.10&&el.readyState>=3&&allowPreviewDriftSeek(nowPerfMs,lastPreviewSeekMsRef.current,lastDriftFixMsRef.current.get(track.id))){
+                lastPreviewSeekMsRef.current=nowPerfMs;
                 lastDriftFixMsRef.current.set(track.id,nowPerfMs); el.playbackRate=1;
                 el.currentTime=Math.max(0,Math.min(target,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):track.durationSec));
               }else{const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}

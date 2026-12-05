@@ -240,6 +240,10 @@ try {
       control.value = 'off';
       control.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
+    const sampleMs = Number(process.env.JMC_CANVAS_SAMPLE_MS || 2500);
+    const repetitions = Number(process.env.JMC_CANVAS_REPETITIONS || 1);
+    assert.ok(Number.isInteger(sampleMs) && sampleMs>=2500 && sampleMs<=60000,'Invalid benchmark sample length');
+    assert.ok(Number.isInteger(repetitions) && repetitions>=1 && repetitions<=5,'Invalid benchmark repetitions');
     for (const count of [4, 8]) {
       await click(`button[aria-label="Plantilla de ${count} cuadros"]`);
       await wait(`document.querySelector('[data-testid="multitrack-stage"]').dataset.template === '${count}'`, 'Missing camera grid');
@@ -251,9 +255,12 @@ try {
         await send('DOM.setFileInputFiles', { nodeId, files: [process.env.JMC_CANVAS_FIXTURE] });
         await wait(`document.querySelector('${tile}').dataset.hasTake === 'true'`, 'Camera fixture did not load');
       }
+      for(let repetition=1;repetition<=repetitions;repetition++){
       await click('.canvas-transport button[aria-label^="Reproducir"]');
       await wait(`[...document.querySelectorAll('[data-testid="multitrack-stage"] video')]
         .filter(video => !video.paused && video.currentTime > 0.15).length === ${count}`, 'Not all cameras started playback');
+      const remaining = await evaluate(`Math.min(...[...document.querySelectorAll('[data-testid="multitrack-stage"] video')].map(v=>v.duration-v.currentTime))`);
+      assert.ok(remaining>sampleMs/1000+.2,'Fixture too short for the requested continuous playback sample');
       const metrics = await evaluate(`new Promise(resolve => {
         const videos = [...document.querySelectorAll('[data-testid="multitrack-stage"] video')];
         const seeks = [];
@@ -262,12 +269,16 @@ try {
         window.JMCOrigin.createBenchmark(metrics => {
           videos.forEach(video => video.removeEventListener('seeking', onSeek));
           resolve({ ...metrics, seeks: seeks.length });
-        }, 2500);
+        }, ${sampleMs});
       })`);
       assert.equal(metrics.videos.length, count);
       assert.ok(metrics.videos.every(video => video.frames > 0 && !video.counterReset));
-      console.log(JSON.stringify({ concurrentVideos: count, ...metrics }));
+      assert.equal(metrics.visibilityChanges,0);
+      assert.equal(metrics.profileChanged,false);
+      console.log(JSON.stringify({ concurrentVideos: count, repetition, requestedSampleMs:sampleMs, ...metrics }));
       await click('.canvas-transport button[aria-label^="Detener"]');
+      await wait(`document.querySelector('.canvas-v5').dataset.transport==='stopped'`,'Benchmark stop did not settle');
+      }
     }
   }
   assert.deepEqual(errors, []);
