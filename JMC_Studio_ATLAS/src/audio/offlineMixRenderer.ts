@@ -869,27 +869,43 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   };
 
   // Evaluate each bus in topological order (ordered rack, gain/pan, PDC, parent).
+  // Keep the delay line alive across blocks; no session-sized routing scratch buffers.
+  const busScratchL = new Float32Array(blockSize);
+  const busScratchR = new Float32Array(blockSize);
   for (const nodeId of plan.order) {
     if (nodeId === 'master') continue;
     opts.signal?.throwIfAborted();
     const b = busMap.get(nodeId)!;
-    if (b.muted) continue;
-    const { left: bL, right: bR } = await processRack(
-      `bus:${nodeId}`, nodeBufL.get(nodeId)!, nodeBufR.get(nodeId)!, b.inserts, b.dspChain, b.vstInserts,
-    );
-    const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
-    const busGain = faderToGain(b.volume);
-    const gL = (busGain ?? 1) * pL;
-    const gR = (busGain ?? 1) * pR;
-    for (let i = 0; i < renderFrames; i++) { bL[i] *= gL; bR[i] *= gR; }
-    const dest = b.targetBusId && busMap.has(b.targetBusId) ? b.targetBusId : 'master';
-    const dly = new StereoDelayLine(plan.pathDelayCompensation[`bus:${nodeId}->${dest}`] ?? 0);
-    const outTmpL = new Float32Array(renderFrames);
-    const outTmpR = new Float32Array(renderFrames);
-    dly.process(bL, bR, outTmpL, outTmpR);
-    const accL = nodeBufL.get(dest)!;
-    const accR = nodeBufR.get(dest)!;
-    for (let i = 0; i < renderFrames; i++) { accL[i] += outTmpL[i]; accR[i] += outTmpR[i]; }
+    if (!b.muted) {
+      const { left: bL, right: bR } = await processRack(
+        `bus:${nodeId}`, nodeBufL.get(nodeId)!, nodeBufR.get(nodeId)!, b.inserts, b.dspChain, b.vstInserts,
+      );
+      const [pL, pR] = equalPowerPanGains(b.pan ?? 0);
+      const busGain = faderToGain(b.volume);
+      const gL = (busGain ?? 1) * pL;
+      const gR = (busGain ?? 1) * pR;
+      const dest = b.targetBusId && busMap.has(b.targetBusId) ? b.targetBusId : 'master';
+      const dly = new StereoDelayLine(plan.pathDelayCompensation[`bus:${nodeId}->${dest}`] ?? 0);
+      const accL = nodeBufL.get(dest)!;
+      const accR = nodeBufR.get(dest)!;
+      for (let pos = 0; pos < renderFrames; pos += blockSize) {
+        opts.signal?.throwIfAborted();
+        const n = Math.min(blockSize, renderFrames - pos);
+        const l = bL.subarray(pos, pos + n);
+        const r = bR.subarray(pos, pos + n);
+        busScratchL.fill(0, 0, n);
+        busScratchR.fill(0, 0, n);
+        for (let i = 0; i < n; i++) { l[i] *= gL; r[i] *= gR; }
+        dly.process(l, r, busScratchL.subarray(0, n), busScratchR.subarray(0, n));
+        for (let i = 0; i < n; i++) {
+          accL[pos + i] += busScratchL[i];
+          accR[pos + i] += busScratchR[i];
+        }
+      }
+    }
+    // Topological order guarantees that no later node writes to this bus.
+    nodeBufL.delete(nodeId);
+    nodeBufR.delete(nodeId);
   }
 
   const { left: mL, right: mR } = await processRack(
