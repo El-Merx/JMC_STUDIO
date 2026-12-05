@@ -164,3 +164,7 @@ La exportación por rango del grafo SIGNAL ahora procesa el historial desde el i
 ## Continuación · Vista previa adaptativa con proxies
 
 Se añade un modo optativo en el monitor CANVAS V que prepara proxies cuando el transporte está detenido y hay al menos cuatro cámaras con audio PCM independiente. Cada derivado conserva la duración verificada, no lleva audio y queda limitado a 854×480, 128 MiB por archivo y 256 MiB de caché cliente. Se procesa uno a la vez, se cancela al iniciar el transporte y se mantienen los originales en caso de error. En Windows FFmpeg intenta D3D11VA, con retorno a CPU si falla; no se promete aceleración en hardware no medido. La exportación continúa utilizando los medios originales. Se incluye prueba FFmpeg de resolución, duración, número de cuadros y conservación del archivo fuente. Pendientes CI y prueba física prolongada con cuatro/ocho tomas; no se afirma que el modo adaptativo resuelva todas las caídas de cuadros. El ajuste original continúa como predeterminado para conservar compatibilidad. Solo distribuir la última compilación aprobada de 4.1.3.
+
+## Corrección de contrato de versión de pruebas
+
+La primera ejecución de empaquetado 47476283129 detectó expectativas de versión 4.1.2 obsoletas en unified-core-recovery y unified-workflow-354. Se actualizan las dos comprobaciones y la expectativa de versión HTTP de server-security a 4.1.3, sin eliminar aserciones ni cambiar umbrales. Sigue siendo obligatorio superar CI y las pruebas del instalador. Solo distribuir el artefacto de la última revisión aprobada.
