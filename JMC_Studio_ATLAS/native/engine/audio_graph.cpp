@@ -582,16 +582,8 @@ bool AudioGraphEngine::setInsertBypass(int32_t trackId, int slotIndex, bool bypa
         auto* t = findTrackLocked(trackId);
         if (!t || slotIndex < 0 || slotIndex >= static_cast<int>(t->insertBypassed.size())) return false;
         if (t->insertBypassed[static_cast<size_t>(slotIndex)] == desired) return true;
-        // Fast path: if the plugin has 0 latency, toggling bypass does not change PDC — no RT callback skip needed!
-        const bool zeroLat = static_cast<size_t>(slotIndex) >= t->inserts.size() ||
-                             !t->inserts[static_cast<size_t>(slotIndex)] ||
-                             t->inserts[static_cast<size_t>(slotIndex)]->latencySamples() == 0;
-        if (zeroLat) {
-            t->insertBypassed[static_cast<size_t>(slotIndex)] = desired;
-            return true;
-        }
     }
-    // The RT reader and PDC computation must observe the same bypass state when latency changes.
+    // The RT reader and PDC computation must observe the same bypass state without data races.
     structuralEditInProgress_.store(true, std::memory_order_seq_cst);
     while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
     bool ok = false;

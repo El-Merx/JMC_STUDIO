@@ -259,6 +259,7 @@ export function HardwareModal({
                 const camLabel = selectedCam?.label || '';
                 const kind = detectCameraSourceKind(camLabel);
                 const kindLabel = kind === 'scrcpy' ? 'SCRCPY / Móvil' : kind === 'obs_virtual' ? 'OBS Virtual Camera' : 'Cámara física';
+                const hasCalibration = typeof settings.videoLatencyByDeviceMs?.[camKey] === 'number';
                 const currentMs = resolveVideoDeviceLatencyMs(settings.videoDeviceId, camLabel, settings.videoLatencyByDeviceMs);
                 const setCamLatency = (ms: number) => {
                   const clamped = Math.max(-500, Math.min(1000, Math.round(ms)));
@@ -273,9 +274,11 @@ export function HardwareModal({
                   <div className="mt-2 p-2.5 rounded bg-[#0B0D11] border border-[#252B37] space-y-1.5" data-testid="camera-latency-comp">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="text-[#D4D4D8] font-medium">
-                        Compensación de retraso de imagen · <span className="text-jmc-accent">{kindLabel}</span>
+                        Compensación calibrada de imagen · <span className="text-jmc-accent">{kindLabel}</span>
                       </span>
-                      <output className="font-mono text-xs text-white">{currentMs >= 0 ? `+${currentMs}` : currentMs} ms</output>
+                      <output className="font-mono text-xs text-white">
+                        {currentMs >= 0 ? `+${currentMs}` : currentMs} ms {!hasCalibration ? '(sin calibrar)' : '(calibrada)'}
+                      </output>
                     </div>
                     <input
                       type="range"
@@ -288,11 +291,8 @@ export function HardwareModal({
                       className="w-full accent-jmc-accent"
                     />
                     <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                      <button type="button" onClick={() => setCamLatency(0)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">0 ms</button>
-                      <button type="button" onClick={() => setCamLatency(45)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">Física (45 ms)</button>
-                      <button type="button" onClick={() => setCamLatency(100)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">OBS Virtual (100 ms)</button>
-                      <button type="button" onClick={() => setCamLatency(140)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">SCRCPY (140 ms)</button>
-                      <span className="text-[#8C95A6] ml-auto">Solo adelanta imagen; no altera el audio.</span>
+                      <button type="button" onClick={() => setCamLatency(0)} className="px-1.5 py-0.5 rounded bg-[#161B24] border border-[#2D3545] text-[#CBD5E1] hover:text-white">Restablecer 0 ms</button>
+                      <span className="text-[#8C95A6] ml-auto">Se aplica solo si calibras este dispositivo; nunca altera el audio.</span>
                     </div>
                   </div>
                 );

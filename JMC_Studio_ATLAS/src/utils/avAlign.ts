@@ -58,9 +58,14 @@ export function defaultVideoLatencyMsForCamera(label?: string | null): number {
  return 45;
 }
 
+/**
+ * Resolve per-device video image delay compensation (ms).
+ * Never imposes an automatic uncalibrated delay: returns 0 ms until the user
+ * calibrates or explicitly configures compensation for this device.
+ */
 export function resolveVideoDeviceLatencyMs(
  deviceId: string | null | undefined,
- label: string | null | undefined,
+ _label: string | null | undefined,
  overrides?: Record<string, number> | null
 ): number {
  const key = deviceId && deviceId.trim() ? deviceId.trim() : '__default__';
@@ -68,5 +73,5 @@ export function resolveVideoDeviceLatencyMs(
  if (typeof raw === 'number' && Number.isFinite(raw)) {
   return Math.max(-500, Math.min(1000, Math.round(raw)));
  }
- return defaultVideoLatencyMsForCamera(label);
+ return 0;
 }

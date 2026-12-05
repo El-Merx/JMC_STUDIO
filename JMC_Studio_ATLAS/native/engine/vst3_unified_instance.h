@@ -256,7 +256,6 @@ private:
     std::atomic<bool> rtAudioProduced_{false};
     std::atomic<uint64_t> rtOutputParamUpdates_{0};
     std::atomic<uint64_t> uiParamEditsReceived_{0};
-    uint64_t consecutiveSilentOutSamples_{0};
 };
 
 // Ensure Steinberg PluginContextFactory is initialized once with HostApplication.

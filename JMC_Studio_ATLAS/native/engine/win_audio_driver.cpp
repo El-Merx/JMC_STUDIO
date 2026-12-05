@@ -419,16 +419,20 @@ private:
     }
 
     static void onBufferSwitch(int32_t index, asio_abi::Bool) {
-        // Ensure ASIO callback thread runs at Windows MMCSS Pro Audio Critical priority (UMC1820 / low-latency monitoring)
-        thread_local bool mmcssBoosted = false;
-        if (!mmcssBoosted) {
-            DWORD taskIndex = 0;
-            HANDLE hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
-            if (hTask) {
-                AvSetMmThreadPriority(hTask, AVRT_PRIORITY_CRITICAL);
+        // RAII MMCSS Pro Audio Critical priority for ASIO callback thread (reverts cleanly on thread exit)
+        struct ThreadMmcssGuard {
+            HANDLE hTask = nullptr;
+            ThreadMmcssGuard() noexcept {
+                DWORD taskIndex = 0;
+                hTask = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+                if (hTask) AvSetMmThreadPriority(hTask, AVRT_PRIORITY_CRITICAL);
             }
-            mmcssBoosted = true;
-        }
+            ~ThreadMmcssGuard() noexcept {
+                if (hTask) AvRevertMmThreadCharacteristics(hTask);
+            }
+        };
+        thread_local ThreadMmcssGuard mmcssGuard;
+        (void)mmcssGuard;
 
         AsioPhysicalDriver* self = g_activeAsio;
         if (!self || !self->running_.load(std::memory_order_acquire)) return;
@@ -461,7 +465,7 @@ private:
                 case asio_abi::kInt32LSB:
                 case asio_abi::kFloat32LSB: return 4;
                 case asio_abi::kFloat64LSB: return 8;
-                default: return 4;
+                default: return 0;
             }
         };
 
@@ -474,8 +478,8 @@ private:
                                   frames,
                                   self->outPlanar_[static_cast<size_t>(o)].data());
             } else {
-                // Fast zero-fill for inactive hardware outputs (saves ~14ch float->int32 conversions per callback on UMC1820)
-                std::memset(dstBuf, 0, frames * sampleByteWidth(self->outTypes_[static_cast<size_t>(o)]));
+                const size_t w = sampleByteWidth(self->outTypes_[static_cast<size_t>(o)]);
+                if (w > 0) std::memset(dstBuf, 0, frames * w);
             }
         }
         if (self->drv_) self->drv_->outputReady();

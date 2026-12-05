@@ -210,18 +210,18 @@ test('Fix 1: Offline master mix honors legacyEq (lowGain/midGain/highGain), lega
   assert.equal(rFull.end, 4.0);
 });
 
-test('Fix 5: Camera source detection & per-device video latency compensation (Physical, SCRCPY, OBS Virtual) never alter audio', () => {
+test('Fix 5: Camera source detection & calibration-based per-device video latency compensation (0 ms until calibrated) never alter audio', () => {
   assert.equal(detectCameraSourceKind('OBS Virtual Camera'), 'obs_virtual');
   assert.equal(detectCameraSourceKind('scrcpy virtual cam (Pixel)'), 'scrcpy');
   assert.equal(detectCameraSourceKind('Logitech C920 HD Pro Webcam'), 'physical');
 
-  assert.equal(defaultVideoLatencyMsForCamera('OBS Virtual Camera'), 100);
-  assert.equal(defaultVideoLatencyMsForCamera('scrcpy'), 140);
-  assert.equal(defaultVideoLatencyMsForCamera('Logitech C920'), 45);
+  // Uncalibrated devices must return 0 ms (never impose an automatic delay)
+  assert.equal(resolveVideoDeviceLatencyMs('cam-obs', 'OBS Virtual Camera', {}), 0);
+  assert.equal(resolveVideoDeviceLatencyMs('cam-scrcpy', 'scrcpy', {}), 0);
+  assert.equal(resolveVideoDeviceLatencyMs('cam-usb', 'Logitech C920', {}), 0);
 
-  // Explicit per-device override takes precedence
+  // Explicit calibrated per-device value applies cleanly
   assert.equal(resolveVideoDeviceLatencyMs('cam-obs', 'OBS Virtual Camera', { 'cam-obs': 185 }), 185);
-  assert.equal(resolveVideoDeviceLatencyMs('cam-obs', 'OBS Virtual Camera', {}), 100);
 
   // visualPlan advances ONLY video mediaTimeSec by videoAdvanceMs without changing syncOffsetMs
   const fakeTrack = {

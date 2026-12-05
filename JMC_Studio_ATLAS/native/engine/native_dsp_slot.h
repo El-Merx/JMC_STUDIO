@@ -114,14 +114,34 @@ class NativeDspSlot {
     std::array<DelayStage, 2> apsL{}, apsR{};
     std::vector<float> delayL, delayR, lookL, lookR, dryL, dryR, dryLookL, dryLookR;
     int delayIdx = 0, lookIdx = 0;
-    // Double-buffered param banks for lock-free RT reads while control thread updates knobs
-    std::array<std::vector<std::pair<std::string, double>>, 2> paramBanks_;
-    std::atomic<uint32_t> activeBank_{0};
+    static constexpr std::array<const char*, 48> kParamKeys{{
+        "lowFreq", "lowGain", "midFreq", "midGain", "midQ", "highFreq", "highGain",
+        "b63", "b160", "b400", "b1k", "b2k5", "b6k3", "b12k",
+        "freq", "q", "threshold", "ratio", "attackMs", "releaseMs", "makeupDb",
+        "ceilingDb", "driveDb", "rangeDb", "amount", "roomSize", "damping", "preDelayMs",
+        "timeMs", "feedback", "pingPong", "toneHz", "rateHz", "depthMs", "minHz", "maxHz",
+        "drive", "bias", "outputDb", "attack", "sustain", "width", "monoBassHz",
+        "invertL", "invertR", "swapLR", "gainDb", "balance"
+    }};
+    static int paramIndex(const char* name) noexcept {
+        for (size_t i = 0; i < kParamKeys.size(); ++i) {
+            const char* a = kParamKeys[i];
+            const char* b = name;
+            while (*a && *a == *b) { ++a; ++b; }
+            if (*a == '\0' && *b == '\0') return static_cast<int>(i);
+        }
+        return -1;
+    }
+    // Race-free fixed atomic parameter table: zero std::vector access or allocation on RT thread.
+    std::array<std::atomic<double>, 48> paramValues_{};
+    std::array<std::atomic<uint8_t>, 48> paramPresent_{};
     std::atomic<bool> bypassed_{false};
     std::atomic<double> wet_{1.0};
     double param(const char* name, double fallback) const noexcept {
-        const auto& bank = paramBanks_[activeBank_.load(std::memory_order_acquire) & 1u];
-        for (const auto& p : bank) if (p.first == name) return p.second;
+        const int idx = paramIndex(name);
+        if (idx >= 0 && paramPresent_[static_cast<size_t>(idx)].load(std::memory_order_acquire) != 0) {
+            return paramValues_[static_cast<size_t>(idx)].load(std::memory_order_relaxed);
+        }
         return fallback;
     }
 
@@ -155,8 +175,11 @@ public:
     NativeDspSlot(const std::string& type, double sampleRate, int blockSize,
                   const std::vector<std::pair<std::string, double>>& params)
         : type_(parseKind(type)), fs(sampleRate), dryL(blockSize), dryR(blockSize) {
-        paramBanks_[0] = params;
-        paramBanks_[1] = params;
+        for (size_t i = 0; i < paramValues_.size(); ++i) {
+            paramValues_[i].store(0.0, std::memory_order_relaxed);
+            paramPresent_[i].store(0, std::memory_order_relaxed);
+        }
+        setParamsCopy(params);
         if (type_ == Kind::delay || type_ == Kind::chorus || type_ == Kind::flanger) {
             delayL.resize(static_cast<size_t>(std::ceil(fs * 2)) + 16);
             delayR.resize(delayL.size());
@@ -184,16 +207,23 @@ public:
         }
     }
 
-    // Lock-free parameter update: control thread writes inactive bank and flips atomic index.
+    // 100% race-free atomic parameter update: safe under arbitrary concurrent RT reads.
     void setParams(std::vector<std::pair<std::string, double>>& params) noexcept {
-        const uint32_t cur = activeBank_.load(std::memory_order_relaxed) & 1u;
-        const uint32_t next = cur ^ 1u;
-        paramBanks_[next].swap(params);
-        activeBank_.store(next, std::memory_order_release);
+        setParamsCopy(params);
     }
-    void setParamsCopy(const std::vector<std::pair<std::string, double>>& params) {
-        auto copy = params;
-        setParams(copy);
+    void setParamsCopy(const std::vector<std::pair<std::string, double>>& params) noexcept {
+        std::array<uint8_t, 48> seen{};
+        for (const auto& p : params) {
+            const int idx = paramIndex(p.first.c_str());
+            if (idx >= 0) {
+                paramValues_[static_cast<size_t>(idx)].store(p.second, std::memory_order_relaxed);
+                paramPresent_[static_cast<size_t>(idx)].store(1, std::memory_order_release);
+                seen[static_cast<size_t>(idx)] = 1;
+            }
+        }
+        for (size_t i = 0; i < paramPresent_.size(); ++i) {
+            if (!seen[i]) paramPresent_[i].store(0, std::memory_order_release);
+        }
     }
     void setBypassed(bool b) noexcept { bypassed_.store(b, std::memory_order_release); }
     bool isBypassed() const noexcept { return bypassed_.load(std::memory_order_acquire); }
