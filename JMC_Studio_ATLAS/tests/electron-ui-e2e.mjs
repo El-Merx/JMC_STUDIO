@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import assert from 'node:assert/strict';
 
 function argVal(flag, fallback = '') {
   const idx = process.argv.indexOf(flag);
@@ -20,6 +21,15 @@ const electronExe = argVal('--electron', process.env.JMC_ELECTRON_EXE || '');
 const appDir = argVal('--app', process.env.JMC_APP_DIR || process.cwd());
 const evidenceDir = argVal('--evidence', path.join(process.cwd(), 'ci-evidence'));
 const cdpPort = Number(argVal('--cdp-port', String(19222 + Math.floor(Math.random() * 500))));
+const benchmarkFixture = argVal('--benchmark-fixture');
+const benchmarkSampleMs = Number(argVal('--benchmark-sample-ms', '12000'));
+const benchmarkRepetitions = Number(argVal('--benchmark-repetitions', '3'));
+if (benchmarkFixture) {
+  assert.ok(fs.existsSync(benchmarkFixture),'Missing benchmark fixture');
+  assert.ok(Number.isInteger(benchmarkSampleMs)&&benchmarkSampleMs>=10000&&benchmarkSampleMs<=60000);
+  assert.ok(Number.isInteger(benchmarkRepetitions)&&benchmarkRepetitions>=2&&benchmarkRepetitions<=5);
+}
+const reportFilename = benchmarkFixture ? 'electron-multivideo-benchmark.json' : 'electron-ui-e2e.json';
 
 if (!electronExe || !fs.existsSync(electronExe)) {
   console.error(`ERROR: Electron executable not found: "${electronExe}"`);
@@ -61,7 +71,7 @@ class CdpClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`CDP timeout on ${method}`));
-      }, 20000);
+      }, benchmarkFixture ? benchmarkSampleMs + 30000 : 20000);
       this.pending.set(id, {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
@@ -175,6 +185,8 @@ async function setViewport(cdp, width, height) {
 
 const report = {
   startedAt: new Date().toISOString(),
+  mode: benchmarkFixture ? 'synthetic-multivideo-software-decode' : 'functional-integration',
+  ...(benchmarkFixture ? {fixture: path.basename(benchmarkFixture), sampleMs: benchmarkSampleMs,repetitions:benchmarkRepetitions,gpuDisabled:true} : {}),
   electronExe,
   appDir,
   steps: [],
@@ -219,6 +231,73 @@ try {
 
   // Set realistic desktop viewport 1366x768 (Section 13) for visual verification
   await setViewport(cdp, 1366, 768);
+
+  if (benchmarkFixture) {
+    await cdp.send('DOM.enable');
+    await cdp.eval(`document.querySelector('[data-testid="nav-ws-record"]').click();true;`);
+    await waitUntil(cdp,`document.querySelector('.canvas-v5')?.dataset.workspace==='record'`,'Benchmark capture workspace');
+    await cdp.eval(`(() => {
+      const control=document.querySelector('[aria-label="Preconteo de ensayo"]');
+      if(!control)throw Error('Rehearsal control missing');
+      control.value='off';control.dispatchEvent(new Event('change',{bubbles:true}));
+      window.JMCOrigin.setProfile({name:'Balanced'});
+      return true;
+    })()`);
+    const samples = [];
+    for (const count of [4,8]) {
+      await cdp.eval(`document.querySelector('button[aria-label="Plantilla de ${count} cuadros"]').click();true;`);
+      await waitUntil(cdp,`document.querySelector('[data-testid="multitrack-stage"]').dataset.template==='${count}'`,'Benchmark grid '+count);
+      for(let index=0;index<count;index++){
+        const tile='[data-testid="video-tile-'+index+'"]';
+        const {root}=await cdp.send('DOM.getDocument');
+        const {nodeId}=await cdp.send('DOM.querySelector',{nodeId:root.nodeId,selector:tile+' input[type=file]'});
+        assert.ok(nodeId,'Missing camera upload '+index);
+        await cdp.send('DOM.setFileInputFiles',{nodeId,files:[path.resolve(benchmarkFixture)]});
+        await waitUntil(cdp,`document.querySelector(${JSON.stringify(tile)})?.dataset.hasTake==='true' && document.querySelector(${JSON.stringify(tile+' video')})?.readyState>=2`,'Fixture loaded for camera '+index,60000);
+      }
+      for(let repetition=1;repetition<=benchmarkRepetitions;repetition++){
+        await cdp.eval(`document.querySelector('.canvas-transport button[aria-label^="Reproducir"]').click();true;`);
+        await waitUntil(cdp,`document.querySelector('.canvas-v5').dataset.transport==='playing' &&
+          [...document.querySelectorAll('[data-testid="multitrack-stage"] video')].filter(v=>!v.paused&&!v.seeking&&v.currentTime>.15).length===${count}`,'All benchmark videos playing',60000);
+        const metrics=await cdp.eval(`new Promise((resolve,reject)=>{
+          const videos=[...document.querySelectorAll('[data-testid="multitrack-stage"] video')];
+          if(videos.length!==${count}||videos.some(v=>v.duration-v.currentTime<${benchmarkSampleMs}/1000+1)){reject(Error('Insufficient continuous fixture duration'));return;}
+          const start=videos.map(v=>v.currentTime);let seeks=0;
+          const onSeek=()=>seeks++;
+          videos.forEach(v=>v.addEventListener('seeking',onSeek));
+          window.JMCOrigin.createBenchmark(result=>{
+            videos.forEach(v=>v.removeEventListener('seeking',onSeek));
+            resolve({...result,seeks,mediaAdvanceSec:videos.map((v,i)=>v.currentTime-start[i]),allPlaying:videos.every(v=>!v.paused&&!v.ended),transport:document.querySelector('.canvas-v5').dataset.transport});
+          },${benchmarkSampleMs});
+        })`);
+        assert.equal(metrics.videos.length,count,'All camera counters must be measured');
+        assert.ok(metrics.videos.every(v=>v.frames>0&&!v.counterReset),'Invalid video frame counters');
+        assert.equal(metrics.visibilityChanges,0);
+        assert.equal(metrics.profileChanged,false);
+        assert.equal(metrics.allPlaying,true,'Playback interrupted during measurement');
+        assert.equal(metrics.transport,'playing');
+        assert.ok(metrics.mediaAdvanceSec.every(s=>s>0),'Every camera must advance');
+        const entry={concurrentVideos:count,repetition,...metrics};
+        samples.push(entry);
+        recordStep('multivideo_sample',entry);
+        await cdp.eval(`document.querySelector('.canvas-transport button[aria-label^="Detener"]').click();true;`);
+        await waitUntil(cdp,`document.querySelector('.canvas-v5').dataset.transport==='stopped' &&
+          [...document.querySelectorAll('[data-testid="multitrack-stage"] video')].every(v=>v.paused&&!v.seeking&&v.currentTime<.1)`,'Benchmark stop settled');
+      }
+    }
+    report.samples=samples;
+    report.summary=[4,8].map(count=>{
+      const rows=samples.filter(s=>s.concurrentVideos===count);
+      const median=values=>{const x=[...values].sort((a,b)=>a-b);return x.length%2?x[Math.floor(x.length/2)]:(x[x.length/2-1]+x[x.length/2])/2;};
+      return {concurrentVideos:count,runs:rows.length,
+        medianDropped:median(rows.map(s=>s.videos.reduce((n,v)=>n+v.dropped,0))),
+        medianSeeks:median(rows.map(s=>s.seeks)),
+        medianDroppedPercent:median(rows.map(s=>100*s.videos.reduce((n,v)=>n+v.dropped,0)/s.videos.reduce((n,v)=>n+v.frames,0))),
+        frameIntervalP95Ms:rows.map(s=>s.frameIntervalP95Ms),
+        jsHeapEndBytes:rows.map(s=>s.jsHeapEndBytes)};
+    });
+    console.log('[ELECTRON-E2E] MULTIVIDEO SUMMARY: '+JSON.stringify(report.summary));
+  } else {
 
   // 1. Verify Home screen + ATLAS 3.5.3 Flagship Glass Shell (Unified 56px Topbar, 7-workspace pill nav, full-width workspace, 28px Status Bar)
   const homeInfo = await waitUntil(
@@ -929,15 +1008,16 @@ try {
   recordStep('projects_modal_sqlite_reopen', { insertsRestored: true, midiRestored: true });
 
 
+  } // functional integration or dedicated multivideo benchmark
   report.ok = true;
   report.finishedAt = new Date().toISOString();
-  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.json'), JSON.stringify(report, null, 2));
+  fs.writeFileSync(path.join(evidenceDir, reportFilename), JSON.stringify(report, null, 2));
   cdp.close();
 } catch (err) {
   report.error = err instanceof Error ? err.message : String(err);
   report.stderrTail = stderrTail;
   report.finishedAt = new Date().toISOString();
-  fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.json'), JSON.stringify(report, null, 2));
+  fs.writeFileSync(path.join(evidenceDir, reportFilename), JSON.stringify(report, null, 2));
   console.error('[ELECTRON-E2E] FAILED:', report.error);
   process.exitCode = 1;
 } finally {
