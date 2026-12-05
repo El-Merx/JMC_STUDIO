@@ -24,6 +24,7 @@ import { formatMsOffset, formatTimecode } from '../utils/audioMath';
 
 interface VideoTileProps {
   track: TrackState;
+  previewUrl?: string;
   index: number;
   isArmed: boolean;
   isVisualSelected?: boolean;
@@ -55,6 +56,7 @@ interface VideoTileProps {
 
 function VideoTileInner({
   track,
+  previewUrl,
   index,
   isArmed,
   isVisualSelected=false,
@@ -142,7 +144,7 @@ function VideoTileInner({
     return () => {
       onVideoElementMount(track.id, null);
     };
-  }, [track.id, track.videoUrl, onVideoElementMount]);
+  }, [track.id, track.videoUrl, previewUrl, onVideoElementMount]);
 
   const commitName = () => {
     const trimmed = draftName.trim();
@@ -198,7 +200,7 @@ function VideoTileInner({
       {track.videoUrl && !track.audioOnly && (
         <video
           ref={recordedVideoRef}
-          src={track.videoUrl ?? undefined}
+          src={track.audioBuffer && previewUrl ? previewUrl : track.videoUrl ?? undefined}
           muted={Boolean(track.audioBuffer)}
           playsInline
           preload="auto"

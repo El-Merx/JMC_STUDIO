@@ -18,6 +18,10 @@ export function validateSource(p,config){requireValue(p&&int(p.width,2,MAX_VELOC
 export function decoderArgs(file,p,fps){return [...prefix,'-threads','2','-protocol_whitelist','file,pipe','-format_whitelist','matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,flv,ogg','-i',file,'-map','0:v:0','-an','-sn','-dn','-filter_threads','1','-vf',`setpts=PTS-STARTPTS-(${p.offset.toFixed(9)})/TB,fps=fps=${fps}:start_time=0:round=up,tpad=stop_mode=clone:stop=-1,scale=${p.width}:${p.height}:flags=bicubic,format=rgba`,'-frames:v',String(p.count),'-c:v','rawvideo','-threads','1','-f','rawvideo','pipe:1'];}
 const encoders={nvenc:'h264_nvenc',qsv:'h264_qsv',amf:'h264_amf',cpu:'libx264'};
 function codecArgs(kind,p){return ['-c:v',encoders[kind],...(kind==='nvenc'?['-preset','p4','-rc','vbr']:kind==='qsv'?['-preset','veryfast']:kind==='amf'?[]:['-preset','veryfast','-threads','4']),'-b:v',String(p.videoRate),'-maxrate',String(p.videoRate*2),'-bufsize',String(p.videoRate*2),'-g',String(p.fps*2),'-pix_fmt',(kind==='qsv'||kind==='amf')?'nv12':'yuv420p'];}
+/** Preview proxies are silent, bounded-size derivatives; original media is never modified. */
+export function previewProxyArgs(input,output,hardware=false){
+ return [...prefix,'-threads','2','-protocol_whitelist','file,pipe','-format_whitelist','matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,flv,ogg',...(hardware?['-hwaccel','d3d11va']:[]),'-i',input,'-map','0:v:0','-an','-sn','-dn','-filter_threads','1','-vf',"setpts=PTS-STARTPTS,scale=w='min(854,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",'-fps_mode','passthrough','-c:v','libx264','-preset','veryfast','-crf','24','-threads','2','-pix_fmt','yuv420p','-movflags','+faststart',output];
+}
 export function encoderArgs(p,kind,out){return [...prefix,'-f','rawvideo','-pixel_format','rgba','-video_size',`${p.width}x${p.height}`,'-framerate',String(p.fps),'-i','pipe:0','-an','-filter_threads','2',...codecArgs(kind,p),'-frames:v',String(p.count),'-movflags','+faststart',out];}
 function execute(exe,args,{timeout=30000,job}={}){return new Promise((resolve,reject)=>{if(job?.cancelled){reject(Error('Render cancelado.'));return;}const trace=traceProcess(exe,args,{jobId:job?.id});const c=spawn(exe,args,{windowsHide:true,stdio:['ignore','pipe','pipe'],env:childEnv()});job?.children.add(c);let out='',err='',timed=false,spawnError=null;const timer=setTimeout(()=>{timed=true;c.kill('SIGKILL');},timeout);c.stdout.on('data',x=>{trace.write('stdout',x);out=(out+x).slice(-256000);});c.stderr.on('data',x=>{trace.write('stderr',x);err=(err+x).slice(-4000);});c.once('error',e=>{spawnError=e;});c.once('close',async(code,signal)=>{clearTimeout(timer);job?.children.delete(c);try{await trace.finish(code,signal,spawnError?.message|| (timed?'timeout':null));if(code===0&&!timed&&!job?.cancelled&&!spawnError)resolve(out);else reject(Error((spawnError?.message||(timed?'Tiempo de espera FFmpeg agotado.':job?.cancelled?'Render cancelado.':err.trim()||`FFmpeg código ${code}`))+' | Log: '+trace.file));}catch(e){reject(e);}});});}
 async function binaries(){const ext=win?'.exe':'';let config={};if(win){try{config=JSON.parse((await readFile(path.join(process.env.LOCALAPPDATA||'','JMCStudioAtlas','ffmpeg-config.json'),'utf8')).replace(/^\uFEFF/,''));}catch{}}const ff=process.env.JMC_FFMPEG||config.ffmpeg||'ffmpeg',fp=process.env.JMC_FFPROBE||config.ffprobe||(path.isAbsolute(ff)?path.join(path.dirname(ff),'ffprobe'+ext):'ffprobe');try{const v=await execute(ff,['-version'],{timeout:5000});await execute(fp,['-version'],{timeout:5000});return {ff,fp,version:v.split('\n')[0]};}catch{return null;}}
@@ -59,7 +63,7 @@ async function runIsolatedVelocityPipe(job,s,output,mask){
  const piped=pipeline(dec.c.stdout,enc.c.stdin).catch(err=>{try{dec.c.kill('SIGKILL');}catch{}try{enc.c.kill('SIGKILL');}catch{}throw err;});
  await Promise.all([piped,dec.done,enc.done]);
 }
-export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;let busyRequest=false;const jobs=new Map();
+export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;let busyRequest=false;let proxyJob=null;const jobs=new Map();
  async function remove(j){if(j.removing)return j.removing;j.cancelled=true;j.removing=(async()=>{const waits=[...j.pending];for(const c of j.children){waits.push(new Promise(r=>c.once('close',r)));try{c.kill('SIGKILL');}catch{}c.stdin?.destroy();c.stdout?.destroy();}await Promise.race([Promise.allSettled(waits),new Promise(r=>setTimeout(r,3000).unref())]);if(j.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150}).catch(()=>{});jobs.delete(j.id);if(current===j)current=null;})();return j.removing;}
  function expire(){const j=current;if(j&&Date.now()-j.touched>10*60*1000)void remove(j);}
  const timer=setInterval(expire,60000);timer.unref();void cleanAtlasJobs(root).catch(()=>{});
@@ -78,8 +82,38 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
     return;
    }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
   }
+  if(url.pathname==='/api/native-render/proxy'&&req.method==='POST'){
+   if(current||busyRequest||proxyJob)return send(res,409,{message:'Motor de video ocupado.'});
+   const j={id:randomUUID(),children:new Set(),cancelled:false};
+   j.cancel=()=>{j.cancelled=true;for(const child of j.children){try{child.kill('SIGKILL');}catch{}}};
+   proxyJob=j;let dir;
+   res.once('close',()=>{if(!res.writableEnded)j.cancel();});
+   try{
+    const bin=await binaries();if(!bin)return send(res,503,{message:'FFmpeg no disponible.'});
+    if(j.cancelled)throw Error('Proxy cancelado.');
+    dir=await createAtlasJobDirectory(root,'proxy-');
+    const input=path.join(dir,'source.media'),output=path.join(dir,'preview.mp4');
+    await upload(req,input,MAX_SOURCE);
+    const before=await inspect(bin,input,j),v=before.streams.find(s=>s.codec_type==='video');
+    const duration=Number(v?.duration)||Number(before.format?.duration);
+    requireValue(v&&Number.isFinite(duration)&&duration>0&&duration<=MAX_VELOCITY_SECONDS,'No se pudo verificar la duración del video original.');
+    let decode='cpu';
+    if(win){
+     try{await execute(bin.ff,previewProxyArgs(input,output,true),{timeout:300000,job:j});decode='d3d11va';}
+     catch(error){if(j.cancelled)throw error;await rm(output,{force:true});}
+    }
+    if(decode==='cpu')await execute(bin.ff,previewProxyArgs(input,output),{timeout:300000,job:j});
+    const after=await inspect(bin,output,j),pv=after.streams.find(s=>s.codec_type==='video');
+    const proxyDuration=Number(pv?.duration)||Number(after.format?.duration);
+    requireValue(pv&&pv.width>0&&pv.height>0&&pv.width<=854&&pv.height<=480&&!after.streams.some(s=>s.codec_type==='audio')&&Number.isFinite(proxyDuration)&&Math.abs(proxyDuration-duration)<=.15,'Proxy no conserva la duración o el formato visual.');
+    const size=(await stat(output)).size;
+    requireValue(size>0&&size<=128*1024*1024,'Proxy demasiado grande.');
+    res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':size,'Cache-Control':'no-store','X-JMC-Proxy-Decode':decode});
+    await pipeline(createReadStream(output),res);return;
+   }finally{if(dir)await rm(dir,{recursive:true,force:true}).catch(()=>{});if(proxyJob===j)proxyJob=null;}
+  }
   if(url.pathname==='/api/native-render'&&req.method==='POST'){
-   if(current||busyRequest)return send(res,409,{message:'Ya hay una exportación nativa en curso.'});busyRequest=true;
+   if(current||busyRequest)return send(res,409,{message:'Ya hay una exportación nativa en curso.'});proxyJob?.cancel();busyRequest=true;
    let j;let disconnected=false;res.once('close',()=>{if(!res.writableEnded){disconnected=true;if(j)void remove(j);}});try{const p=validateRender(JSON.parse((await readLimited(req,4096)).toString()));const bin=await binaries();if(disconnected)return;if(!bin)return send(res,503,{message:'FFmpeg/FFprobe no disponibles. Verifica la instalación precompilada o elige Motor preciso anterior.'});j={id:randomUUID(),p,bin,children:new Set(),pending:new Set(),sources:new Map(),cancelled:false,touched:Date.now(),written:0,dir:await createAtlasJobDirectory(root,'job-')};if(disconnected){await remove(j);return;}current=j;jobs.set(j.id,j);const selected=await chooseEncoder(bin,p,j);j.kind=selected.kind;j.encoderExe=selected.ff;return send(res,201,{id:j.id,encoder:j.kind,attempts:selected.attempts,version:bin.version,compatibility:selected.compatibility});}catch(e){if(j)await remove(j);throw e;}finally{busyRequest=false;}
   }
   const parts=url.pathname.split('/'),id=parts[3],action=parts[4],sourceId=parts[5];const j=jobs.get(id);if(!j||j.cancelled)return send(res,404,{message:'Render no disponible.'});j.touched=Date.now();
@@ -119,5 +153,5 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
   if(req.method==='GET'&&action==='download'&&j.result){res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':(await stat(j.output)).size,'Cache-Control':'no-store'});await pipeline(createReadStream(j.output),res);return;}
   return send(res,404,{message:'Operación no disponible.'});
  };
- return {handle:run,active:()=>!!current||busyRequest,close:()=>{clearInterval(timer);return current?remove(current):Promise.resolve();}};
+ return {handle:run,active:()=>!!current||busyRequest||!!proxyJob,close:()=>{clearInterval(timer);proxyJob?.cancel();return current?remove(current):Promise.resolve();}};
 }

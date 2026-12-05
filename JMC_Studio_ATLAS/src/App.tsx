@@ -9,6 +9,7 @@ import {mapSequential,recordingAnchor,uiInterval,shouldSuspendPreview,allowPrevi
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
 import { origin } from './utils/originRuntime';
+import { usePreviewProxies } from './hooks/usePreviewProxies';
 import * as ReactU1 from "react";
 import * as JsxU1 from "react/jsx-runtime";
 import {createDesktopExtras,captureRoute,inspectMidi,clearInspectedMidi,readRoute,streamMatches} from "./utils/desktopU1.mjs";
@@ -518,6 +519,8 @@ export default function App() {
   const referenceBeatGridRef = useRef<MeterBeatGrid | null>(null);
 
   const cameraTracks = useMemo(() => cameras(tracks, template), [tracks, template]);
+  const [proxyPreview,setProxyPreview]=useState(false);
+  const previewProxies=usePreviewProxies(cameraTracks,status,proxyPreview);
   // A user-selected single camera can release other PCM-backed video decoders.
   // Do not suspend media that supplies audio, or alter transport/capture timing.
   const singlePreviewTrackRef = useRef<number|null>(null);
@@ -4110,6 +4113,12 @@ export default function App() {
       {/* Main Multitrack Video Stage — Dominates 75%–85% of viewport */}
       <main ref={stageRef} hidden={workspace!=='record'&&(workspace!=='edit'||editMode==='audio')} aria-hidden={workspace!=='record'&&(workspace!=='edit'||editMode==='audio')} data-preview-full={fullPreview} data-preview-controls={previewControls} onPointerMove={()=>{if(fullPreview)revealPreviewControls();}} className="studio-workspace jmc-stage flex-1 min-h-0 flex flex-col items-center px-3 py-2 studio-stage-bg">
         {workspace==='edit'&&<div className="reset-monitor-head"><span>Monitor · {formatTimecode(currentTimeSec)}</span><div className="reset-monitor-scope" role="group" aria-label="Imagen del monitor"><button type="button" aria-pressed={monitorScope==='composition'} onClick={()=>setMonitorScope('composition')}>Composición</button><button type="button" disabled={!visualTrack} aria-pressed={monitorScope==='take'&&!!visualTrack} onClick={()=>setMonitorScope('take')}>Toma seleccionada</button></div><span>{aspectRatio} · {cameraTracks.length} cuadros</span>{editMode==='video'&&<button type="button" className="editor-fullscreen" disabled={['recording','counting_in','exporting'].includes(status)} onClick={()=>void toggleFullPreview()} title="Pantalla completa (Esc para salir)"><Maximize size={14}/> Pantalla completa</button>}</div>}
+        {!fullPreview&&<div className="flex w-full items-center justify-end gap-2 pb-1 text-xs">
+          <button type="button" className="flagship-btn sm" disabled={status!=='stopped'} aria-pressed={proxyPreview} title="Reduce la resolución de vista previa sin modificar la exportación. Solo tomas con audio PCM independiente." onClick={()=>setProxyPreview(v=>!v)}>
+            Vista previa: {proxyPreview?'Adaptativa':'Original'}
+          </button>
+          {proxyPreview&&<span className="mono" role="status">{previewProxies.busy?'Preparando proxies…':`${previewProxies.ready} optimizadas${previewProxies.failed?' · '+previewProxies.failed+' originales':''}`}</span>}
+        </div>}
         {/* Compact Waveform Timeline + Loop A-B + Armed Track Indicator */}
         <TimelineWaveformBar
           peaks={masterWaveformPeaks}
@@ -4156,6 +4165,7 @@ export default function App() {
                 <VideoTile
                   key={track.id}
                   track={track}
+                  previewUrl={previewProxies.urlFor(track)}
                   index={idx}
                   isArmed={track.id === armedTrackId}
                   isVisualSelected={track.id===(workspace==='edit'&&editMode==='video' ? visualTrack?.id : selectedTrackId)}
