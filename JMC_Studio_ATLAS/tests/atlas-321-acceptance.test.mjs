@@ -15,6 +15,7 @@ import {
   encodeStereoFloat32Wav,
   decodeWavToStereoFloat32,
   renderVstiTrackViaHost,
+  processVstChainViaHost,
   expandMidiClipForVsti,
 } from '../src/audio/vstGraphBridge.ts';
 
@@ -205,6 +206,20 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
     const ratio = wetRms / inRms;
     assert.ok(Math.abs(ratio - 0.5) < 0.03, `Expected -6.02 dB (~0.5x) via real VST3, got ${ratio.toFixed(4)}`);
     assert.equal(resWet.routing.totalMasterLatency, 64, 'Executed ChannelFX must report 64-sample PDC');
+
+    // Restoring a captured preset in a disposable renderer must not apply
+    // catalog defaults over the state or mutate the original live instance.
+    const originalUrl = `${srv.baseUrl}/api/vst3/instances/${fxInst.instanceId}`;
+    const original = (await (await fetch(originalUrl,{headers:H})).json()).instance;
+    assert.ok(original.stateBase64,'reference state must be captured after render');
+    const isolated = await processVstChainViaHost('track:1',[
+      {...vstSlot,stateChunkBase64:original.stateBase64,parameters:{}}
+    ],sineL,sineR,sr);
+    assert.ok(Math.abs(rms(isolated.left,2000,20000)/inRms-0.5)<0.03,'Captured -6 dB state must survive without explicit overrides');
+    const after = (await (await fetch(originalUrl,{headers:H})).json()).instance;
+    assert.deepEqual(after,original,'Export must not mutate the source instance');
+    const all = (await (await fetch(`${srv.baseUrl}/api/vst3/instances`,{headers:H})).json()).instances;
+    assert.ok(!all.some(i=>i.offlineRender),'Temporary instances must be removed');
 
     // The order in the channel rack must change real rendered PCM, not merely UI order.
     const drive = { id:'ordered-drive',type:'saturation',enabled:true,dryWet:100,params:{drive:30,bias:0} };

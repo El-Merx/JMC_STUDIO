@@ -36,6 +36,8 @@ const smartApi=smartEngineApi();
 let liveApi = null;
 const vstApi=vstHostApi({
   deviceManager,
+  captureTrackPluginState: (trackId, instanceId) =>
+    liveApi?.engine.captureTrackPluginState(trackId, instanceId) ?? {ok:true,stateBase64:null},
   onGuiParamChange: (inst, paramId, plainVal) => {
     if (!liveApi?.engine) return;
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);

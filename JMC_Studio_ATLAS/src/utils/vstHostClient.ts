@@ -169,6 +169,7 @@ export function createVst3Instance(opts: {
   stateBase64?: string | null;
   bypassed?: boolean;
   dryWet?: number;
+  offlineRender?: boolean;
 }) {
   return jsonFetch<{ ok: boolean; instance: HostedVstInstance }>('/api/vst3/instances', {
     method: 'POST',

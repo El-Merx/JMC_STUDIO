@@ -117,6 +117,26 @@ function createIncrementalDryWavWriter(filePath, sampleRate) {
   };
 }
 
+// Resolve by the current route identity, never by a cached catalog slot index.
+export function resolveNativeStateAddress(trackId, instanceId, ownerPid, midiRoute, monitorSession) {
+  if (!Number.isInteger(trackId) || trackId < 0 || !instanceId || ownerPid == null) return null;
+  const candidates = [];
+  if (midiRoute?.unifiedEngine && midiRoute.ownerPid === ownerPid &&
+      String(midiRoute.trackId) === String(trackId) && midiRoute.vstiInstanceId === instanceId && midiRoute.vstiPluginPath) {
+    candidates.push({trackId, isInstrument:true, slot:0});
+  }
+  if (monitorSession?.unifiedEngine && monitorSession.ownerPid === ownerPid &&
+      String(monitorSession.trackId) === String(trackId)) {
+    for (const insert of monitorSession.insertChain ?? []) {
+      if (insert.instanceId === instanceId && Number.isInteger(insert.slot) && insert.slot >= 0) {
+        candidates.push({trackId,isInstrument:false,slot:insert.slot});
+      }
+    }
+  }
+  if (candidates.length > 1) throw new Error('Identidad VST3 ambigua durante captura del estado.');
+  return candidates[0] ?? null;
+}
+
 export function createSignalLiveEngine({ resolveVstInstance = null, deviceManager = null } = {}) {
   function getUnifiedBridge() {
     if (!unifiedEngineActive || !deviceManager) return null;
@@ -2774,6 +2794,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
   }
 
   return {
+    async captureTrackPluginState(trackId, instanceId) {
+      const bridge = getUnifiedBridge();
+      if (!bridge) return {ok:true,stateBase64:null};
+      const address = resolveNativeStateAddress(trackId, instanceId, bridge.getPid(),
+        midiRoutes.get(String(trackId)), monitorSessions.get(String(trackId)));
+      if (!address) return {ok:true,stateBase64:null};
+      return bridge.capturePluginState(address);
+    },
     startMonitorSession,
     updateMonitorParams,
     syncMonitorParams,

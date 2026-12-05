@@ -637,8 +637,11 @@ export function vstHostApi(opts = {}) {
         const info = await pluginInfo(pluginPath, { classIndex, sampleRate: Number(body.sampleRate) || 48000 });
         if (!info.ok) return sendJson(res, 400, info);
 
+        // A disposable render instance restores the full state before applying
+        // explicitly requested overrides. Catalog defaults must not reset a preset.
+        const offlineRender = body.offlineRender === true;
         const params = {};
-        for (const pr of info.parameters || []) {
+        if (!offlineRender) for (const pr of info.parameters || []) {
           params[String(pr.id)] = pr.plain;
         }
         if (body.params && typeof body.params === 'object') {
@@ -664,7 +667,8 @@ export function vstHostApi(opts = {}) {
           bypassed: Boolean(body.bypassed),
           dryWet: Number.isFinite(Number(body.dryWet)) ? Math.max(0, Math.min(100, Number(body.dryWet))) : 100,
           stateBase64: typeof body.stateBase64 === 'string' ? body.stateBase64 : null,
-          trackId: body.trackId ?? null,
+          trackId: offlineRender ? null : body.trackId ?? null,
+          offlineRender,
           unifiedEngine: false,
           ownerPid: null,
           createdAt: Date.now(),
@@ -688,8 +692,13 @@ export function vstHostApi(opts = {}) {
           const scope = String(inst.trackId ?? '');
           const busId = scope === 'master' ? scope : scope.startsWith('bus:') ? scope.slice(4) : '';
           const bridge = getActiveUnifiedBridge();
-          if (!bridge || !busId) return sendJson(res, 200, { ok: true, stateBase64: null });
-          const captured = await bridge.captureRackState({ busId, instanceId: id });
+          if (!bridge) return sendJson(res, 200, { ok: true, stateBase64: null });
+          const tid = parseNumericTrackId(inst.trackId);
+          const captured = busId
+            ? await bridge.captureRackState({ busId, instanceId: id })
+            : tid >= 0 && typeof opts.captureTrackPluginState === 'function'
+              ? await opts.captureTrackPluginState(tid, id)
+              : {ok:true,stateBase64:null};
           if (!captured?.ok) return sendJson(res, captured?.code === 'rack_insert_missing' ? 404 : 409, captured);
           return sendJson(res, 200, captured);
         }

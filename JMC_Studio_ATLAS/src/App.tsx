@@ -3178,33 +3178,38 @@ export default function App() {
   const tileRerecord=useCallback((id:number)=>void tileActions.current.rerecord(id),[]);
   const tileDownload=useCallback((id:number)=>void tileActions.current.download(id),[]);
 
-  const snapshotMasterRack = async (settings: MasterSettings): Promise<MasterSettings> => {
-    if (!studioAudioEngine.isNativeUnifiedEngineActive()) return settings;
-    const snapshot = async <T extends Pick<MasterSettings, 'inserts' | 'vstInserts'>>(target: T): Promise<T> => {
-      const effects = target.inserts?.flatMap(item => item.kind === 'vst3' ? [item.vst] : []) ?? target.vstInserts ?? [];
-      const states = new Map(await Promise.all(effects.map(async slot => {
-        try {
-          const {stateBase64} = await getVst3RackState(slot.instanceId);
-          return [slot.instanceId, stateBase64] as const;
-        } catch (error) {
-          if (error instanceof VstHostRequestError && error.status === 404) return [slot.instanceId, null] as const;
-          throw error;
-        }
-      })));
-      const saveSlot = (slot: VstPluginSlot): VstPluginSlot => {
-        const state = states.get(slot.instanceId);
-        return state ? {...slot, stateChunkBase64: state, parameters: {}} : slot;
-      };
-      return {
-        ...target,
-        inserts: target.inserts?.map(item => item.kind === 'vst3' ? {...item, vst: saveSlot(item.vst)} : item),
-        vstInserts: target.vstInserts?.map(saveSlot),
-      };
+  const snapshotPluginRack = async <T extends Pick<MasterSettings, 'inserts' | 'vstInserts'> & {vstiInstrument?: VstPluginSlot | null}>(target: T): Promise<T> => {
+    if (!studioAudioEngine.isNativeUnifiedEngineActive()) return target;
+    const effects = target.inserts?.flatMap(item => item.kind === 'vst3' ? [item.vst] : []) ?? target.vstInserts ?? [];
+    const slots = [...effects, ...(target.vstiInstrument ? [target.vstiInstrument] : [])];
+    const states = new Map<string, string>();
+    for (const slot of slots) {
+      if (!slot.enabled || slot.bypassed || slot.missingOnSystem || states.has(slot.instanceId)) continue;
+      try {
+        const {stateBase64} = await getVst3RackState(slot.instanceId);
+        if (stateBase64) states.set(slot.instanceId,stateBase64);
+      } catch (error) {
+        if (error instanceof VstHostRequestError && error.status === 404) continue;
+        throw error;
+      }
+    }
+    const saveSlot = (slot: VstPluginSlot): VstPluginSlot => {
+      const state = states.get(slot.instanceId);
+      return state ? {...slot, stateChunkBase64: state, parameters: {}} : slot;
     };
-    const [saved, buses] = await Promise.all([
-      snapshot(settings), Promise.all((settings.buses ?? []).map(snapshot)),
-    ]);
-    return {...saved, buses};
+    return {
+      ...target,
+      inserts: target.inserts?.map(item => item.kind === 'vst3' ? {...item, vst: saveSlot(item.vst)} : item),
+      vstInserts: target.vstInserts?.map(saveSlot),
+      ...('vstiInstrument' in target ? {vstiInstrument: target.vstiInstrument ? saveSlot(target.vstiInstrument) : target.vstiInstrument} : {}),
+    };
+  };
+
+  const snapshotMasterRack = async (settings: MasterSettings): Promise<MasterSettings> => {
+    const saved = await snapshotPluginRack(settings);
+    const buses = [];
+    for (const bus of settings.buses ?? []) buses.push(await snapshotPluginRack(bus));
+    return {...saved,buses};
   };
 
   const handleStartExport = useCallback(
@@ -3231,6 +3236,10 @@ export default function App() {
       // Same master/track snapshot as the monitor; no separate MIDI gain or normalization.
       await studioAudioEngine.ensureContextAsync();
       studioAudioEngine.updateMasterSettings(await snapshotMasterRack(master));
+      for (const track of snapshot) {
+        controller.signal.throwIfAborted();
+        track.mix = await snapshotPluginRack(track.mix);
+      }
       snapshot.forEach((track, idx) => {
         studioAudioEngine.updateTrackMix(
           track.id,

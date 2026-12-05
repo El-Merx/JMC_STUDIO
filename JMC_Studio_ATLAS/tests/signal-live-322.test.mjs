@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createSignalLiveEngine } from '../server/signal-live-engine.mjs';
+import { createSignalLiveEngine, resolveNativeStateAddress } from '../server/signal-live-engine.mjs';
 import { createStorageManager, validateStorageDestination } from '../server/storage-manager.mjs';
 import { bundledPluginDir, pluginInfo } from '../server/vst-host.mjs';
 
@@ -223,4 +223,15 @@ test('LIVE-05: Storage Manager rejects unsafe paths, migrates with SHA-256 verif
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Native state snapshot resolves exact current route rather than cached slot or prior process',()=>{
+  const midi={trackId:7,unifiedEngine:true,ownerPid:123,vstiInstanceId:'piano',vstiPluginPath:'piano.vst3'};
+  const monitor={trackId:7,unifiedEngine:true,ownerPid:123,insertChain:[{instanceId:'eq',slot:0},{instanceId:'verb',slot:2}]};
+  assert.deepEqual(resolveNativeStateAddress(7,'piano',123,midi,monitor),{trackId:7,isInstrument:true,slot:0});
+  assert.deepEqual(resolveNativeStateAddress(7,'verb',123,midi,monitor),{trackId:7,isInstrument:false,slot:2});
+  assert.equal(resolveNativeStateAddress(7,'verb',124,midi,monitor),null);
+  assert.equal(resolveNativeStateAddress(8,'verb',123,midi,monitor),null);
+  assert.equal(resolveNativeStateAddress(7,'deleted',123,midi,monitor),null);
+  assert.throws(()=>resolveNativeStateAddress(7,'piano',123,midi,{...monitor,insertChain:[{instanceId:'piano',slot:2}]}),/ambigua/);
 });

@@ -11,6 +11,7 @@ import type { MidiTrackClip, VstPluginSlot } from '../types/studio';
 import type { OfflineTrackSource, VstChainProcessResult } from './offlineMixRenderer';
 import {
   createVst3Instance,
+  deleteVst3Instance,
   listVst3Instances,
   renderVst3Audio,
   renderVst3Midi,
@@ -165,6 +166,29 @@ export async function ensureVstSlotInstance(
   return created.instance.instanceId;
 }
 
+/** Export must not update, reload or delete the user's live plugin instance. */
+async function withOfflineVstInstance<T>(
+  slot: VstPluginSlot, sampleRate: number, signal: AbortSignal | undefined,
+  render: (instanceId: string) => Promise<T>
+): Promise<T> {
+  signal?.throwIfAborted();
+  const id = 'offline-' + crypto.randomUUID();
+  const {instance} = await createVst3Instance({
+    instanceId: id, pluginPath: slot.pluginPath, classIndex: parseClassIndex(slot),
+    sampleRate, trackId: null, offlineRender: true,
+    params: slot.parameters, stateBase64: slot.stateChunkBase64 ?? null,
+    bypassed: slot.bypassed, dryWet: slot.dryWet ?? 100,
+  });
+  try {
+    signal?.throwIfAborted();
+    return await render(instance.instanceId);
+  } finally {
+    await deleteVst3Instance(instance.instanceId).catch(error => {
+      console.warn('No se pudo retirar instancia temporal de exportación:', error);
+    });
+  }
+}
+
 /**
  * Expand MIDI clip notes applying Sustain Pedal (CC64 >= 64) extension and normalizing velocity to 0..1.
  */
@@ -235,12 +259,12 @@ export async function processVstChainViaHost(
   for (const slot of slots) {
     signal?.throwIfAborted();
     if (!slot.enabled || slot.bypassed || slot.missingOnSystem || slot.isInstrument) continue;
-    const instanceId = await ensureVstSlotInstance(slot, sampleRate, scopeKey);
     const dryL = curL;
     const dryR = curR;
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);
     // compensate = false: preserve exact plugin delay so offlineMixRenderer aligns parallel paths once
-    const rendered = await renderVst3Audio(instanceId, wavBytes, sampleRate, false, signal);
+    const rendered = await withOfflineVstInstance(slot, sampleRate, signal,
+      id => renderVst3Audio(id, wavBytes, sampleRate, false, signal));
     if (rendered.bypassed) throw new Error(`El anfitrión omitió el efecto activo "${slot.pluginName}" en ${scopeKey}.`);
 
     const decoded = decodeWavToStereoFloat32(rendered.wav);
@@ -300,8 +324,8 @@ export async function renderVstiTrackViaHost(
     throw new Error(`No se puede exportar "${track.name}": falta el instrumento "${vsti.pluginName}".`);
   }
 
-  const instanceId = await ensureVstSlotInstance(vsti, sampleRate, track.id);
-  const rendered = await renderVst3Midi(instanceId, notes, Math.max(0.05, durationSec), sampleRate, signal);
+  const rendered = await withOfflineVstInstance(vsti, sampleRate, signal,
+    id => renderVst3Midi(id, notes, Math.max(0.05, durationSec), sampleRate, signal));
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);
