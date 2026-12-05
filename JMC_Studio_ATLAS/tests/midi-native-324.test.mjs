@@ -53,7 +53,7 @@ function buildThreeTrackSmfFixture() {
   return new Uint8Array(midi.toArray());
 }
 
-test('D01 & Section 33: Electron main.cjs permits WebMIDI strictly on local origin while midiLiveService enforces sysex:false, hardening stays intact, and version 4.1.2 is coherent', () => {
+test('D01 & Section 33: Electron main.cjs permits WebMIDI strictly on local origin while midiLiveService enforces sysex:false, hardening stays intact, and version 4.1.3 is coherent', () => {
   const mainCjs = fs.readFileSync(path.join(APP_DIR, 'desktop', 'main.cjs'), 'utf8');
   const midiServiceTs = fs.readFileSync(path.join(APP_DIR, 'src', 'audio', 'midiLiveService.ts'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8'));
@@ -66,10 +66,10 @@ test('D01 & Section 33: Electron main.cjs permits WebMIDI strictly on local orig
   assert.match(mainCjs, /sandbox:\s*true/, 'sandbox must remain enabled');
   assert.match(mainCjs, /nodeIntegration:\s*false/, 'nodeIntegration must remain disabled');
   assert.match(midiServiceTs, /requestMIDIAccess\(\{\s*sysex:\s*false\s*\}\)/, 'Persistent midiLiveService must request non-SysEx WebMIDI (sysex: false)');
-  assert.equal(pkg.version, '4.1.2', 'package.json version must be unified at 4.1.2');
-  assert.ok(mainCjs.includes('4.1.2'), 'desktop/main.cjs must declare 4.1.2');
-  assert.ok(studioMjs.includes('4.1.2'), 'server/studio.mjs must declare 4.1.2');
-  assert.ok(indexHtml.includes('4.1.2'), 'index.html must declare 4.1.2');
+  assert.equal(pkg.version, '4.1.3', 'package.json version must be unified at 4.1.3');
+  assert.ok(mainCjs.includes('4.1.3'), 'desktop/main.cjs must declare 4.1.3');
+  assert.ok(studioMjs.includes('4.1.3'), 'server/studio.mjs must declare 4.1.3');
+  assert.ok(indexHtml.includes('4.1.3'), 'index.html must declare 4.1.3');
 });
 
 test('MIDI-01/MIDI-02/MIDI-07: 3-track SMF with CC11/CC64/PitchBend + 3/4->4/4 + tempo change parses & round-trips without WAV', () => {

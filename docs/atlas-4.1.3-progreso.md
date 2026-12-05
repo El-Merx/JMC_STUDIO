@@ -168,3 +168,7 @@ Se añade un modo optativo en el monitor CANVAS V que prepara proxies cuando el 
 ## Corrección de contrato de versión de pruebas
 
 La primera ejecución de empaquetado 47476283129 detectó expectativas de versión 4.1.2 obsoletas en unified-core-recovery y unified-workflow-354. Se actualizan las dos comprobaciones y la expectativa de versión HTTP de server-security a 4.1.3, sin eliminar aserciones ni cambiar umbrales. Sigue siendo obligatorio superar CI y las pruebas del instalador. Solo distribuir el artefacto de la última revisión aprobada.
+
+## Corrección de numeración MIDI y título HTML
+
+CI 47477093431 superó Linux y llegó hasta la suite midi-native-324 en Windows; falló por una expectativa fija de versión 4.1.2. Se conserva íntegra la comprobación de seguridad WebMIDI y se actualizan sus aserciones de versión y el título de index.html a 4.1.3. Nueva CI obligatoria antes de publicar el instalador. No se alteran umbrales ni se omiten pruebas.
