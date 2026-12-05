@@ -553,3 +553,32 @@ test('Async streaming preserves PCM, awaits writer backpressure and skips redund
     await assert.rejects(renderMixOfflineAsync({...options,skipOutputBuffer:true,onOutputBlock:async()=>{throw Error('writer failed');}}),/writer failed/);
   }
 });
+
+
+test('Offline bus routing preserves stereo PCM across block boundaries and parallel PDC paths', async () => {
+  const sampleRate=48000,totalFrames=1031;
+  const left=Float32Array.from({length:totalFrames},(_,i)=>Math.sin(i*.07)*.1);
+  const right=Float32Array.from({length:totalFrames},(_,i)=>Math.cos(i*.13)*.08);
+  const track={id:1,name:'Source',muted:false,solo:false,volume:.8,pan:.15,outputBusId:'fast',auxSends:[],dspSlots:[],vstSlots:[],left,right};
+  const vst={instanceId:'bus-delay',pluginName:'Test delay',enabled:true,bypassed:false,isInstrument:false,dryWet:100,latencySamples:173};
+  const bus=(id,targetBusId,extra={})=>({id,name:id,kind:'group',color:'#fff',volume:80,pan:0,muted:false,solo:false,targetBusId,...extra});
+  const options={sampleRate,totalFrames,tracks:[track,{...track,id:2,outputBusId:'slow'},{...track,id:3,outputBusId:'muted'}],
+    buses:[bus('fast','sum'),bus('slow','sum',{vstInserts:[vst]}),bus('muted','sum',{muted:true}),bus('sum','master',{volume:65,pan:-.2})],
+    processVstChain:async(_scope,slots,l,r)=>{
+      const delay=slots[0].latencySamples;
+      const outL=new Float32Array(l.length),outR=new Float32Array(r.length);
+      outL.set(l.subarray(0,l.length-delay),delay);
+      outR.set(r.subarray(0,r.length-delay),delay);
+      return {left:outL,right:outR,appliedLatencySamples:delay};
+    }};
+  const a=await renderMixOfflineAsync({...options,blockSize:64});
+  const b=await renderMixOfflineAsync({...options,blockSize:512});
+  assert.deepEqual(a.left,b.left);
+  assert.deepEqual(a.right,b.right);
+  assert.ok(a.left.some(x=>Math.abs(x)>.02),'Both paths must retain audible PCM');
+  const reference=renderMixOffline({...options,blockSize:64,buses:options.buses.map(b=>({...b,vstInserts:[]}))});
+  for(let i=0;i<totalFrames;i++){
+    assert.ok(Math.abs(a.left[i]-reference.left[i])<1e-6,'Left PDC mismatch at '+i);
+    assert.ok(Math.abs(a.right[i]-reference.right[i])<1e-6,'Right PDC mismatch at '+i);
+  }
+});
