@@ -1012,6 +1012,9 @@ export default function App() {
           .configureTrack({
             trackId: t.id,
             outputBusId: t.mix.busId === 'master' ? '' : t.mix.busId ?? '',
+            auxSends: t.mix.auxSends ?? [],
+            sidechainSourceTrackId: t.mix.sidechainSourceTrackId ?? -1,
+            automationLanes: t.automationLanes ?? [],
             muted: Boolean(t.mix.muted),
             solo: Boolean(t.mix.solo),
             gain: faderToGain(t.mix.volume),
@@ -1443,6 +1446,9 @@ export default function App() {
             .configureTrack({
               trackId: t.id,
               outputBusId: t.mix.busId === 'master' ? '' : t.mix.busId ?? '',
+              auxSends: t.mix.auxSends ?? [],
+              sidechainSourceTrackId: t.mix.sidechainSourceTrackId ?? -1,
+              automationLanes: t.automationLanes ?? [],
               kind: isInst ? 'instrument' : 'audio',
               muted: Boolean(t.mix.muted),
               solo: Boolean(t.mix.solo),
@@ -3216,11 +3222,11 @@ export default function App() {
   };
 
   const handleStartExport = useCallback(
-    async (config: ExportConfig | 'wav',wavScope:ExportScope='full') => {
+    async (config: ExportConfig | 'wav',wavScope:ExportScope='full',wavTailSec=0) => {
       if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
       if (!hasAnyTakes) {setExportError('No hay una toma válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
-      const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
+      const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope,config==='wav'?wavTailSec:config.effectTailSec);
       if(range.duration<=0){setExportError('El intervalo de exportación está vacío.');return;}
       stopAll();
       setExportError(null);
@@ -4397,7 +4403,7 @@ export default function App() {
         onUpdateVisual={(patch) =>
           setExportVisual((prev) => ({ ...prev, ...patch }))
         }
-        onWav={scope=>void handleStartExport('wav',scope)}
+        onWav={(scope,tailSec)=>void handleStartExport('wav',scope,tailSec)}
         onStartExport={(cfg) => void handleStartExport(cfg)}
         onCancelExport={handleCancelExport}
         onDownloadLastExport={() => {

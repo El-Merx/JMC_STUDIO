@@ -43,7 +43,7 @@ interface ExportModalProps {
   lastExportReady: boolean;
   onClose: () => void;
   onUpdateVisual: (patch: Partial<ExportVisualSettings>) => void;
-  onWav:(scope:ExportScope)=>void;
+  onWav:(scope:ExportScope,tailSec:number)=>void;
   onStartExport: (config: ExportConfig) => void;
   onCancelExport: () => void;
   onDownloadLastExport: () => void;
@@ -115,6 +115,7 @@ export function ExportModal({
   useEffect(()=>{if(!open)return;const controller=new AbortController();setNativeReady(null);void nativeAvailability(controller.signal).then(v=>{if(!controller.signal.aborted)setNativeReady(v.available);});return ()=>controller.abort();},[open]);
 
   const [scope,setScope]=useState<ExportScope>('full');
+  const [effectTailSec,setEffectTailSec]=useState(0);
   const [includeMixWav,setIncludeMixWav]=useState(false),[now,setNow]=useState(0);
   useEffect(()=>{if(!isExporting)return;setNow(performance.now());const id=window.setInterval(()=>setNow(performance.now()),250);return()=>window.clearInterval(id);},[isExporting]);
   if (!open) return null;
@@ -122,7 +123,7 @@ export function ExportModal({
 
   const recordedTracks = activeTracks.filter((t) => Boolean(t.videoUrl));
   const visualTracks=recordedTracks.filter(t=>!t.audioOnly&&hasVisualContent(t));
-  const range=exportRange(activeTracks,totalDurationSec,scope);
+  const range=exportRange(activeTracks,totalDurationSec,scope,effectTailSec);
   const hasMixSources = activeTracks.some(t => t.videoUrl || t.audioBuffer || t.midiClip?.notes.length);
   const ratio = outputAspect(aspectRatio, exportVisual);
   const dims = getExportDimensions(ratio, resolution);
@@ -174,7 +175,8 @@ export function ExportModal({
           {!isExporting&&<div className="beta-export-options"><label><input type="checkbox" checked={exportVisual.hideEmpty!==false} onChange={e=>onUpdateVisual({hideEmpty:e.target.checked})}/> Omitir cuadros sin toma</label><small>{activeTracks.filter(t=>!t.audioOnly&&!hasVisualContent(t)).length} cuadros vacíos detectados. No se eliminan pistas de audio.</small><button type="button" onClick={()=>onUpdateVisual({tileOrder:undefined,featuredTrackId:undefined})}>Restablecer orden</button><small>Arrastra un cuadro sobre otro en la vista previa, o selecciona dos cuadros.</small></div>}
           </div>
           <div className="space-y-4 min-w-0">
-          <div className="jmc-range-options"><label>Intervalo de exportación <select aria-label="Intervalo de exportación" value={scope} disabled={isExporting} onChange={e=>setScope(e.target.value as ExportScope)}><option value="takes">Solo intervalo de tomas</option><option value="full">Sesión completa</option></select></label><span>{formatTimecode(range.start)} → {formatTimecode(range.end)} · Duración {formatTimecode(range.duration)}</span></div>
+          <div className="jmc-range-options"><label>Intervalo de exportación <select aria-label="Intervalo de exportación" value={scope} disabled={isExporting} onChange={e=>setScope(e.target.value as ExportScope)}><option value="takes">Solo intervalo de tomas</option><option value="full">Sesión completa</option></select></label>{scope==='full'&&<label>Cola de efectos (s) <input type="number" min={0} max={30} step={0.1}
+            value={effectTailSec} disabled={isExporting} onChange={e=>setEffectTailSec(Math.max(0,Math.min(30,e.target.valueAsNumber||0)))}/></label>}<span>{formatTimecode(range.start)} → {formatTimecode(range.end)} · Duración {formatTimecode(range.duration)}</span></div>
           {/* Output Summary */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded studio-lcd border border-[#272B35] text-xs">
             <div>
@@ -611,7 +613,7 @@ export function ExportModal({
                   disabled={visualTracks.length === 0 || !canExportInThisBrowser || (format==='mp4'&&renderEngine!=='precise'&&nativeReady!==true)}
                   onClick={() =>
                     onStartExport({
-                      scope,includeMixWav,renderEngine,
+                      scope,includeMixWav,renderEngine,effectTailSec,
                       resolution,
                       quality,
                       fps,
@@ -626,7 +628,7 @@ export function ExportModal({
                     Exportar Video Final ({selectedFormatInfo ? `.${selectedFormatInfo.extension}` : 'no disponible'})
                   </span>
                 </button>
-                <button type="button" data-testid="export-master-wav" disabled={!hasMixSources || range.duration <= 0} onClick={()=>onWav(scope)} className="px-3 py-2 rounded border border-[#4a5361]">Guardar mezcla WAV</button>
+                <button type="button" data-testid="export-master-wav" disabled={!hasMixSources || range.duration <= 0} onClick={()=>onWav(scope,effectTailSec)} className="px-3 py-2 rounded border border-[#4a5361]">Guardar mezcla WAV</button>
                 {activeTracks.some((t) => (t.midiClip?.notes?.length ?? 0) > 0) && (
                   <button
                     type="button"

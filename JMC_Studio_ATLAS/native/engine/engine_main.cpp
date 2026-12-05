@@ -559,6 +559,52 @@ int main(int argc, char** argv) {
             p.input.chR = static_cast<int32_t>(jNum(msg, "chR", 1));
             p.hasOutputBus = (jFind(msg, "outputBusId") != nullptr);
             p.outputBusId = jStr(msg, "outputBusId", "");
+            if (const auto* sends = jFind(msg, "auxSends")) {
+                if (!sends->isArray() || sends->arrVal.size() > 32) {
+                    ack(false, "\"error\":\"Lista de envíos inválida\"");
+                    continue;
+                }
+                p.auxSends.emplace();
+                for (const auto& send : sends->arrVal) {
+                    const auto busId = jStr(send, "busId", "");
+                    const double level = jNum(send, "level", 0);
+                    if (jBool(send, "enabled", false) && !busId.empty() && std::isfinite(level) && level > 0) {
+                        p.auxSends->push_back({busId, static_cast<float>(std::min(level, 100.0) / 100.0),
+                                              jBool(send, "preFader", false)});
+                    }
+                }
+            }
+            if (jFind(msg, "sidechainSourceTrackId")) {
+                const auto source = jNum(msg, "sidechainSourceTrackId", -1);
+                p.sidechainSourceTrackId = source >= 0 && source <= INT32_MAX ? static_cast<int32_t>(source) : -1;
+            }
+            if (const auto* lanes = jFind(msg, "automationLanes")) {
+                if (!lanes->isArray() || lanes->arrVal.size() > 64) {
+                    ack(false, "\"error\":\"Lista de automatización inválida\"");
+                    continue;
+                }
+                p.automation.emplace();
+                for (const auto& lane : lanes->arrVal) {
+                    const auto target = jStr(lane, "target", "");
+                    const auto* points = jFind(lane, "points");
+                    if (!jBool(lane, "enabled", false) || (target != "volume" && target != "pan") ||
+                        !points || !points->isArray()) continue;
+                    TrackAutomationLane parsed{target == "volume", jNum(lane, "max", 0) > 2, {}};
+                    for (const auto& point : points->arrVal) {
+                        const auto time = jNum(point, "timeSec", -1);
+                        const auto value = jNum(point, "value", 0);
+                        const auto curve = jStr(point, "curve", "linear");
+                        if (!std::isfinite(time) || !std::isfinite(value) || time < 0) continue;
+                        auto kind = TrackAutomationPoint::Curve::Linear;
+                        if (curve == "step") kind = TrackAutomationPoint::Curve::Step;
+                        if (curve == "smooth") kind = TrackAutomationPoint::Curve::Smooth;
+                        parsed.points.push_back({time, value, kind});
+                    }
+                    std::stable_sort(parsed.points.begin(), parsed.points.end(),
+                                     [](const auto& a, const auto& b) { return a.timeSec < b.timeSec; });
+                    if (!parsed.points.empty()) p.automation->push_back(std::move(parsed));
+                }
+            }
             p.hasMidiInput = (jFind(msg, "midiInputDeviceId") != nullptr || jFind(msg, "midiInputChannel") != nullptr || jFind(msg, "vstOutputBusIndex") != nullptr);
             p.midiInputDeviceId = jStr(msg, "midiInputDeviceId", "");
             p.midiInputChannel = static_cast<int32_t>(jNum(msg, "midiInputChannel", -1));

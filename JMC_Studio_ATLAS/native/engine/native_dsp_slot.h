@@ -176,7 +176,7 @@ public:
     void setParams(std::vector<std::pair<std::string, double>>& params) noexcept { params_.swap(params); }
     int latencySamples() const noexcept { return type_ == Kind::limiter ? 64 : 0; }
 
-    void process(float* left, float* right, int n, double wet) noexcept {
+    void process(float* left, float* right, int n, double wet, const float* sidechain = nullptr) noexcept {
         if (wet <= 0.0 || static_cast<size_t>(n) > dryL.size()) return;
         if (!dryLookL.empty()) {
             auto index = lookIdx;
@@ -191,7 +191,7 @@ public:
             std::copy_n(left, n, dryL.data());
             std::copy_n(right, n, dryR.data());
         }
-        processSlot(left, right, n);
+        processSlot(left, right, n, sidechain);
         if (wet < 0.9999) {
             for (int i = 0; i < n; ++i) {
                 left[i] = dryL[i] * (1.0 - wet) + left[i] * wet;
@@ -201,7 +201,7 @@ public:
     }
 
 private:
-    void processSlot(float* L, float* R, int n) noexcept {
+    void processSlot(float* L, float* R, int n, const float* sidechain) noexcept {
     switch (type_) {
       case Kind::parametric_eq: {
         const double lf = param("lowFreq", 100), lg = param("lowGain", 0);
@@ -252,7 +252,7 @@ private:
         const double rel = std::exp(-1 / (max(0.005, param("releaseMs", 150) / 1000) * fs));
         const double makeup = dbToLin(param("makeupDb", 0));
         for (int i = 0; i < n; i++) {
-          const double det = max(std::abs(L[i]), std::abs(R[i]));
+          const double det = sidechain ? std::abs(sidechain[i]) : max(std::abs(L[i]), std::abs(R[i]));
           env = det > env ? atk * env + (1 - atk) * det : rel * env + (1 - rel) * det;
           const double db = 20 * std::log10(max(1e-6, env));
           const double over = db - thr;

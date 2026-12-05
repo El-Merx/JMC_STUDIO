@@ -138,3 +138,10 @@ test('full master export includes unfilmed and offset PCM after the camera inter
   assert.deepEqual(exportRange([camera, audio], 1, 'takes'), { start: 0, end: 1, duration: 1 });
   assert.deepEqual(exportRange([audio], 0, 'full'), { start: 0, end: 3.125, duration: 3.125 });
 }));
+
+test('effect tail extends the full export and keeps the requested take interval exact', () => {
+  const track = { ...createInitialTracks()[0], videoUrl: 'blob:take', durationSec: 2 };
+  assert.deepEqual(exportRange([track], 2, 'full', 1.5), { start: 0, end: 3.5, duration: 3.5 });
+  assert.deepEqual(exportRange([track], 2, 'takes', 1.5), { start: 0, end: 2, duration: 2 });
+  assert.deepEqual(exportRange([], 0, 'full', 1.5), { start: 0, end: 0, duration: 0 });
+});

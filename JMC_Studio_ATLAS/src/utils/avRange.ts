@@ -3,7 +3,7 @@ import {computePlaybackStartOffset} from './audioMath';
 import {clipRegions,regionStart,regionEnd,hasMovedClips,clipSourceTime,originalClipAudio} from './clipEditing';
 import {trackTimelineStart} from './sessionPlayback';
 export type ExportScope='takes'|'full';
-export function exportRange(tracks:TrackState[],duration:number,scope:ExportScope='takes'){
+export function exportRange(tracks:TrackState[],duration:number,scope:ExportScope='takes',effectTailSec=0){
  const full=Math.max(0,Number.isFinite(duration)?duration:0);
  const spans=tracks.filter(t=>t.videoUrl&&!t.audioOnly).flatMap(t=>clipRegions(t.durationSec,t.clipRegions).map(r=>{const offset=(t.startSec??0)+(t.mix.syncOffsetMs??0)/1000;return [Math.max(0,offset+regionStart(r)),Math.max(0,offset+regionEnd(r))] as const;})).filter(([a,b])=>b>a);
  if(scope==='full'||!tracks.some(t=>t.videoUrl&&!t.audioOnly)){
@@ -12,7 +12,9 @@ export function exportRange(tracks:TrackState[],duration:number,scope:ExportScop
    const sourceDuration=originalClipAudio(t.audioBuffer).duration;
    return clipRegions(sourceDuration,t.clipRegions).map(region=>trackTimelineStart(t)+regionEnd(region));
   });
-  const end=Math.max(full,...spans.map(x=>x[1]),...pcmEnds);
+  const contentEnd=Math.max(full,...spans.map(x=>x[1]),...pcmEnds);
+  const tail=scope==='full'&&contentEnd>0&&Number.isFinite(effectTailSec)?Math.max(0,Math.min(30,effectTailSec)):0;
+  const end=contentEnd+tail;
   return {start:0,end,duration:end};
  }
  if(!spans.length)return {start:0,end:0,duration:0};

@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "callback_profile.h"
 #include "native_dsp_slot.h"
 /**
@@ -78,6 +79,36 @@ struct AudioClipData {
     std::vector<float> right;
 };
 
+struct AuxSendSpec {
+    std::string busId;
+    float level = 0.0f;
+    bool preFader = false;
+
+    bool operator==(const AuxSendSpec& other) const noexcept {
+        return busId == other.busId && level == other.level && preFader == other.preFader;
+    }
+};
+
+struct TrackAutomationPoint {
+    double timeSec = 0.0;
+    double value = 0.0;
+    enum class Curve { Linear, Smooth, Step } curve = Curve::Linear;
+
+    bool operator==(const TrackAutomationPoint& other) const noexcept {
+        return timeSec == other.timeSec && value == other.value && curve == other.curve;
+    }
+};
+
+struct TrackAutomationLane {
+    bool volume = false;
+    bool useFaderScale = false;
+    std::vector<TrackAutomationPoint> points;
+
+    bool operator==(const TrackAutomationLane& other) const noexcept {
+        return volume == other.volume && useFaderScale == other.useFaderScale && points == other.points;
+    }
+};
+
 struct TrackConfigPatch {
     int32_t trackId = 0;
     TrackKind kind = TrackKind::Audio;
@@ -98,6 +129,9 @@ struct TrackConfigPatch {
     bool hasInputEnabled = true;
     bool hasInputChannels = true;
     bool hasOutputBus = true;
+    std::optional<std::vector<AuxSendSpec>> auxSends;
+    std::optional<int32_t> sidechainSourceTrackId;
+    std::optional<std::vector<TrackAutomationLane>> automation;
     bool hasMidiInput = true;
     bool hasRecArmed = true;
     bool hasMonitorEnabled = true;
@@ -260,6 +294,12 @@ struct EngineBus {
     std::atomic<float> rms{0.0f};
 };
 
+struct EngineAuxSend {
+    AuxSendSpec spec;
+    PdcDelayLine delay;
+    int32_t pathLatency = 0;
+};
+
 struct EngineTrack {
     int32_t trackId = 0;
     TrackKind kind = TrackKind::Audio;
@@ -283,6 +323,12 @@ struct EngineTrack {
     std::vector<std::unique_ptr<RackDryMix>> insertDryMix;
     std::vector<BusVstInsert> dspRack;
     std::atomic<uint64_t> lowLatencySkippedMask{0};
+    std::vector<std::unique_ptr<EngineAuxSend>> auxSends;
+    int32_t sidechainSourceTrackId = -1;
+    EngineTrack* sidechainSource = nullptr;
+    bool feedsSidechain = false;
+    std::vector<float> sidechainTap;
+    std::vector<TrackAutomationLane> automation;
     PdcDelayLine pdcDelay;
     std::atomic<int32_t> chainLatencySamples{0};
 
@@ -422,6 +468,8 @@ public:
 private:
     // Called only with graph topology protected (control edit barrier or block owner).
     // No allocation, locks, or calls into plug-ins.
+    void routeTrackSends(EngineTrack& track, bool preFader, const float* left, const float* right,
+                         int32_t frames, float gain) noexcept;
     void recomputePdcLocked() noexcept;
     uint64_t lastPdcLatencyRevision_ = 0;
     bool wouldCreateBusCycleLocked(const std::string& busId, const std::string& targetBusId) const;

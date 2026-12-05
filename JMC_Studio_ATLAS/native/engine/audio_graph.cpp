@@ -54,6 +54,7 @@ void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockS
         t->scratchLiveR.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChL.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChR.assign(static_cast<size_t>(bs), 0.0f);
+        t->sidechainTap.resize(static_cast<size_t>(bs));
         for (auto& dry : t->insertDryMix) {
             if (!dry) continue;
             dry->left.assign(static_cast<size_t>(bs), 0.0f);
@@ -168,9 +169,9 @@ static int32_t rackLatency(const std::vector<BusVstInsert>& inserts) {
 }
 
 static void processRackInsert(const BusVstInsert& insert, float* left, float* right, int32_t frames,
-                              const TransportBlockInfo& transport) noexcept {
+                              const TransportBlockInfo& transport, const float* sidechain = nullptr) noexcept {
     if (insert.spec.bypassed || insert.spec.wet <= 0) return;
-    if (insert.dsp) insert.dsp->process(left, right, frames, insert.spec.wet);
+    if (insert.dsp) insert.dsp->process(left, right, frames, insert.spec.wet, sidechain);
     else if (insert.dryMix && frames <= insert.blockSize) {
         auto& dry = *insert.dryMix;
         std::copy_n(left, frames, dry.left.data());
@@ -194,6 +195,11 @@ static void processBusRack(const std::vector<BusVstInsert>& inserts,
 void AudioGraphEngine::recomputePdcLocked() noexcept {
     // Capture first: if another notification arrives mid-pass, the next block retries.
     const auto revision = Vst3UnifiedInstance::latencyRevision();
+    for (auto& t : tracks_) t->feedsSidechain = false;
+    for (auto& t : tracks_) {
+        t->sidechainSource = t->sidechainSourceTrackId >= 0 ? findTrackLocked(t->sidechainSourceTrackId) : nullptr;
+        if (t->sidechainSource) t->sidechainSource->feedsSidechain = true;
+    }
     // 1. Bus latencies
     for (auto& b : buses_) {
         int32_t lat = 0;
@@ -227,6 +233,7 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
         if (t->instrument && t->instrument->isLoaded()) {
             lat += std::max<int32_t>(0, t->instrument->latencySamples());
         }
+        const int32_t preFxLatency = lat;
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const auto& ins = t->inserts[idx];
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
@@ -236,24 +243,92 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
                 lat += latency;
             }
         }
-        lat += rackLatency(t->dspRack) + busPathLatency(t->outputBusId);
-        t->chainLatencySamples.store(lat, std::memory_order_release);
-        if (lat > maxLat) maxLat = lat;
+        lat += rackLatency(t->dspRack);
+        for (auto& send : t->auxSends) {
+            send->pathLatency = (send->spec.preFader ? preFxLatency : lat) + busPathLatency(send->spec.busId);
+            if (findBusLocked(send->spec.busId)) maxLat = std::max(maxLat, send->pathLatency);
+        }
+        const int32_t directLatency = lat + busPathLatency(t->outputBusId);
+        t->chainLatencySamples.store(directLatency, std::memory_order_release);
+        maxLat = std::max(maxLat, directLatency);
     }
     for (auto& t : tracks_) {
         const int32_t lat = t->chainLatencySamples.load(std::memory_order_acquire);
         t->pdcDelay.setDelaySamples(std::max<int32_t>(0, maxLat - lat));
+        for (auto& send : t->auxSends) send->delay.setDelaySamples(maxLat - send->pathLatency);
     }
     maxGraphLatencySamples_.store(maxLat + rackLatency(masterRack_), std::memory_order_release);
     lastPdcLatencyRevision_ = revision;
 }
 
+static double automationValue(const TrackAutomationLane& lane, double timeSec) noexcept {
+    const auto& points = lane.points;
+    if (timeSec <= points.front().timeSec) return points.front().value;
+    if (timeSec >= points.back().timeSec) return points.back().value;
+    const auto end = std::lower_bound(points.begin(), points.end(), timeSec,
+        [](const auto& point, double time) { return point.timeSec < time; });
+    const auto& a = *std::prev(end);
+    const auto& b = *end;
+    const double span = b.timeSec - a.timeSec;
+    if (span <= 1e-9) return b.value;
+    if (a.curve == TrackAutomationPoint::Curve::Step) return a.value;
+    double t = (timeSec - a.timeSec) / span;
+    if (a.curve == TrackAutomationPoint::Curve::Smooth) t = t * t * (3 - 2 * t);
+    return a.value + (b.value - a.value) * t;
+}
+
+static double automatedFaderGain(double value) noexcept {
+    const double fader = std::clamp(value, 0.0, 100.0);
+    if (fader <= 80) return std::pow(fader / 80.0, 2.2);
+    return std::pow(10.0, (fader - 80.0) * 6.0 / 400.0);
+}
+
+void AudioGraphEngine::routeTrackSends(EngineTrack& track, bool preFader, const float* left,
+                                       const float* right, int32_t frames, float gain) noexcept {
+    for (auto& send : track.auxSends) {
+        if (send->spec.preFader != preFader) continue;
+        auto* bus = findBusLocked(send->spec.busId);
+        if (!bus) continue;
+        auto* scratchL = track.scratchLiveL.data();
+        auto* scratchR = track.scratchLiveR.data();
+        std::copy_n(left, frames, scratchL);
+        std::copy_n(right, frames, scratchR);
+        send->delay.processInPlace(scratchL, scratchR, frames);
+        const float level = send->spec.level * gain;
+        for (int32_t i = 0; i < frames; ++i) {
+            bus->bufL[i] += scratchL[i] * level;
+            bus->bufR[i] += scratchR[i] * level;
+        }
+    }
+}
+
 bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
+    auto sendsChanged = [&](const EngineTrack& track) {
+        return patch.auxSends && (track.auxSends.size() != patch.auxSends->size() ||
+            !std::equal(track.auxSends.begin(), track.auxSends.end(), patch.auxSends->begin(),
+                        [](const auto& existing, const auto& requested) { return existing->spec == requested; }));
+    };
+    auto setSends = [&](EngineTrack& track) {
+        if (!sendsChanged(track)) return;
+        std::vector<std::unique_ptr<EngineAuxSend>> next;
+        next.reserve(patch.auxSends->size());
+        for (const auto& spec : *patch.auxSends) {
+            auto match = std::find_if(track.auxSends.begin(), track.auxSends.end(), [&](const auto& send) {
+                return send && send->spec.busId == spec.busId && send->spec.preFader == spec.preFader;
+            });
+            auto send = match == track.auxSends.end() ? std::make_unique<EngineAuxSend>() : std::move(*match);
+            send->spec = spec;
+            next.push_back(std::move(send));
+        }
+        track.auxSends = std::move(next);
+    };
     // Fast path: if track already exists and routing didn't change, update atomics without stalling RT
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* existing = findTrackLocked(patch.trackId)) {
-            const bool routingChanged = patch.hasOutputBus && (existing->outputBusId != patch.outputBusId);
+            const bool routingChanged = (patch.hasOutputBus && existing->outputBusId != patch.outputBusId) || sendsChanged(*existing) ||
+                (patch.sidechainSourceTrackId && existing->sidechainSourceTrackId != *patch.sidechainSourceTrackId) ||
+                (patch.automation && existing->automation != *patch.automation);
             if (!routingChanged) {
                 if (patch.hasKind) existing->kind = patch.kind;
                 if (patch.hasInputEnabled) existing->input.enabled = patch.input.enabled;
@@ -303,6 +378,9 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
                 existing->input.chR = patch.input.chR;
             }
             if (patch.hasOutputBus) existing->outputBusId = patch.outputBusId;
+            setSends(*existing);
+            if (patch.sidechainSourceTrackId) existing->sidechainSourceTrackId = *patch.sidechainSourceTrackId;
+            if (patch.automation) existing->automation = *patch.automation;
             if (patch.hasMidiInput) {
                 existing->midiInputDeviceId = patch.midiInputDeviceId;
                 existing->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
@@ -321,6 +399,9 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
             t->kind = patch.kind;
             t->input = patch.input;
             t->outputBusId = patch.outputBusId;
+            setSends(*t);
+            t->sidechainSourceTrackId = patch.sidechainSourceTrackId.value_or(-1);
+            if (patch.automation) t->automation = *patch.automation;
             t->midiInputDeviceId = patch.midiInputDeviceId;
             t->midiInputChannel.store(patch.midiInputChannel, std::memory_order_release);
             t->vstOutputBusIndex.store(std::max<int32_t>(0, patch.vstOutputBusIndex), std::memory_order_release);
@@ -335,6 +416,7 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
             t->scratchLiveR.assign(bs, 0.0f);
             t->scratchChL.assign(bs, 0.0f);
             t->scratchChR.assign(bs, 0.0f);
+            t->sidechainTap.resize(bs);
             tracks_.push_back(std::move(t));
             recomputePdcLocked();
         }
@@ -1544,6 +1626,22 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
         }
 
+        if (t->feedsSidechain) {
+            for (int32_t i = 0; i < numFrames; ++i) t->sidechainTap[i] = (chL[i] + chR[i]) * 0.5f;
+        }
+    }
+
+    // Every detector reads the same-block pre-insert source, including tracks later in the mix.
+    for (auto& t : tracks_) {
+        float* chL = t->scratchChL.data();
+        float* chR = t->scratchChR.data();
+        const float* sidechain = t->sidechainSource ? t->sidechainSource->sidechainTap.data() : nullptr;
+        const bool monOn = t->monitorEnabled.load(std::memory_order_relaxed);
+        const bool isMuted = t->muted.load(std::memory_order_relaxed);
+        const bool isSolo = t->solo.load(std::memory_order_relaxed);
+        const bool audible = anyTrackSolo ? (isSolo && !isMuted) : !isMuted;
+        routeTrackSends(*t, true, chL, chR, numFrames, audible ? 1.0f : 0.0f);
+
         // Pre-FX peak meter (for Signal Trace: verifies signal enters FX chain!)
         if (!isOffline) {
             float preFxL = 0.0f;
@@ -1568,7 +1666,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         size_t dspIndex = 0;
         const auto processNextDsp = [&] {
             const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, -1);
-            processRackInsert(t->dspRack[dspIndex++], chL, chR, numFrames, tr);
+            processRackInsert(t->dspRack[dspIndex++], chL, chR, numFrames, tr, sidechain);
         };
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             while (dspIndex < t->dspRack.size() &&
@@ -1620,12 +1718,19 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             t->prePeakR.store(prePkR, std::memory_order_relaxed);
         }
 
-        // Gain / Pan / Mute / Solo
-        const bool isMuted = t->muted.load(std::memory_order_relaxed);
-        const bool isSolo = t->solo.load(std::memory_order_relaxed);
-        const bool audible = anyTrackSolo ? (isSolo && !isMuted) : !isMuted;
-        const float chGain = audible ? t->gain.load(std::memory_order_relaxed) : 0.0f;
-        const float panVal = t->pan.load(std::memory_order_relaxed);
+        // The post-fader send applies volume before the direct output's panner.
+        float chGain = t->gain.load(std::memory_order_relaxed);
+        float panVal = t->pan.load(std::memory_order_relaxed);
+        if (isPlaying && audible && !t->automation.empty()) {
+            const double timeSec = static_cast<double>(blockStart) / sr;
+            for (const auto& lane : t->automation) {
+                const double value = automationValue(lane, timeSec);
+                if (lane.volume) chGain = static_cast<float>(lane.useFaderScale || value > 2 ? automatedFaderGain(value) : value);
+                else panVal = static_cast<float>(std::clamp(value, -1.0, 1.0));
+            }
+        }
+        if (!audible) chGain = 0.0f;
+        routeTrackSends(*t, false, chL, chR, numFrames, chGain);
         const float panAngle = static_cast<float>((panVal + 1.0) * (kPi * 0.25));
         const float gL = chGain * std::cos(panAngle);
         const float gR = chGain * std::sin(panAngle);
@@ -2012,6 +2117,7 @@ bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
 
             for (auto& t : tracks_) {
                 t->pdcDelay.reset();
+                for (auto& send : t->auxSends) send->delay.reset();
                 for (auto& dry : t->insertDryMix) if (dry) dry->delay.reset();
             }
             loopEnabled_.store(false, std::memory_order_release);

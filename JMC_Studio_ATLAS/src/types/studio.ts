@@ -257,6 +257,7 @@ export interface ExportConfig {
   audioFormat?: ExportAudioFormat;
   realtimePluginRender?: boolean;
   scope?: import('../utils/avRange').ExportScope;
+  effectTailSec?: number;
   resolution: ExportResolution;
   quality: ExportQualityPreset;
   fps: ExportFps;

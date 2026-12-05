@@ -688,3 +688,65 @@ test('Native track rack respects DSP before/after VST without replacing the VST 
     await fsp.rm(directory,{recursive:true,force:true});
   }
 });
+
+test('Native master routes pre/post aux, same-block sidechain and project automation', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'atlas-master-routing-'));
+  const ok = async command => {
+    const result = await command;
+    assert.equal(result.ok, true, JSON.stringify(result));
+  };
+  const bounce = async name => {
+    const outWav = path.join(directory, name + '.wav');
+    await ok(bridge.renderOfflineWav({ outPath: outWav, startSec: 0, endSec: 0.05 }));
+    return readMonoFloat32Wav(outWav).samples;
+  };
+  const impulse = (trackId, amplitude) => ok(bridge.setClipImpulse({
+    trackId, startSample: 0, lengthSamples: 2400, impulseAt: 1000, amplitude,
+  }));
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 128 }));
+    await ok(bridge.configureBus({ busId: 'return', gain: 1, pan: 0 }));
+    await ok(bridge.configureTrack({ trackId: 1, kind: 'audio', gain: 0, pan: 0 }));
+    await impulse(1, 0.2);
+    const send = { busId: 'return', level: 50, enabled: true };
+    await ok(bridge.configureTrack({ trackId: 1, auxSends: [{ ...send, preFader: true }] }));
+    const pre = await bounce('pre');
+    assert.ok(Math.abs(pre[1000] - 0.2 * 0.5 * Math.SQRT1_2) < 1e-5);
+    await ok(bridge.configureBusVstRack('return', [{ id: 'latency', dspType: 'limiter', wet: 1 }]));
+    await ok(bridge.configureTrack({ trackId: 1, gain: 1 }));
+    const aligned = await bounce('aligned');
+    assert.equal(aligned.findIndex(sample => Math.abs(sample) > 1e-6), 1064);
+    assert.ok(aligned[1064] > pre[1000] * 2.9, 'Aux and dry paths meet at one impulse');
+    await ok(bridge.configureBusVstRack('return', []));
+    await ok(bridge.configureTrack({ trackId: 1, gain: 0, auxSends: [{ ...send, preFader: false }] }));
+    assert.equal((await bounce('post'))[1000], 0);
+    await ok(bridge.configureTrack({
+      trackId: 1, auxSends: [],
+      automationLanes: [
+        { target: 'volume', enabled: true, max: 1, points: [{ timeSec: 0, value: 0.5 }] },
+        { target: 'pan', enabled: true, max: 1, points: [{ timeSec: 0, value: -1 }] },
+      ],
+    }));
+    assert.ok(Math.abs((await bounce('automation'))[1000] - 0.1) < 1e-5);
+    await ok(bridge.configureTrack({ trackId: 1, gain: 1, automationLanes: [], sidechainSourceTrackId: 2 }));
+    await impulse(1, 0.05);
+    await ok(bridge.configureTrack({ trackId: 2, kind: 'audio', muted: true }));
+    await impulse(2, 0.9);
+    const compressor = id => ok(bridge.sendCommand({
+      cmd: 'configure_track_dsp_rack', trackId: 1,
+      inserts: [{ id, dspType: 'compressor', wet: 1, params: { threshold: -48, ratio: 20, attackMs: 0.5 } }],
+    }));
+    await compressor('detector-on');
+    const ducked = await bounce('detector-on');
+    await ok(bridge.configureTrack({ trackId: 1, sidechainSourceTrackId: -1 }));
+    await compressor('detector-off');
+    const self = await bounce('detector-off');
+    assert.ok(self[1000] > 0.03);
+    assert.ok(ducked[1000] < self[1000] * 0.4);
+  } finally {
+    await bridge.stop();
+    await fsp.rm(directory, { recursive: true, force: true });
+  }
+});

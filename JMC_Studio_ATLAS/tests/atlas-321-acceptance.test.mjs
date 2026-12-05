@@ -641,3 +641,17 @@ test('Range export retains DSP history while streaming and discards only the pre
   assert.equal(copied,length);assert.deepEqual(l,whole.left.slice(start,start+length));assert.deepEqual(r,whole.right.slice(start,start+length));
   assert.ok(Math.abs(l[0])>.1,'Sound before the selected range must still affect the processor');
 });
+
+test('An extended master window renders actual effect decay after the source ends', () => {
+  const sampleRate = 48000;
+  const input = new Float32Array(128);
+  input[127] = 0.5;
+  const track = {
+    id: 1, name: 'Tail impulse', muted: false, solo: false, volume: 1, pan: 0, outputBusId: 'master',
+    auxSends: [], vstSlots: [], left: input, right: input,
+    dspSlots: [{ id: 'echo', type: 'delay', enabled: true, dryWet: 100, params: { timeMs: 10, feedback: 0 } }],
+  };
+  const mix = renderMixOffline({ sampleRate, totalFrames: 1024, tracks: [track] });
+  assert.equal(mix.left.length, 1024);
+  assert.ok(mix.left.subarray(128).some(sample => Math.abs(sample) > 0.01));
+});
