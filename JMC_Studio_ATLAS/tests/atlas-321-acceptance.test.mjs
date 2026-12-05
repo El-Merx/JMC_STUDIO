@@ -19,6 +19,8 @@ import {
   expandMidiClipForVsti,
 } from '../src/audio/vstGraphBridge.ts';
 
+import { trackTimelineStart } from '../src/utils/sessionPlayback.ts';
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 async function startLiveServer(port) {
@@ -318,11 +320,11 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
     assert.ok(silenceBefore < 1e-4, `Expected silence before note onset, got ${silenceBefore}`);
     assert.ok(sustainedTone > 0.02, `Expected real sustained VSTi audio via CC64, got ${sustainedTone}`);
 
-    // The note begins 0.4s into this range (track at 0.7s, note at 0.2s, range from 0.5s).
+    // The note begins 0.4s into this range (track at 0.6s + 100ms, note at 0.2s, range from 0.5s).
     // A constant recording in the same track must survive the instrument render.
     const rangedTrack = {
       ...instrument,
-      midiStartSec: 0.7,
+      midiStartSec: trackTimelineStart({ startSec: 0.6, mix: { syncOffsetMs: 100 } }),
       readBlock: (_start, frames, left, right) => {
         left.fill(0.1, 0, frames);
         right.fill(0.1, 0, frames);

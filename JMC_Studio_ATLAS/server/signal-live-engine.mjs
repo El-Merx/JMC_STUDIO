@@ -1421,22 +1421,29 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     if (!route.unifiedEngine || !unifiedBridge || numericTid < 0) return false;
     const tele = unifiedBridge.getLatestTelemetry();
     const sr = Number(tele?.sampleRate) > 0 ? Number(tele.sampleRate) : (route.sampleRate || 48000);
-    const notes = (route.playbackClip?.notes ?? []).map((n) => {
+    const origin = route.playbackClip?.timelineStartSec ?? 0;
+    const outputChannel = (channel) => route.outputChannel > 0
+      ? route.outputChannel - 1
+      : Math.max(0, Math.min(15, Number(channel ?? 0)));
+    const notes = (route.playbackClip?.notes ?? []).flatMap((n) => {
       const startSec = Math.max(0, Number(n.startSec) || 0);
       const durSec = Math.max(0.01, Number(n.durationSec ?? (Number(n.endSec) - startSec)) || 0.1);
       const rawVel = Number(n.velocity ?? 100);
       const velNorm = rawVel > 1 ? Math.max(0.01, Math.min(1, rawVel / 127)) : Math.max(0.01, Math.min(1, rawVel));
-      return {
-        startSample: Math.round(startSec * sr),
-        endSample: Math.round((startSec + durSec) * sr),
-        channel: Math.max(0, Math.min(15, Number(n.channel ?? 0))),
+      const endSample = Math.round((origin + startSec + durSec) * sr);
+      if (endSample <= 0) return [];
+      const startSample = Math.max(0, Math.round((origin + startSec) * sr));
+      return [{
+        startSample,
+        endSample: Math.max(startSample + 1, endSample),
+        channel: outputChannel(n.channel),
         pitch: mapOutboundPitch(route, Math.max(0, Math.min(127, Math.round(Number(n.pitch ?? 60))))),
         velocity: velNorm,
-      };
+      }];
     });
     const controls = (route.playbackClip?.controls ?? []).map((c) => {
-      const timeSec = Math.max(0, Number(c.timeSec) || 0);
-      const ch = Math.max(0, Math.min(15, Number(c.channel ?? 0)));
+      const timeSec = Math.max(0, origin + (Number(c.timeSec) || 0));
+      const ch = outputChannel(c.channel);
       if (c.type === 'pitch_bend') {
         const raw = Number(c.value ?? 0);
         const pbNorm = raw >= -1 && raw <= 1 ? (raw + 1) * 0.5 : Math.max(0, Math.min(1, (raw + 8192) / 16383));
@@ -1457,18 +1464,20 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     return true;
   }
 
-  async function setMidiClipPlayback(trackId, { clip, startSec = 0, playing = true, loopStartSec = null, loopEndSec = null } = {}) {
+  async function setMidiClipPlayback(trackId, { clip, startSec = 0, timelineStartSec = 0, playing = true, loopStartSec = null, loopEndSec = null } = {}) {
     const key = String(trackId);
     const route = midiRoutes.get(key);
     if (!route) throw new Error(`No existe ruta MIDI configurada para pista ${trackId}.`);
     releasePlaybackNotes(route);
+    const origin = Number.isFinite(timelineStartSec) ? timelineStartSec : 0;
     route.playbackClip = clip
       ? {
+          timelineStartSec: origin,
           notes: [...(clip.notes ?? [])].sort((a, b) => a.startSec - b.startSec),
           controls: [...(clip.controls ?? [])].sort((a, b) => a.timeSec - b.timeSec),
         }
       : null;
-    route.playbackCursorSec = Math.max(0, Number(startSec) || 0);
+    route.playbackCursorSec = Math.max(0, Number(startSec) || 0) - origin;
     route.playbackPlaying = Boolean(playing && route.playbackClip);
     route.loopStartSec = loopStartSec != null ? Math.max(0, Number(loopStartSec)) : null;
     route.loopEndSec = loopEndSec != null ? Math.max(0, Number(loopEndSec)) : null;
@@ -1513,6 +1522,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       await setMidiClipPlayback(entry.trackId, {
         clip: entry.clip,
         startSec: entry.startSec ?? 0,
+        timelineStartSec: entry.timelineStartSec,
         playing: true,
         loopStartSec: entry.loopStartSec ?? null,
         loopEndSec: entry.loopEndSec ?? null,

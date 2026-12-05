@@ -1,6 +1,9 @@
 import type {TrackState} from '../types/studio';
 import {computeEffectiveAudible,computePlaybackStartOffset} from './audioMath';
 import {playbackClipTrack} from './clipEditing';
+export function trackTimelineStart(track: Pick<TrackState, 'startSec' | 'mix'>): number {
+  return (track.startSec ?? 0) + (track.mix.syncOffsetMs ?? 0) / 1000;
+}
 /** Identical PCM selection, mute/solo and timeline offsets for playback and export. */
 export function sessionPlaybackPlan(tracks:TrackState[],from:number,exclude:number|null=null){
  return tracks.map((raw,index)=>{const t=playbackClipTrack(raw);const audible=computeEffectiveAudible(index,tracks);const buffer=t.audioBuffer;const plan=buffer?computePlaybackStartOffset(from,t.mix.syncOffsetMs,buffer.duration,0,t.startSec):null;return {track:t,audible,buffer: t.id===exclude?null:buffer,plan:t.id===exclude?null:plan};});

@@ -17,7 +17,7 @@ import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from './utils/temp
 import {matchRecordedAudio,plausibleAvMatch} from './utils/avAlign';
 import {exportRange,visualPlan,readVideoDeviceAdvance,saveVideoDeviceAdvance,type ExportScope} from './utils/avRange';
 import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMovedClips,clipExtent,clipSourceTime,clipVisible,regionStart,type ClipRegion} from './utils/clipEditing';
-import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
+import {trackTimelineStart,sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
 import { recordingStart, trackEnd, type EditorMarker } from './utils/editorMath';
 import { RecoveryPanel } from './components/RecoveryPanel';
 import { snapshotTrack, restorePcm } from './utils/recovery';
@@ -552,7 +552,7 @@ export default function App() {
         .map((t) => (t.startSec ?? 0) + t.mix.syncOffsetMs / 1000 + clipExtent(t));
       const midiMax = activeTracks
         .filter((t) => Boolean(t.midiClip?.notes?.length))
-        .map((t) => (t.startSec ?? 0) + Math.max(t.durationSec || 0, computeMidiClipDurationSec(t.midiClip)));
+        .map((t) => trackTimelineStart(t) + Math.max(t.durationSec || 0, computeMidiClipDurationSec(t.midiClip)));
       return Math.max(base, ...movedMax, ...midiMax);
     },
     [activeTracks, durationMode, fixedDurationSec]
@@ -3216,9 +3216,9 @@ export default function App() {
   };
 
   const handleStartExport = useCallback(
-    async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
+    async (config: ExportConfig | 'wav',wavScope:ExportScope='full') => {
       if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
-      if (!hasAnyTakes || totalDurationSec <= 0) {setExportError('No hay una toma válida con duración para exportar.');return;}
+      if (!hasAnyTakes) {setExportError('No hay una toma válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
       const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
       if(range.duration<=0){setExportError('El intervalo de exportación está vacío.');return;}
@@ -4325,24 +4325,11 @@ export default function App() {
               fetch('/api/live/midi/playback/set', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-JMC-Studio': '1' },
-                body: JSON.stringify({ trackId: tid, clip: nextClip, startSec: currentTimeSec, playing: isPlayingNow }),
+                body: JSON.stringify({
+                  trackId: tid, clip: nextClip, startSec: currentTimeSec,
+                  timelineStartSec: trackTimelineStart(midiTrack), playing: isPlayingNow,
+                }),
               }).catch(() => {});
-              if (studioAudioEngine.isNativeUnifiedEngineActive()) {
-                const sr = getUnifiedSampleRate();
-                const baseStartSec = (midiTrack.startSec ?? 0) + (midiTrack.mix.syncOffsetMs || 0) / 1000;
-                const notes = nextClip.notes.map((n) => {
-                  const s0 = Math.max(0, Math.round((baseStartSec + n.startSec) * sr));
-                  const s1 = Math.max(s0 + 1, Math.round((baseStartSec + n.startSec + Math.max(0.02, n.durationSec)) * sr));
-                  return {
-                    startSample: s0,
-                    endSample: s1,
-                    channel: Number.isFinite(n.channel) ? n.channel : nextClip.isPercussion ? 9 : 0,
-                    pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
-                    velocity: Math.max(0.008, Math.min(1, (n.velocity ?? 100) / 127)),
-                  };
-                });
-                void unifiedEngineClient.setClipMidi({ trackId: tid, notes }).catch(() => {});
-              }
             }}
             onOpenVstiGui={(tid) => {
               const tr = tracks.find((t) => t.id === tid);

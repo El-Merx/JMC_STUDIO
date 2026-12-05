@@ -25,7 +25,7 @@ import {
   generateImpulseResponseSamples,
 } from '../utils/audioMath';
 import { configurePanInput } from './panRouting';
-import {sessionPlaybackPlan,audibleClock} from '../utils/sessionPlayback';
+import {trackTimelineStart,sessionPlaybackPlan,audibleClock} from '../utils/sessionPlayback';
 import { stitchAndTrimPcmChunks, type PcmChunk } from '../utils/pcmBuffer';
 import {
   detectPulseLatencyMs,
@@ -1189,7 +1189,7 @@ export class StudioAudioEngine {
             : undefined,
         automationLanes: track.automationLanes,
         midiClip: track.midiClip,
-        midiStartSec: track.startSec,
+        midiStartSec: trackTimelineStart(track),
         midiOutputChannel: track.mix.midiOutputChannel,
         vstiInstrument: track.mix.vstiInstrument ?? null,
       });

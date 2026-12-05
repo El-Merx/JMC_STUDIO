@@ -192,10 +192,18 @@ test('ATLAS 4.1.1: Track 0 (Vocal/MANTRA path) FX insert + bypass + PreFX/PostFX
       armed: false,
     });
 
+    // Inspect the exact clip submitted to the real native bridge before measuring PCM output.
+    const setClipMidi = bridge.setClipMidi.bind(bridge);
+    let submittedClip;
+    bridge.setClipMidi = (clip) => {
+      submittedClip = clip;
+      return setClipMidi(clip);
+    };
     const midiStartRes = await liveEngine.startAllMidiClipPlayback([
       {
         trackId: 2,
         startSec: 0,
+        timelineStartSec: 0.2,
         clip: {
           notes: [{ pitch: 60, velocity: 110, startSec: 0.02, durationSec: 0.35, channel: 0 }],
           controls: [
@@ -205,6 +213,10 @@ test('ATLAS 4.1.1: Track 0 (Vocal/MANTRA path) FX insert + bypass + PreFX/PostFX
         },
       },
     ]);
+    bridge.setClipMidi = setClipMidi;
+    assert.equal(submittedClip.notes[0].startSample, 10560);
+    assert.equal(submittedClip.notes[0].endSample, 27360);
+    assert.deepEqual(submittedClip.controls.map(control => control.samplePos), [10080, 10080]);
     assert.equal(midiStartRes.ok, true);
     assert.deepEqual(midiStartRes.started, [2], `MIDI clip debe iniciar sin skipped: ${JSON.stringify(midiStartRes)}`);
     assert.equal(midiStartRes.skipped.length, 0, 'NO debe rechazar rutas unificadas como no_vsti_stream');

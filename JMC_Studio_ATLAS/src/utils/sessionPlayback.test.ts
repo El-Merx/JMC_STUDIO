@@ -127,3 +127,14 @@ test('camera calibration is device-specific and only advances the video', () => 
     else Reflect.deleteProperty(globalThis, 'localStorage');
   }
 }));
+
+test('full master export includes unfilmed and offset PCM after the camera interval', () => withAudio(buffer => {
+  const camera = { ...createInitialTracks()[0], videoUrl: 'blob:camera', durationSec: 1 };
+  const audio = {
+    ...createInitialTracks()[1], audioOnly: true, audioBuffer: buffer, durationSec: 1, startSec: 2,
+    mix: { ...createInitialTracks()[1].mix, syncOffsetMs: 125 },
+  };
+  assert.deepEqual(exportRange([camera, audio], 1, 'full'), { start: 0, end: 3.125, duration: 3.125 });
+  assert.deepEqual(exportRange([camera, audio], 1, 'takes'), { start: 0, end: 1, duration: 1 });
+  assert.deepEqual(exportRange([audio], 0, 'full'), { start: 0, end: 3.125, duration: 3.125 });
+}));

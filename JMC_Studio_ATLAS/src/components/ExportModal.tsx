@@ -114,7 +114,7 @@ export function ExportModal({
   const [nativeReady,setNativeReady]=useState<boolean|null>(null);
   useEffect(()=>{if(!open)return;const controller=new AbortController();setNativeReady(null);void nativeAvailability(controller.signal).then(v=>{if(!controller.signal.aborted)setNativeReady(v.available);});return ()=>controller.abort();},[open]);
 
-  const [scope,setScope]=useState<ExportScope>('takes');
+  const [scope,setScope]=useState<ExportScope>('full');
   const [includeMixWav,setIncludeMixWav]=useState(false),[now,setNow]=useState(0);
   useEffect(()=>{if(!isExporting)return;setNow(performance.now());const id=window.setInterval(()=>setNow(performance.now()),250);return()=>window.clearInterval(id);},[isExporting]);
   if (!open) return null;
@@ -123,6 +123,7 @@ export function ExportModal({
   const recordedTracks = activeTracks.filter((t) => Boolean(t.videoUrl));
   const visualTracks=recordedTracks.filter(t=>!t.audioOnly&&hasVisualContent(t));
   const range=exportRange(activeTracks,totalDurationSec,scope);
+  const hasMixSources = activeTracks.some(t => t.videoUrl || t.audioBuffer || t.midiClip?.notes.length);
   const ratio = outputAspect(aspectRatio, exportVisual);
   const dims = getExportDimensions(ratio, resolution);
   const bitrates = computeExportBitrates(resolution, quality, fps);
@@ -625,7 +626,7 @@ export function ExportModal({
                     Exportar Video Final ({selectedFormatInfo ? `.${selectedFormatInfo.extension}` : 'no disponible'})
                   </span>
                 </button>
-                <button type="button" disabled={!recordedTracks.length} onClick={()=>onWav(scope)} className="px-3 py-2 rounded border border-[#4a5361]">Guardar mezcla WAV</button>
+                <button type="button" data-testid="export-master-wav" disabled={!hasMixSources || range.duration <= 0} onClick={()=>onWav(scope)} className="px-3 py-2 rounded border border-[#4a5361]">Guardar mezcla WAV</button>
                 {activeTracks.some((t) => (t.midiClip?.notes?.length ?? 0) > 0) && (
                   <button
                     type="button"

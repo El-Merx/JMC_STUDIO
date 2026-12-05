@@ -743,6 +743,12 @@ try {
   fs.writeFileSync(path.join(evidenceDir, 'e2e-351-edit-midi.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
   recordStep('s09_midi_first_class_timeline_and_play', { ...midiPlayCheck, ...midiClipTimeline });
 
+  await cdp.eval(`document.querySelector('[data-testid="nav-ws-export"]')?.click(); true;`);
+  await waitUntil(cdp, `document.querySelector('[data-testid="export-master-wav"]')?.disabled === false
+    && document.querySelector('select[aria-label="Intervalo de exportación"]')?.value === 'full'`,
+    'MIDI-only session offers a full-session master WAV');
+  recordStep('midi_only_master_wav_available', { fullSession: true });
+
   // Return to Mezcla and explicitly open the SINGLE universal JMC Browser (S11: Inspector still closed, zero duplicate PluginBrowserDrawer!)
   await cdp.eval(`document.querySelector('[data-testid="nav-ws-mix"]')?.click(); true;`);
   await waitUntil(cdp, `Boolean(document.querySelector('[data-testid="signal-console"]'))`, 'Return to Mezcla');

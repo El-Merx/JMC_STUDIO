@@ -1,3 +1,4 @@
+import { trackTimelineStart } from '../utils/sessionPlayback';
 /**
  * JMC SIGNAL LIVE — Persistent Global Realtime Audio, Vocal Monitor & Physical MIDI Service (ATLAS 3.5.1 · S03/S04/S10).
  *
@@ -801,7 +802,8 @@ class MidiLiveService {
           entries: readyTracks.map((t) => ({
             trackId: t.id,
             clip: t.midiClip,
-            startSec: Math.max(0, startSec - (t.startSec ?? 0)),
+            startSec,
+            timelineStartSec: trackTimelineStart(t),
           })),
         }),
       });
