@@ -847,6 +847,7 @@ export function vstHostApi(opts = {}) {
               'Content-Length': outBuf.length,
               'X-JMC-VST3-Latency': String(result.latencySamples ?? 0),
               'X-JMC-VST3-Compensated': compensate ? '1' : '0',
+              'X-JMC-VST3-Render-Mode': result.renderMode || 'offline',
               'X-JMC-VST3-Peak': String(result.peak ?? 0),
               'X-JMC-VST3-NonFinite': String(result.nonFiniteSamples ?? 0),
               'Cache-Control': 'no-store',

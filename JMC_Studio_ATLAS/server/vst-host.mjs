@@ -1,6 +1,7 @@
 // JMC SIGNAL HOST bridge: Node <-> out-of-process jmc-vst3-host (C++17, MIT Steinberg interfaces).
 // A plugin crash/hang can never take down the Electron/Node process: every call is a child process with a hard timeout.
 import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -111,6 +112,7 @@ export function pluginInfo(pluginPath, { classIndex = 0, sampleRate = 48000, tim
 export async function renderThroughPlugin({
   pluginPath, classIndex = 0, inputWav, outputWav, durationSec, sampleRate = 48000, block = 512,
   midiNotes, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000,
+  realtime = false, allowRealtimeFallback = true, run = runHost,
 }) {
   const args = ['render', '--plugin', pluginPath, '--class', String(classIndex), '--out', outputWav,
     '--sr', String(sampleRate), '--block', String(block), '--format', format, '--timeout-ms', String(Math.max(1000, timeoutMs - 2000))];
@@ -125,12 +127,27 @@ export async function renderThroughPlugin({
   }
   let tmpMidi = null;
   if (midiNotes?.length) {
-    tmpMidi = path.join(os.tmpdir(), `jmc-midi-${process.pid}-${Date.now()}.json`);
+    tmpMidi = path.join(os.tmpdir(), `jmc-midi-${process.pid}-${randomUUID()}.json`);
     fs.writeFileSync(tmpMidi, JSON.stringify({ notes: midiNotes }));
     args.push('--midi', tmpMidi);
   }
+  const renderRealtime = async () => {
+    // WAV size gives a conservative upper duration bound for supported PCM.
+    // Allow time for real-time pacing, plugin tails and startup, but keep a hard limit.
+    const seconds = inputWav ? fs.statSync(inputWav).size / (Math.max(1, sampleRate) * 2) : Math.max(0, Number(durationSec ?? 2));
+    const wallMs = Math.min(0x7fffffff, Math.max(timeoutMs, Math.ceil((seconds + Math.max(1, Number(tailSec) || 0) + 60) * 1000)));
+    const result = await run([...args, '--mode', 'realtime'], { timeoutMs: wallMs });
+    return { ...result, renderMode: 'realtime' };
+  };
   try {
-    return await runHost(args, { timeoutMs });
+    if (realtime) return await renderRealtime();
+    const result = await run(args, { timeoutMs });
+    // Retry only explicit processing-mode setup failures, never faults or timeouts.
+    if (!result.ok && allowRealtimeFallback && /stage=setupProcessing:/i.test(String(result.error))) {
+      const retry = await renderRealtime();
+      return { ...retry, offlineError: result.error };
+    }
+    return { ...result, renderMode: 'offline' };
   } finally {
     if (tmpMidi) fs.rmSync(tmpMidi, { force: true });
   }

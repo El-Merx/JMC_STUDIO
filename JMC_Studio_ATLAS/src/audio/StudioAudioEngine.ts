@@ -4,9 +4,9 @@ import {actualChannels} from "../utils/desktopU1.mjs";
 import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from '../utils/tempoAnalysis';
 import {countInPhase} from '../utils/avAlign';
 import { jmcResolveFx, jmcApplyNativeFx, jmcCreatePeak, jmcGateTarget, jmcCreatePeakGuard, jmcApplyPeakGuard, jmcReadFxAnalysis, type NativeFxSettings } from './nativeFx';
-import { renderMixOfflineAsync, type OfflineTrackSource } from './offlineMixRenderer';
+import { renderMixOfflineAsync, copyPcmWindow, type OfflineTrackSource } from './offlineMixRenderer';
 import { processVstChainViaHost, renderVstiTrackViaHost } from './vstGraphBridge';
-import type { SignalMeterSnapshot } from './lufsCorrelationMeter';
+import { SignalMeterSuite, type SignalMeterSnapshot } from './lufsCorrelationMeter';
 import type {
   ChannelMixSettings,
   CountInState,
@@ -1286,7 +1286,36 @@ export class StudioAudioEngine {
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
     if (this.usesSignalGraph(tracks, this.lastMasterSettings)) {
-      return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
+      // Warm stateful processors from project start before cutting a range. The
+      // discarded prefix is streamed, never stored in a second master buffer.
+      if (rangeStart <= 0) return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
+      const ctx = await this.ensureContextAsync();
+      const sr = ctx.sampleRate;
+      const start = Math.max(0, Math.round(rangeStart * sr));
+      const length = Math.max(1, Math.round(duration * sr));
+      if (length * 8 > 512 * 1024 * 1024) throw Error('Mezcla PCM supera 512 MiB. Exporta por fragmentos.');
+      const out = ctx.createBuffer(2, length, sr);
+      const left = out.getChannelData(0), right = out.getChannelData(1);
+      const meters = new SignalMeterSuite(sr);
+      let copied = 0;
+      await this.renderOfflineSignalMix(tracks, 0, (start + length) / sr, {
+        signal, progress, skipOutputBuffer: true,
+        onOutputBlock: (l, r, offset) => {
+          const window = copyPcmWindow(l, r, offset, start, left, right);
+          if (window.count > 0) {
+            if (window.offset !== copied) throw Error('PCM de rango fuera de orden.');
+            meters.analyzeBlock(left.subarray(window.offset, window.offset + window.count), right.subarray(window.offset, window.offset + window.count));
+            copied += window.count;
+          }
+        },
+      });
+      if (copied !== length) throw Error('PCM de rango incompleto.');
+      this.lastSignalMeters = meters.snapshot;
+      this.lastMasterExport = {
+        peak: Math.pow(10, Math.max(meters.snapshot.peakLeftDb, meters.snapshot.peakRightDb) / 20),
+        overs: meters.snapshot.clipping ? 1 : 0,
+      };
+      return out;
     }
     const ctx=await this.ensureContextAsync();if(ctx.state!=='running'||!ctx.audioWorklet||!this.masterGain)throw Error('Captura maestra PCM no disponible.');
     if(!this.masterCaptureReady)this.masterCaptureReady=ctx.audioWorklet.addModule(new URL('./master-capture-worklet.js',import.meta.url)).catch(e=>{this.masterCaptureReady=null;throw e;});

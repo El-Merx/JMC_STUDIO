@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
+import { renderMixOffline, renderMixOfflineAsync, copyPcmWindow } from '../src/audio/offlineMixRenderer.ts';
 import {
   encodeStereoFloat32Wav,
   decodeWavToStereoFloat32,
@@ -593,4 +593,23 @@ test('Direct VST export skips zero wet without creating a host instance and repo
   assert.equal(result.right,right);
   assert.equal(result.appliedLatencySamples,0);
   await assert.rejects(processVstChainViaHost('track:1',[{...slot,dryWet:100}],left,right,48000),/Unavailable FX/);
+});
+
+
+test('Range export retains DSP history while streaming and discards only the prefix', async () => {
+  const sampleRate=48000,totalFrames=4099,blockSize=128,start=777,length=1025;
+  const input=new Float32Array(totalFrames);input[700]=.7;input[780]=.1;
+  const track={id:1,name:'History',muted:false,solo:false,volume:1,pan:0,outputBusId:'master',auxSends:[],dspSlots:[],vstSlots:[],left:input,right:input};
+  const vst={instanceId:'memory',pluginName:'History',enabled:true,bypassed:false,isInstrument:false,dryWet:100,latencySamples:0};
+  const opts={sampleRate,totalFrames,blockSize,tracks:[track],masterVst:[vst],processVstChain:async(_scope,_slots,l,r)=>{
+    const apply=x=>{let v=0;return Float32Array.from(x,s=>v=.99*v+s);};
+    return {left:apply(l),right:apply(r),appliedLatencySamples:0};
+  }};
+  const whole=await renderMixOfflineAsync(opts);
+  const l=new Float32Array(length),r=new Float32Array(length);let copied=0;
+  await renderMixOfflineAsync({...opts,skipOutputBuffer:true,onOutputBlock:(a,b,offset)=>{
+    const w=copyPcmWindow(a,b,offset,start,l,r);if(w.count){assert.equal(w.offset,copied);copied+=w.count;}
+  }});
+  assert.equal(copied,length);assert.deepEqual(l,whole.left.slice(start,start+length));assert.deepEqual(r,whole.right.slice(start,start+length));
+  assert.ok(Math.abs(l[0])>.1,'Sound before the selected range must still affect the processor');
 });

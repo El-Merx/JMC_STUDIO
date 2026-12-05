@@ -193,3 +193,30 @@ test('live stream: blocks round-trip, latency reported, events + params applied;
   assert.ok(f.faulted);
   await assert.rejects(f.process(z.subarray(0, 256), z.subarray(0, 256)));
 });
+
+
+test('VST render retries an explicit offline setup rejection in realtime but never retries a crash', async () => {
+  const calls=[];
+  const base={pluginPath:FX,outputWav:path.join(tmp,'fallback.wav'),durationSec:.1};
+  const result=await renderThroughPlugin({...base,run:async(args)=>{
+    calls.push(args);
+    return args.includes('realtime')?{ok:true}:{ok:false,error:'stage=setupProcessing: fallo (kResultFalse)'};
+  }});
+  assert.equal(result.ok,true);
+  assert.equal(result.renderMode,'realtime');
+  assert.equal(calls.length,2);
+  let faults=0;
+  const crash=await renderThroughPlugin({...base,run:async()=>{faults++;return {ok:false,error:'plugin_crashed'};}});
+  assert.equal(crash.ok,false);assert.equal(faults,1);
+});
+test('Paced realtime VST render produces the same compensated PCM as offline', async () => {
+  const input=path.join(tmp,'rt-mode-input.wav'), a=path.join(tmp,'rt-mode-off.wav'), b=path.join(tmp,'rt-mode-on.wav');
+  const sig=impulse(4800,321);writeWav(input,sig,sig);
+  const opts={pluginPath:FX,inputWav:input,compensate:true,tailSec:0};
+  const off=await renderThroughPlugin({...opts,outputWav:a});
+  const start=performance.now();
+  const rt=await renderThroughPlugin({...opts,outputWav:b,realtime:true});
+  assert.equal(off.ok,true,JSON.stringify(off));assert.equal(rt.ok,true,JSON.stringify(rt));
+  assert.equal(rt.renderMode,'realtime');assert.ok(performance.now()-start>=90,'Realtime render must be paced');
+  assert.deepEqual(readWav(a).L,readWav(b).L);assert.deepEqual(readWav(a).R,readWav(b).R);
+});

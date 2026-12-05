@@ -299,6 +299,8 @@ static int cmdRender() {
     std::stable_sort(evs.begin(), evs.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) { return a.frame < b.frame; });
 
     size_t ei = 0;
+    const bool pacedRealtime = arg("mode") == "realtime";
+    const auto renderStart = std::chrono::steady_clock::now();
     for (size_t pos = 0; pos < totalIn; pos += static_cast<size_t>(block)) {
         touchDeadline(timeout);
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(block), totalIn - pos));
@@ -309,6 +311,10 @@ static int cmdRender() {
             local.push_back(e);
         }
         if (!h.processBlock(inL.data() + pos, inR.data() + pos, outL.data() + pos, outR.data() + pos, n, local, pos, err)) return fail(err);
+        if (pacedRealtime) {
+            const auto elapsed = std::chrono::duration<double>(static_cast<double>(pos + n) / in.sampleRate);
+            std::this_thread::sleep_until(renderStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(elapsed));
+        }
     }
     touchDeadline(0);
 

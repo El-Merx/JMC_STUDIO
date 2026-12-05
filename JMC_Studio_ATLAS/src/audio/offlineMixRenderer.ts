@@ -102,6 +102,23 @@ export interface OfflineMixResult {
   elapsedMs: number;
 }
 
+/** Copy only the intersection of a rendered PCM block and an output window. */
+export function copyPcmWindow(
+  left: Float32Array, right: Float32Array, blockOffset: number,
+  windowStart: number, outL: Float32Array, outR: Float32Array,
+): { offset: number; count: number } {
+  const from = Math.max(blockOffset, windowStart);
+  const end = Math.min(blockOffset + Math.min(left.length, right.length), windowStart + Math.min(outL.length, outR.length));
+  const count = Math.max(0, end - from);
+  const offset = from - windowStart;
+  if (count > 0) {
+    const src = from - blockOffset;
+    outL.set(left.subarray(src, src + count), offset);
+    outR.set(right.subarray(src, src + count), offset);
+  }
+  return { offset, count };
+}
+
 function readTrackSource(
   t: OfflineTrackSource,
   pos: number,
