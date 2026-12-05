@@ -320,6 +320,32 @@ test('A01 + A02 + A04: Real VST3 (-6.02 dB, PDC, Bypass, Bus/Master), VSTi MIDI 
     assert.ok(silenceBefore < 1e-4, `Expected silence before note onset, got ${silenceBefore}`);
     assert.ok(sustainedTone > 0.02, `Expected real sustained VSTi audio via CC64, got ${sustainedTone}`);
 
+    const expressive = await renderVstiTrackViaHost({
+      ...instrument,
+      midiClip: {
+        ...instrument.midiClip,
+        controls: [
+          ...instrument.midiClip.controls,
+          { type: 'cc', timeSec: 0.45, controller: 11, value: 0, channel: 0 },
+          { type: 'cc', timeSec: 0.65, controller: 11, value: 127, channel: 0 },
+          { type: 'pitch_bend', timeSec: 0.65, value: 8191, channel: 0 },
+        ],
+      },
+    }, midiFrames, sr);
+    assert.ok(rms(expressive.left, 24000, 29000) < 1e-4, 'CC11 must silence the held note');
+    assert.ok(rms(expressive.left, 32500, 35000) > 0.02, 'Restoring CC11 must restore the held note');
+    const upwardCrossings = (samples) => {
+      let count = 0;
+      for (let frame = 32500; frame < 35000; frame++) {
+        if (samples[frame - 1] < 0 && samples[frame] >= 0) count++;
+      }
+      return count;
+    };
+    assert.ok(
+      upwardCrossings(expressive.left) >= upwardCrossings(resVsti.left) + 2,
+      'Pitch bend must raise the frequency of the same note',
+    );
+
     // The note begins 0.4s into this range (track at 0.6s + 100ms, note at 0.2s, range from 0.5s).
     // A constant recording in the same track must survive the instrument render.
     const rangedTrack = {

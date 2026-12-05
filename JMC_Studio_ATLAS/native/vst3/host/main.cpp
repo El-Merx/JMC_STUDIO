@@ -216,35 +216,46 @@ static int cmdInfo() {
     return emit(std::move(o));
 }
 
-struct NoteSpec {
-    double startSec, durSec;
-    int pitch;
-    float velocity;
-    int channel;
-};
-
-static std::vector<NoteSpec> readNotes(const std::string& path, std::string& err) {
-    std::vector<NoteSpec> notes;
-    std::vector<uint8_t> raw = readFileBytes(path);
+static std::vector<ScheduledEvent> readMidiEvents(const std::string& path, double sampleRate, size_t inputFrames, std::string& err) {
+    std::vector<ScheduledEvent> events;
+    const std::vector<uint8_t> raw = readFileBytes(path);
     if (raw.empty()) {
         err = "No se pudo leer MIDI JSON: " + path;
-        return notes;
+        return events;
     }
+    const double duration = static_cast<double>(inputFrames) / sampleRate;
     try {
-        JsonValue j = jmc::parseJson(std::string(raw.begin(), raw.end()));
-        const JsonValue* arr = j.get("notes");
-        if (arr && arr->isArray()) {
-            for (const JsonValue& n : arr->arrVal) {
-                int ch = static_cast<int>(n.getInt("channel", 0)) & 0x0F;
-                int p = static_cast<int>(n.getInt("pitch", 60)) & 0x7F;
-                notes.push_back({n.getNumber("startSec"), n.getNumber("durationSec", 0.25), (ch << 8) | p,
-                                 static_cast<float>(n.getNumber("velocity", 0.8)), ch});
+        const JsonValue j = jmc::parseJson(std::string(raw.begin(), raw.end()));
+        const JsonValue* controls = j.get("controls");
+        if (controls && controls->isArray()) {
+            for (const JsonValue& c : controls->arrVal) {
+                const double time = c.getNumber("timeSec", -1);
+                const auto controller = c.getInt("controller", -1);
+                if (!(time >= 0 && time < duration) || controller < 0 || controller > kPitchBend) continue;
+                const int ch = static_cast<int>(c.getInt("channel", 0)) & 0x0F;
+                const float value = static_cast<float>(std::clamp(c.getNumber("value"), 0.0, 1.0));
+                events.emplace_back(static_cast<size_t>(time * sampleRate), false, (ch << 16) | static_cast<int>(controller), value, 2);
+            }
+        }
+        const JsonValue* notes = j.get("notes");
+        if (notes && notes->isArray()) {
+            for (const JsonValue& n : notes->arrVal) {
+                const double start = n.getNumber("startSec");
+                const double length = n.getNumber("durationSec", 0.25);
+                if (!(start >= 0 && start < duration && length > 0)) continue;
+                const int ch = static_cast<int>(n.getInt("channel", 0)) & 0x0F;
+                const int pitch = (ch << 8) | (static_cast<int>(n.getInt("pitch", 60)) & 0x7F);
+                const auto on = static_cast<size_t>(start * sampleRate);
+                const auto off = static_cast<size_t>(std::min(start + length, duration) * sampleRate);
+                events.emplace_back(on, true, pitch, static_cast<float>(n.getNumber("velocity", 0.8)));
+                events.emplace_back(std::max(on + 1, off), false, pitch, 0.0f);
             }
         }
     } catch (const std::exception& e) {
         err = std::string("MIDI JSON invalido: ") + e.what();
     }
-    return notes;
+    std::stable_sort(events.begin(), events.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) { return a.frame < b.frame; });
+    return events;
 }
 
 static int cmdRender() {
@@ -270,9 +281,9 @@ static int cmdRender() {
         return fail("La frecuencia del WAV (" + std::to_string(in.sampleRate) + ") no coincide con --sr (" + std::to_string(static_cast<int>(h.sampleRate())) + ")");
     }
 
-    std::vector<NoteSpec> notes;
+    std::vector<ScheduledEvent> evs;
     if (!arg("midi").empty()) {
-        notes = readNotes(arg("midi"), err);
+        evs = readMidiEvents(arg("midi"), sr, in.frames, err);
         if (!err.empty()) return fail(err);
     }
 
@@ -289,15 +300,6 @@ static int cmdRender() {
     }
 
     const int block = static_cast<int>(argNum("block", 512));
-    std::vector<ScheduledEvent> evs;
-    for (const NoteSpec& n : notes) {
-        size_t on = static_cast<size_t>(n.startSec * in.sampleRate);
-        size_t off = static_cast<size_t>((n.startSec + n.durSec) * in.sampleRate);
-        evs.push_back({on, true, n.pitch, n.velocity});
-        evs.push_back({off, false, n.pitch, 0.0f});
-    }
-    std::stable_sort(evs.begin(), evs.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) { return a.frame < b.frame; });
-
     size_t ei = 0;
     const bool pacedRealtime = arg("mode") == "realtime";
     const auto renderStart = std::chrono::steady_clock::now();

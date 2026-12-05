@@ -218,17 +218,25 @@ export async function renderVst3Audio(
   };
 }
 
+export type VstMidiControl = {
+  timeSec: number;
+  channel: number;
+  controller: number;
+  value: number;
+};
+
 export async function renderVst3Midi(
   instanceId: string,
   midiNotes: { startSec: number; durationSec: number; pitch: number; velocity: number; channel?: number }[],
   durationSec: number,
   sampleRate = 48000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  midiControls?: VstMidiControl[]
 ): Promise<{ wav: ArrayBuffer; peak: number }> {
   const res = await fetch(`/api/vst3/instances/${encodeURIComponent(instanceId)}/render`, {
     method: 'POST',
     headers: { ...H, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ midiNotes, durationSec, sampleRate }),
+    body: JSON.stringify({ midiNotes, durationSec, sampleRate, midiControls }),
     signal,
   });
   if (!res.ok) {

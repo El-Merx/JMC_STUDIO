@@ -106,12 +106,12 @@ export function pluginInfo(pluginPath, { classIndex = 0, sampleRate = 48000, tim
 }
 
 /**
- * Offline render through a VST3/VSTi. `midiNotes` -> temp JSON. `params` is {id: plainValue}.
+ * Offline render through a VST3/VSTi. MIDI notes and controls use temporary JSON. `params` is {id: plainValue}.
  * `compensate` removes the plugin-reported latency so output is sample-aligned with the input (PDC).
  */
 export async function renderThroughPlugin({
   pluginPath, classIndex = 0, inputWav, outputWav, durationSec, sampleRate = 48000, block = 512,
-  midiNotes, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000,
+  midiNotes, midiControls, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000,
   realtime = false, allowRealtimeFallback = true, run = runHost,
 }) {
   const args = ['render', '--plugin', pluginPath, '--class', String(classIndex), '--out', outputWav,
@@ -126,9 +126,9 @@ export async function renderThroughPlugin({
     args.push('--params', Object.entries(params).map(([k, v]) => `${k}=${v}`).join(','));
   }
   let tmpMidi = null;
-  if (midiNotes?.length) {
+  if (midiNotes?.length || midiControls?.length) {
     tmpMidi = path.join(os.tmpdir(), `jmc-midi-${process.pid}-${randomUUID()}.json`);
-    fs.writeFileSync(tmpMidi, JSON.stringify({ notes: midiNotes }));
+    fs.writeFileSync(tmpMidi, JSON.stringify({ notes: midiNotes, controls: midiControls }));
     args.push('--midi', tmpMidi);
   }
   const renderRealtime = async () => {

@@ -15,6 +15,7 @@ import {
   listVst3Instances,
   renderVst3Audio,
   renderVst3Midi,
+  type VstMidiControl,
   updateVst3Instance,
 } from '../utils/vstHostClient';
 
@@ -297,6 +298,38 @@ export async function processVstChainViaHost(
   return { left: curL, right: curR, appliedLatencySamples: totalLatency };
 }
 
+function midiControlsForRender(
+  clip: MidiTrackClip, startSec: number, durationSec: number, outputChannel = 0
+): VstMidiControl[] {
+  const carried = new Map<string, VstMidiControl>();
+  const events: VstMidiControl[] = [];
+  for (const control of [...(clip.controls ?? [])].sort((a, b) => a.timeSec - b.timeSec)) {
+    const timeSec = control.timeSec - startSec;
+    if (!Number.isFinite(timeSec) || timeSec >= durationSec) continue;
+    const channel = Math.max(0, Math.min(15, Math.round(outputChannel > 0 ? outputChannel - 1 : (control.channel ?? 0))));
+    let controller: number;
+    let value: number;
+    if (control.type === 'pitch_bend') {
+      controller = 129;
+      value = (control.value + 8192) / 16384;
+    } else if (control.type === 'channel_pressure') {
+      controller = 128;
+      value = control.value / 127;
+    } else if (control.type === 'cc' && control.controller !== undefined && control.controller !== 64) {
+      // Sustain is already applied according to the source port/channel when expanding note lengths.
+      controller = control.controller;
+      value = control.value / 127;
+    } else {
+      continue;
+    }
+    if (!Number.isFinite(value)) continue;
+    const event = { timeSec: Math.max(0, timeSec), channel, controller, value: Math.max(0, Math.min(1, value)) };
+    if (timeSec < 0) carried.set(`${channel}:${controller}`, event);
+    else events.push(event);
+  }
+  return [...carried.values(), ...events];
+}
+
 /**
  * Synthesize a MIDI track through its assigned VSTi instrument via jmc-vst3-host.
  */
@@ -315,9 +348,8 @@ export async function renderVstiTrackViaHost(
   if (!vsti || !vsti.enabled || vsti.bypassed) return null;
 
   const durationSec = totalFrames / sampleRate;
-  const notes = expandMidiClipForVsti(
-    track.midiClip, rangeStartSec - (track.midiStartSec ?? 0), durationSec, track.midiOutputChannel
-  );
+  const clipStart = rangeStartSec - (track.midiStartSec ?? 0);
+  const notes = expandMidiClipForVsti(track.midiClip, clipStart, durationSec, track.midiOutputChannel);
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
@@ -325,8 +357,9 @@ export async function renderVstiTrackViaHost(
     throw new Error(`No se puede exportar "${track.name}": falta el instrumento "${vsti.pluginName}".`);
   }
 
+  const controls = midiControlsForRender(track.midiClip, clipStart, durationSec, track.midiOutputChannel);
   const rendered = await withOfflineVstInstance(vsti, sampleRate, signal,
-    id => renderVst3Midi(id, notes, Math.max(0.05, durationSec), sampleRate, signal));
+    id => renderVst3Midi(id, notes, Math.max(0.05, durationSec), sampleRate, signal, controls));
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);
