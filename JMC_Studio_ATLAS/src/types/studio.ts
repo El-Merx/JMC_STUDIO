@@ -214,6 +214,7 @@ export interface ChannelMixSettings {
   eqHigh: number;       // -12 to +12 dB
   reverbSend: number;   // 0 to 100 (%)
   videoAdvanceMs?: number; // independent video-only calibration, milliseconds
+  videoCalibrationDeviceId?: string;
   syncOffsetMs: number; // -500 to +500 ms
   gateEnabled: boolean; // Per-channel 85Hz HPF + smooth real-time noise gate
   compEnabled: boolean; // Per-channel dynamics compressor

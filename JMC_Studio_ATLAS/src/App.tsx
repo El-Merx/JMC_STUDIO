@@ -2383,8 +2383,9 @@ export default function App() {
         const savedId = recordingTrackIdRef.current;
         if (savedId !== null) {
           const activeCam = hardware.devices.cameras.find((c) => c.deviceId === hardware.settings.videoDeviceId) ?? hardware.devices.cameras[0];
+          const videoCalibrationDeviceId = hardware.settings.videoDeviceId?.trim() || '__default__';
           const deviceVideoAdvanceMs = resolveVideoDeviceLatencyMs(
-            hardware.settings.videoDeviceId,
+            videoCalibrationDeviceId,
             activeCam?.label,
             hardware.settings.videoLatencyByDeviceMs
           );
@@ -2400,7 +2401,7 @@ export default function App() {
                 nativeVstiWav: undefined,
                 durationSec: musicalDuration,
                 trimStartSec: videoTrim,
-                mix:{...t.mix,videoAdvanceMs:deviceVideoAdvanceMs},
+                mix:{...t.mix,videoAdvanceMs:deviceVideoAdvanceMs,videoCalibrationDeviceId},
                 source: 'recorded',
                 startSec:recordFromRef.current, audioOnly:false, referenceInfo:undefined, clipRegions:undefined,
                 recordedAtMs: t.recordedAtMs ?? Date.now(),
@@ -4446,6 +4447,22 @@ export default function App() {
                   setBannerNotice(`Adelanto de imagen de esta toma: ${advance} ms.`);
                 }}
               >Calibrar palmada</button>
+            )}
+            {syncTrack?.source === 'recorded' && syncTrack.videoUrl && syncTrack.mix.videoCalibrationDeviceId && (
+              <button
+                type="button"
+                className="flagship-btn sm"
+                disabled={status!=='stopped'&&status!=='paused'}
+                onClick={() => {
+                  const key = syncTrack.mix.videoCalibrationDeviceId;
+                  if (!key) return;
+                  const ms = Math.max(-500, Math.min(1000, syncTrack.mix.videoAdvanceMs ?? 0));
+                  hardware.updateSettings({
+                    videoLatencyByDeviceMs: { ...hardware.settings.videoLatencyByDeviceMs, [key]: ms },
+                  });
+                  setBannerNotice(`Compensación guardada para esta cámara: ${ms} ms.`);
+                }}
+              >Guardar para esta cámara</button>
             )}
           </div>
           <span className="text-[11px] text-[var(--muted)]">{syncTrack?'Ajusta A/V conjunto o solo imagen en ms con precisión sobre la pista activa.':'Graba o importa una toma para ajustar la sincronización.'}</span>
