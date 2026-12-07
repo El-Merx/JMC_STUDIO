@@ -21,6 +21,7 @@ import { pruneProxyCache } from '../server/vision-proxies.mjs';
 import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
 import { processVstChainViaHost, renderVstiTrackViaHost } from '../src/audio/vstGraphBridge.ts';
 import { vstHostApi } from '../server/vst-host-api.mjs';
+import { updateRackDspSlot } from '../src/components/ChannelInsertRack.tsx';
 import { bundledPluginDir } from '../server/vst-host.mjs';
 import {
   DEFAULT_CHANNEL_SIGNAL_FX_SPECS,
@@ -344,4 +345,19 @@ test('Master PCM combines four takes and two real VSTi through the isolated expo
   assert.ok(rms(mix.left.subarray(14500, 17800)) < 0.001, 'Pan isolates the second instrument');
   const { instances } = await fetch('/api/vst3/instances').then(res => res.json());
   assert.deepEqual(instances, [before], 'Render preserves host state and releases temporary instances');
+});
+
+
+test('SIGNAL FX keeps a loaded channel rack in order and leaves adjacent channels untouched', () => {
+  const defaults = createDefaultChannelSignalFx();
+  const reverb = { ...defaults.find(slot => slot.type === 'reverb'), id: 'existing-reverb', enabled: true };
+  const delay = defaults.find(slot => slot.type === 'delay');
+  const vst = { kind: 'vst3', id: 'existing-vst' };
+  const before = [vst, { kind: 'dsp', id: reverb.id, dsp: reverb }];
+  const after = updateRackDspSlot(before, { ...reverb, dryWet: 65 });
+  assert.deepEqual(after.map(item => item.id), before.map(item => item.id));
+  assert.equal(after[0], vst);
+  assert.equal(after[1].dsp.dryWet, 65);
+  assert.equal(before[1].dsp.dryWet, reverb.dryWet);
+  assert.deepEqual(updateRackDspSlot(after, delay).map(item => item.id), [vst.id, reverb.id, delay.id]);
 });

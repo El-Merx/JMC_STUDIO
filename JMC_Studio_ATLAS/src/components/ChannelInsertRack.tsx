@@ -33,6 +33,17 @@ export function resolveOrderedInserts(mix: {
   return merged;
 }
 
+export function updateRackDspSlot(items: ChannelInsertItem[], dsp: SignalDspSlot): ChannelInsertItem[] {
+  const index = items.findIndex(item => item.kind === 'dsp' && item.dsp.id === dsp.id);
+  const next = [...items];
+  if (index >= 0) {
+    next[index] = { ...next[index], kind: 'dsp', dsp };
+  } else {
+    next.push({ id: dsp.id, kind: 'dsp', dsp });
+  }
+  return next;
+}
+
 export function splitInsertsToLegacy(items: ChannelInsertItem[]): {
   inserts: ChannelInsertItem[];
   dspChain: SignalDspSlot[];

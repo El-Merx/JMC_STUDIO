@@ -8,7 +8,7 @@
  */
 import { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy } from './ChannelInsertRack';
+import { ChannelInsertRack, resolveOrderedInserts, splitInsertsToLegacy, updateRackDspSlot } from './ChannelInsertRack';
 import { ensureVstSlotInstance } from '../audio/vstGraphBridge';
 import {
   DEFAULT_CHANNEL_SIGNAL_FX_SPECS,
@@ -1491,15 +1491,11 @@ export function MixerPanel(props: MixerPanelProps) {
                 <span className="text-[10px] text-[#9BA6B8] truncate max-w-[110px]" title={channel.name}>{channel.name}</span>
               </div>
               {(() => {
-                const ensured = ensureDefaultChannelSignalFx(channel.mix.dspChain);
-                const commitChannelDsp = (nextDsp: typeof ensured) => {
-                  const baseInserts = resolveOrderedInserts(channel.mix);
-                  const nonDefaultVst = baseInserts.filter((it) => it.kind === 'vst3');
-                  const mergedInserts: ChannelInsertItem[] = [
-                    ...nextDsp.map((dsp) => ({ id: dsp.id, kind: 'dsp' as const, dsp })),
-                    ...nonDefaultVst,
-                  ];
-                  const split = splitInsertsToLegacy(mergedInserts);
+                const baseInserts = resolveOrderedInserts(channel.mix);
+                const existingDsp = baseInserts.flatMap(item => item.kind === 'dsp' ? [item.dsp] : []);
+                const ensured = ensureDefaultChannelSignalFx(existingDsp);
+                const commitChannelDsp = (slot: (typeof ensured)[number]) => {
+                  const split = splitInsertsToLegacy(updateRackDspSlot(baseInserts, slot));
                   props.onUpdateTrackMix(channel.id, {
                     inserts: split.inserts,
                     dspChain: split.dspChain,
@@ -1529,12 +1525,7 @@ export function MixerPanel(props: MixerPanelProps) {
                         aria-pressed={slot.enabled}
                         data-testid={`signal-fx-toggle-${spec.type}`}
                         title={`${spec.label} (${slot.enabled ? 'Activo' : 'Desactivado'})`}
-                        onClick={() => {
-                          const next = ensured.map((s) =>
-                            s.id === slot.id ? { ...s, enabled: !s.enabled } : s
-                          );
-                          commitChannelDsp(next);
-                        }}
+                        onClick={() => commitChannelDsp({ ...slot, enabled: !slot.enabled })}
                         className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold tracking-wider border ${
                           slot.enabled
                             ? 'bg-[#52D9C7] text-[#081014] border-[#52D9C7]'
@@ -1554,14 +1545,9 @@ export function MixerPanel(props: MixerPanelProps) {
                         accent={slot.enabled ? spec.accent : '#64748B'}
                         onChange={(nextVal) => {
                           if (props.locked) return;
-                          const next = ensured.map((s) => {
-                            if (s.id !== slot.id) return s;
-                            if (spec.knobTarget === 'dryWet') {
-                              return { ...s, dryWet: nextVal };
-                            }
-                            return { ...s, params: { ...s.params, [spec.knobTarget]: nextVal } };
-                          });
-                          commitChannelDsp(next);
+                          commitChannelDsp(spec.knobTarget === 'dryWet'
+                            ? { ...slot, dryWet: nextVal }
+                            : { ...slot, params: { ...slot.params, [spec.knobTarget]: nextVal } });
                         }}
                       />
                     </div>
