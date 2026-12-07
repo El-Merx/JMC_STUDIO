@@ -393,10 +393,10 @@ test('Master PCM combines four takes and two real VSTi through the isolated expo
   assert.ok(rms(mix.left.subarray(14500, 17800)) < 0.001, 'Pan isolates the second instrument');
   const fx = { ...tracks[0].vstSlots[0], parameters: { 0: -18 } };
   const distortion = { id: 'mixed-distortion', type: 'distortion', enabled: true, dryWet: 100, params: { drive: 18 } };
-  const source = new Float32Array(4096).map((_, frame) => Math.sin(frame * .13) * .5);
+  const testTone = new Float32Array(4096).map((_, frame) => Math.sin(frame * .13) * .5);
   const renderOrder = inserts => renderMixOfflineAsync({
-    sampleRate, totalFrames: source.length, processVstChain: processVstChainViaHost,
-    tracks: [{ id: 9, volume: 1, pan: -1, left: source, dspSlots: [distortion], vstSlots: [fx], inserts }],
+    sampleRate, totalFrames: testTone.length, processVstChain: processVstChainViaHost,
+    tracks: [{ id: 9, volume: 1, pan: -1, left: testTone, dspSlots: [distortion], vstSlots: [fx], inserts }],
   });
   const dspInsert = { id: distortion.id, kind: 'dsp', dsp: distortion };
   const vstInsert = { id: fx.instanceId, kind: 'vst3', vst: fx };
