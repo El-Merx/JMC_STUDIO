@@ -66,13 +66,16 @@ def main() -> None:
         'jmc-vst3-host.exe',
     ):
         src_exe = APP / 'native/bin' / exe
-        if exe in ('jmc-native-core.exe', 'jmc-audio-engine.exe', 'jmc-vst3-scanner.exe') and not src_exe.is_file():
+        if exe in ('jmc-native-core.exe', 'jmc-audio-engine.exe', 'jmc-vst3-scanner.exe', 'jmc-vst3-host.exe', 'jmc-vst3-unified-test.exe') and not src_exe.is_file():
             raise SystemExit(f'Missing required native binary: {src_exe}')
         if src_exe.is_file():
             shutil.copy2(src_exe, dest / 'native/bin' / exe)
 
-    # Copy optional MIT Reference VST3 bundles (never copy test fault plugin!)
+    # Ship the MIT reference plugins used to verify the installed host.
     bundles_src = APP / 'native/vst3/bundles'
+    for bundle in ('JMC_Reference_PolySynth.vst3', 'JMC_Reference_ChannelFX.vst3'):
+        if not (bundles_src / bundle).is_dir():
+            raise SystemExit(f'Missing required reference VST3 bundle: {bundle}')
     if bundles_src.is_dir():
         bundles_dst = dest / 'native/vst3/bundles'
         bundles_dst.mkdir(parents=True, exist_ok=True)

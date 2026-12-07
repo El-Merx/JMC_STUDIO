@@ -271,6 +271,22 @@ jobs:
           if (!(Test-Path $electronExe)) { throw "Installed Electron not found at $electronExe" }
           node JMC_Studio_ATLAS/tests/electron-ui-e2e.mjs --electron $electronExe --app $appDir --evidence ci-evidence 2>&1 | Tee-Object -FilePath ci-evidence/electron-ui-e2e.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed VST3, MIDI, DSP and audiovisual export
+        if: steps.package.outputs.enabled == 'true'
+        working-directory: JMC_Studio_ATLAS
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:LOCALAPPDATA 'Programs\JMC Studio ATLAS'
+          $env:JMC_ATLAS_TEST_INSTALL = $target
+          $env:JMC_VST3_HOST = Join-Path $target 'native\bin\jmc-vst3-host.exe'
+          $env:JMC_FFMPEG = Join-Path $target 'runtime\ffmpeg-8.1.2\bin\ffmpeg.exe'
+          $env:JMC_FFPROBE = Join-Path $target 'runtime\ffmpeg-8.1.2\bin\ffprobe.exe'
+          $env:JMC_FFMPEG_COMPAT = Join-Path $target 'runtime\ffmpeg-8.0.1\bin\ffmpeg.exe'
+          $bundles = Join-Path $target 'native\vst3\bundles'
+          & (Join-Path $target 'native\bin\jmc-vst3-unified-test.exe') --synth (Join-Path $bundles 'JMC_Reference_PolySynth.vst3') --fx (Join-Path $bundles 'JMC_Reference_ChannelFX.vst3') 2>&1 | Tee-Object -FilePath ../ci-evidence/installed-native-vst.log
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Path ../ci-evidence/installed-native-vst.log -Pattern 'UNIFIED_VST3_TEST_PASS')) { throw 'Installed VST test failed' }
+          node --import tsx --test tests/atlas-412-controlled-fixes.test.mjs 2>&1 | Tee-Object -FilePath ../ci-evidence/installed-dsp-av.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Real Interactive GUI Setup test (NO --silent) with screenshots
         if: steps.package.outputs.enabled == 'true'
         shell: pwsh

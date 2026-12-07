@@ -16,15 +16,12 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
+import { pathToFileURL } from 'node:url';
 import { computeHardwareProfile } from '../server/system-center.mjs';
 import { pruneProxyCache } from '../server/vision-proxies.mjs';
 import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
 import { encodeStereoFloat32Wav, processVstChainViaHost, renderVstiTrackViaHost } from '../src/audio/vstGraphBridge.ts';
-import { vstHostApi } from '../server/vst-host-api.mjs';
-import { nativeRenderApi } from '../server/native-render.mjs';
 import { updateRackDspSlot } from '../src/components/ChannelInsertRack.tsx';
-import { bundledPluginDir } from '../server/vst-host.mjs';
 import {
   DEFAULT_CHANNEL_SIGNAL_FX_SPECS,
   createDefaultChannelSignalFx,
@@ -38,6 +35,14 @@ import {
   defaultVideoLatencyMsForCamera,
   resolveVideoDeviceLatencyMs,
 } from '../src/utils/avAlign.ts';
+
+const loadServerModule = name => import(process.env.JMC_ATLAS_TEST_INSTALL
+  ? pathToFileURL(path.join(process.env.JMC_ATLAS_TEST_INSTALL, 'server', name)).href
+  : new URL('../server/' + name, import.meta.url).href);
+const { createUnifiedEngineBridge } = await loadServerModule('unified-engine-bridge.mjs');
+const { vstHostApi } = await loadServerModule('vst-host-api.mjs');
+const { nativeRenderApi } = await loadServerModule('native-render.mjs');
+const { bundledPluginDir, scanPlugins } = await loadServerModule('vst-host.mjs');
 
 function readWavFloat32(buf) {
   let off = 12;
@@ -337,6 +342,9 @@ test('Master PCM combines four takes and two real VSTi through the isolated expo
   t.mock.method(globalThis, 'fetch', (url, options) => originalFetch(new URL(url, base), options));
   const sampleRate = 48000;
   const pluginPath = path.join(bundledPluginDir(), 'JMC_Reference_PolySynth.vst3');
+  const scanned = await scanPlugins([bundledPluginDir()]);
+  assert.ok(scanned.some(entry => entry.classes?.some(item => item.name === 'JMC Reference PolySynth')));
+  assert.ok(scanned.some(entry => entry.classes?.some(item => item.name === 'JMC Reference ChannelFX')));
   const response = await fetch('/api/vst3/instances', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
