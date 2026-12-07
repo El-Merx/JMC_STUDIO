@@ -2020,6 +2020,13 @@ export default function App() {
           vidStopPromise ? vidStopPromise.catch(() => null) : Promise.resolve(null),
         ]);
 
+        const recordedCamera = nativeVideoStreamRef.current?.getVideoTracks()[0]?.getSettings().deviceId
+          || hardware.settings.videoDeviceId?.trim() || '__default__';
+        const videoCalibration = hardware.settings.videoLatencyByDeviceMs;
+        const calibratedCamera = videoCalibration?.[recordedCamera] === undefined
+          ? hardware.settings.videoDeviceId : recordedCamera;
+        const recordedAdvanceMs = resolveVideoDeviceLatencyMs(calibratedCamera, null, videoCalibration);
+
         // Release any dedicated video-only stream opened solely for this ASIO/WASAPI take
         if (nativeVideoStreamRef.current && nativeVideoStreamRef.current !== hardware.liveStream) {
           nativeVideoStreamRef.current.getTracks().forEach((tr) => tr.stop());
@@ -2104,6 +2111,11 @@ export default function App() {
                   audioBuffer: entry.audioBuffer,
                   durationSec: entry.durationSec,
                   trimStartSec: hasValidVideo ? Math.max(0, avDeltaSec + trimOffset) : trimOffset,
+                  mix: {
+                    ...prevTrack.mix,
+                    videoAdvanceMs: hasValidVideo ? recordedAdvanceMs : 0,
+                    videoCalibrationDeviceId: hasValidVideo ? recordedCamera : undefined,
+                  },
                   startSec: startOffsetSec,
                   recordedAtMs: recordedAt,
                   source: 'recorded',
@@ -2191,7 +2203,8 @@ export default function App() {
       stopRecordingInFlightRef.current = false;
       stopAll();
     }
-  }, [hardware.settings.audioDriverBackend, hardware.settings.nativeAudioDeviceId, hardware.settings.recordingLatencyCompMs, pauseAllVideos, stopAll, releaseTakeCache]);
+  }, [hardware.settings.audioDriverBackend, hardware.settings.nativeAudioDeviceId, hardware.settings.recordingLatencyCompMs,
+      hardware.settings.videoDeviceId, hardware.settings.videoLatencyByDeviceMs, hardware.liveStream, pauseAllVideos, stopAll, releaseTakeCache]);
 
   // Pre-roll stage (~300ms BEFORE downbeat):
   // Starts raw Web Audio PCM capture slightly early so sample 0 is ready with zero startup gap.
@@ -2383,9 +2396,12 @@ export default function App() {
         const savedId = recordingTrackIdRef.current;
         if (savedId !== null) {
           const activeCam = hardware.devices.cameras.find((c) => c.deviceId === hardware.settings.videoDeviceId) ?? hardware.devices.cameras[0];
-          const videoCalibrationDeviceId = hardware.settings.videoDeviceId?.trim() || '__default__';
+          const videoCalibrationDeviceId = videoTracks[0]?.getSettings().deviceId
+            || hardware.settings.videoDeviceId?.trim() || '__default__';
+          const calibratedCamera = hardware.settings.videoLatencyByDeviceMs?.[videoCalibrationDeviceId] === undefined
+            ? hardware.settings.videoDeviceId : videoCalibrationDeviceId;
           const deviceVideoAdvanceMs = resolveVideoDeviceLatencyMs(
-            videoCalibrationDeviceId,
+            calibratedCamera,
             activeCam?.label,
             hardware.settings.videoLatencyByDeviceMs
           );
