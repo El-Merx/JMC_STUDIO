@@ -775,6 +775,7 @@ export function vstHostApi(opts = {}) {
             let durationSec = Number(url.searchParams.get('duration')) || 2;
             let sampleRate = Number(url.searchParams.get('sr')) || 48000;
             const compensate = url.searchParams.get('compensate') !== '0';
+            const snapshot = url.searchParams.get('snapshot') === '1';
 
             if (contentType.includes('application/json')) {
               const body = JSON.parse((await readBody(req, 32 * 1024 * 1024)).toString('utf8'));
@@ -806,13 +807,31 @@ export function vstHostApi(opts = {}) {
               return;
             }
 
+            let stateBase64 = inst.stateBase64;
+            let params = { ...inst.params };
+            if (snapshot) {
+              const bridge = getActiveUnifiedBridge();
+              const trackId = parseNumericTrackId(inst.trackId);
+              const scope = String(inst.trackId ?? '');
+              const busId = scope === 'master' ? scope : scope.startsWith('bus:') ? scope.slice(4) : '';
+              const captured = bridge && inst.unifiedEngine && trackId >= 0
+                ? await bridge.capturePluginState({ trackId, isInstrument: inst.instrument, slot: inst.slotIndex })
+                : bridge && busId ? await bridge.captureRackState({ busId, instanceId: id }) : null;
+              if (captured?.ok && captured.stateBase64) {
+                stateBase64 = captured.stateBase64;
+                params = {};
+              } else if (bridge && inst.unifiedEngine && trackId >= 0) {
+                return sendJson(res, 409, { ok: false, message: `No se pudo capturar el estado de ${inst.name}.` });
+              }
+            }
+
             let stateIn = undefined;
-            if (inst.stateBase64 && url.searchParams.get('useState') !== '0') {
-              await writeFile(stateInPath, Buffer.from(inst.stateBase64, 'base64'));
+            if (stateBase64 && url.searchParams.get('useState') !== '0') {
+              await writeFile(stateInPath, Buffer.from(stateBase64, 'base64'));
               stateIn = stateInPath;
             }
 
-            const result = await renderThroughPlugin({
+            const renderOptions = {
               pluginPath: inst.pluginPath,
               classIndex: inst.classIndex,
               inputWav,
@@ -820,18 +839,24 @@ export function vstHostApi(opts = {}) {
               durationSec,
               sampleRate,
               midiNotes,
-              params: inst.params,
+              params,
               stateIn,
-              stateOut: stateOutPath,
+              stateOut: snapshot ? undefined : stateOutPath,
               compensate,
-            });
+            };
+            let result = await renderThroughPlugin(renderOptions);
+            if (!result.ok && snapshot && !res.destroyed) {
+              result = await renderThroughPlugin({ ...renderOptions, realtime: true });
+            }
             if (!result.ok) {
               return sendJson(res, 502, result);
             }
-            if (fs.existsSync(stateOutPath)) {
-              inst.stateBase64 = (await readFile(stateOutPath)).toString('base64');
+            if (!snapshot) {
+              if (fs.existsSync(stateOutPath)) {
+                inst.stateBase64 = (await readFile(stateOutPath)).toString('base64');
+              }
+              inst.latencySamples = result.latencySamples ?? inst.latencySamples;
             }
-            inst.latencySamples = result.latencySamples ?? inst.latencySamples;
             const outBuf = await readFile(outWav);
             res.writeHead(200, {
               'Content-Type': 'audio/wav',

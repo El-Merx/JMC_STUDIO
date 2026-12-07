@@ -3122,12 +3122,13 @@ export default function App() {
 
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
-      if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
+      if(['exporting','recording','counting_in'].includes(statusRef.current) || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
       const hasMidiNotes = activeTracks.some(t => (t.midiClip?.notes?.length ?? 0) > 0);
       const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
       if ((!hasAnyTakes && !hasMidiNotes) || range.duration <= 0) {setExportError('No hay una toma o pista MIDI válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
-      stopAll();
+      if (statusRef.current === 'playing') await handlePlayPause();
+      const returnStatus = statusRef.current === 'paused' ? 'paused' : 'stopped';
       setExportError(null);
       setExportNotice(null);
       setExportProgress(0);setExportMixWav(null);setLastExportFile(null);
@@ -3197,11 +3198,11 @@ export default function App() {
         setExportNotice(null);
       } finally {
         exportAbortRef.current = null;
-        setStatus('stopped');
-        statusRef.current = 'stopped';
+        setStatus(returnStatus);
+        statusRef.current = returnStatus;
       }
     },
-    [activeTracks, aspectRatio, currentProjectName, hasAnyTakes, stopAll, template, totalDurationSec, master]
+    [activeTracks, aspectRatio, currentProjectName, hasAnyTakes, handlePlayPause, template, totalDurationSec, master]
   );
 
   const handleCancelExport = useCallback(() => {

@@ -198,11 +198,12 @@ export async function renderVst3Audio(
   wavBytes: ArrayBuffer | Uint8Array,
   sampleRate = 48000,
   compensate = true,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  snapshot = false
 ): Promise<{ wav: ArrayBuffer; latencySamples: number; bypassed: boolean; peak: number }> {
   const body = wavBytes instanceof Uint8Array ? wavBytes.slice().buffer : wavBytes;
   const res = await fetch(
-    `/api/vst3/instances/${encodeURIComponent(instanceId)}/render?sr=${sampleRate}&compensate=${compensate ? '1' : '0'}`,
+    `/api/vst3/instances/${encodeURIComponent(instanceId)}/render?sr=${sampleRate}&compensate=${compensate ? '1' : '0'}&snapshot=${snapshot ? '1' : '0'}`,
     { method: 'POST', headers: { ...H, 'Content-Type': 'audio/wav' }, body, signal }
   );
   if (!res.ok) {
@@ -222,9 +223,10 @@ export async function renderVst3Midi(
   midiNotes: { startSec: number; durationSec: number; pitch: number; velocity: number }[],
   durationSec: number,
   sampleRate = 48000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  snapshot = false
 ): Promise<{ wav: ArrayBuffer; peak: number }> {
-  const res = await fetch(`/api/vst3/instances/${encodeURIComponent(instanceId)}/render`, {
+  const res = await fetch(`/api/vst3/instances/${encodeURIComponent(instanceId)}/render?snapshot=${snapshot ? '1' : '0'}`, {
     method: 'POST',
     headers: { ...H, 'Content-Type': 'application/json' },
     body: JSON.stringify({ midiNotes, durationSec, sampleRate }),

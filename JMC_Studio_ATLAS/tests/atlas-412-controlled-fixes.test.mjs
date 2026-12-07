@@ -12,12 +12,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
 import { computeHardwareProfile } from '../server/system-center.mjs';
 import { pruneProxyCache } from '../server/vision-proxies.mjs';
-import { renderMixOffline } from '../src/audio/offlineMixRenderer.ts';
+import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
+import { processVstChainViaHost, renderVstiTrackViaHost } from '../src/audio/vstGraphBridge.ts';
+import { vstHostApi } from '../server/vst-host-api.mjs';
+import { bundledPluginDir } from '../server/vst-host.mjs';
 import {
   DEFAULT_CHANNEL_SIGNAL_FX_SPECS,
   createDefaultChannelSignalFx,
@@ -279,4 +283,65 @@ test('Fix 6: Hardware optimization profile adapts to NVIDIA/Intel/AMD GPU, CPU c
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+
+test('Master PCM combines four takes and two real VSTi through the isolated export host', async (t) => {
+  const api = vstHostApi();
+  const server = http.createServer((req, res) => void api.handle(req, res, new URL(req.url, 'http://127.0.0.1')));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => originalFetch(new URL(url, base), options));
+  const sampleRate = 48000;
+  const pluginPath = path.join(bundledPluginDir(), 'JMC_Reference_PolySynth.vst3');
+  const response = await fetch('/api/vst3/instances', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pluginPath, instanceId: 'atlas-export-piano', params: { 1: 0, 2: 1, 3: 20 } }),
+  });
+  assert.equal(response.status, 201);
+  const { instance: before } = await response.json();
+  const slot = (id, file = pluginPath, isInstrument = true) => ({
+    instanceId: id, pluginPath: file, pluginUid: file + '#0', pluginName: id,
+    enabled: true, bypassed: false, isInstrument, dryWet: 100, parameters: { 1: 0, 2: 1, 3: 20 },
+  });
+  const takes = Array.from({ length: 4 }, (_, i) => ({
+    id: i + 1, volume: 1, pan: 0, dspSlots: [], vstSlots: [],
+    readBlock: (pos, n, left, right) => {
+      left.fill(0, 0, n);
+      right.fill(0, 0, n);
+      const offset = 150 * (i + 1) - pos;
+      if (offset >= 0 && offset < n) left[offset] = right[offset] = 0.2;
+    },
+  }));
+  // The first take also carries an instrument. Its impulse must survive the shared VST FX insert.
+  const tracks = [
+    {
+      ...takes[0], vstiInstrument: slot(before.instanceId),
+      vstSlots: [slot('atlas-export-fx', path.join(bundledPluginDir(), 'JMC_Reference_ChannelFX.vst3'), false)],
+      startSec: 1,
+      midiClip: { notes: [{ startSec: 0.1, durationSec: 0.12, pitch: 69, velocity: 1 }] },
+    },
+    ...takes.slice(1),
+    {
+      id: 5, volume: 1, pan: 1, dspSlots: [], vstSlots: [],
+      vstiInstrument: slot('atlas-export-drums'), startSec: 1,
+      midiClip: { notes: [{ startSec: 0.28, durationSec: 0.12, pitch: 48, velocity: 1 }] },
+    },
+  ];
+  const mix = await renderMixOfflineAsync({
+    sampleRate, totalFrames: 24000, timelineStartSec: 1,
+    tracks, processVstChain: processVstChainViaHost,
+    renderVstiTrack: (track, frames, rate, signal) => renderVstiTrackViaHost(track, frames, rate, signal, 1),
+  });
+  for (let i = 1; i <= 4; i++) {
+    assert.ok(Math.abs(mix.left[150 * i]) > 0.05, `Missing take ${i} at the aligned impulse`);
+  }
+  assert.ok(rms(mix.left.subarray(6000, 9500)) > 0.01, 'First VSTi reaches the master through the insert');
+  assert.ok(rms(mix.right.subarray(14500, 17800)) > 0.01, 'Second VSTi reaches the right channel');
+  assert.ok(rms(mix.left.subarray(14500, 17800)) < 0.001, 'Pan isolates the second instrument');
+  const { instances } = await fetch('/api/vst3/instances').then(res => res.json());
+  assert.deepEqual(instances, [before], 'Render preserves host state and releases temporary instances');
 });

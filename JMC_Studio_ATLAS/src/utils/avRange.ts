@@ -6,7 +6,7 @@ export function exportRange(tracks:TrackState[],duration:number,scope:ExportScop
  const full=Math.max(0,Number.isFinite(duration)?duration:0);
  const videoSpans=tracks.filter(t=>t.videoUrl&&!t.audioOnly).flatMap(t=>clipRegions(t.durationSec,t.clipRegions).map(r=>{const offset=(t.startSec??0)+(t.mix.syncOffsetMs??0)/1000;return [Math.max(0,offset+regionStart(r)),Math.max(0,offset+regionEnd(r))] as const;})).filter(([a,b])=>b>a);
  const audioSpans=tracks.filter(t=>t.audioOnly&&(t.audioBuffer||t.blob||t.videoUrl)).flatMap(t=>{const dur=t.durationSec||(t.audioBuffer?.duration??0);return clipRegions(dur,t.clipRegions).map(r=>{const offset=(t.startSec??0)+(t.mix.syncOffsetMs??0)/1000;return [Math.max(0,offset+regionStart(r)),Math.max(0,offset+regionEnd(r))] as const;});}).filter(([a,b])=>b>a);
- const midiSpans=tracks.flatMap(t=>{const notes=t.midiClip?.notes;if(!notes?.length)return [];let minS=Infinity,maxE=0;for(const n of notes){const s=Math.max(0,n.startSec);const e=s+Math.max(0.01,n.durationSec);if(s<minS)minS=s;if(e>maxE)maxE=e;}return maxE>minS?[[minS,maxE] as const]:[];});
+ const midiSpans=tracks.flatMap(t=>{const notes=t.midiClip?.notes;if(!notes?.length)return [];let minS=Infinity,maxE=0;for(const n of notes){const begin=(t.startSec??0)+n.startSec;const s=Math.max(0,begin);const e=begin+Math.max(0.01,n.durationSec);if(s<minS)minS=s;if(e>maxE)maxE=e;}return maxE>minS?[[minS,maxE] as const]:[];});
  const allSpans=[...videoSpans,...audioSpans,...midiSpans];
  const end=Math.max(full,...allSpans.map(x=>x[1]));
  if(scope==='full')return {start:0,end,duration:end};

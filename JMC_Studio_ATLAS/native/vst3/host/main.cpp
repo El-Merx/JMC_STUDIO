@@ -298,9 +298,15 @@ static int cmdRender() {
     }
     std::stable_sort(evs.begin(), evs.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) { return a.frame < b.frame; });
 
+    const bool realtime = arg("mode") == "realtime";
+    const auto renderStart = std::chrono::steady_clock::now();
     size_t ei = 0;
     for (size_t pos = 0; pos < totalIn; pos += static_cast<size_t>(block)) {
         touchDeadline(timeout);
+        if (realtime) {
+            std::this_thread::sleep_until(renderStart + std::chrono::duration<double>(
+                static_cast<double>(pos) / in.sampleRate));
+        }
         int n = static_cast<int>(std::min<size_t>(static_cast<size_t>(block), totalIn - pos));
         std::vector<ScheduledEvent> local;
         while (ei < evs.size() && evs[ei].frame < pos + static_cast<size_t>(n)) {

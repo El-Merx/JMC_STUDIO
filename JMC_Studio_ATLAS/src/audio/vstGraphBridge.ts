@@ -11,6 +11,9 @@ import type { MidiTrackClip, VstPluginSlot } from '../types/studio';
 import type { OfflineTrackSource, VstChainProcessResult } from './offlineMixRenderer';
 import {
   createVst3Instance,
+  deleteVst3Instance,
+  getVst3Instance,
+  VstHostRequestError,
   listVst3Instances,
   renderVst3Audio,
   renderVst3Midi,
@@ -165,6 +168,32 @@ export async function ensureVstSlotInstance(
   return created.instance.instanceId;
 }
 
+/** Offline renders use a subprocess and never write back to the active instance. */
+async function withVstRenderInstance<T>(
+  slot: VstPluginSlot,
+  sampleRate: number,
+  render: (id: string) => Promise<T>
+): Promise<T> {
+  try {
+    await getVst3Instance(slot.instanceId);
+  } catch (error) {
+    if (!(error instanceof VstHostRequestError) || error.status !== 404) throw error;
+    const { instance } = await createVst3Instance({
+      pluginPath: slot.pluginPath,
+      classIndex: parseClassIndex(slot),
+      sampleRate,
+      params: slot.parameters,
+      stateBase64: slot.stateChunkBase64 ?? null,
+    });
+    try {
+      return await render(instance.instanceId);
+    } finally {
+      await deleteVst3Instance(instance.instanceId);
+    }
+  }
+  return render(slot.instanceId);
+}
+
 /**
  * Expand MIDI clip notes applying Sustain Pedal (CC64 >= 64) extension and normalizing velocity to 0..1.
  */
@@ -217,7 +246,7 @@ export function expandMidiClipForVsti(
  * Uses `compensate = false` so the caller's routing DAG handles full-graph parallel PDC cleanly.
  */
 export async function processVstChainViaHost(
-  scopeKey: string,
+  _scopeKey: string,
   slots: readonly VstPluginSlot[],
   left: Float32Array,
   right: Float32Array,
@@ -231,12 +260,12 @@ export async function processVstChainViaHost(
   for (const slot of slots) {
     signal?.throwIfAborted();
     if (!slot.enabled || slot.bypassed || slot.missingOnSystem || slot.isInstrument) continue;
-    const instanceId = await ensureVstSlotInstance(slot, sampleRate, scopeKey);
     const dryL = curL;
     const dryR = curR;
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);
     // compensate = false: preserve exact plugin delay so offlineMixRenderer aligns parallel paths once
-    const rendered = await renderVst3Audio(instanceId, wavBytes, sampleRate, false, signal);
+    const rendered = await withVstRenderInstance(slot, sampleRate, id =>
+      renderVst3Audio(id, wavBytes, sampleRate, false, signal, true));
     if (rendered.bypassed) continue;
 
     const decoded = decodeWavToStereoFloat32(rendered.wav);
@@ -283,16 +312,17 @@ export async function renderVstiTrackViaHost(
     track.vstiInstrument ??
     track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed && !v.missingOnSystem) ??
     null;
-  if (!vsti || !vsti.enabled || vsti.bypassed || vsti.missingOnSystem) return null;
+  if (!vsti || !vsti.enabled || vsti.bypassed) return null;
+  if (vsti.missingOnSystem) throw new Error(`Instrumento VST3 no disponible para exportar: ${vsti.pluginName}.`);
 
   const durationSec = Math.max(0.05, totalFrames / sampleRate);
-  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec, durationSec);
+  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec - (track.startSec ?? 0), durationSec);
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
 
-  const instanceId = await ensureVstSlotInstance(vsti, sampleRate, track.id);
-  const rendered = await renderVst3Midi(instanceId, notes, durationSec, sampleRate, signal);
+  const rendered = await withVstRenderInstance(vsti, sampleRate, id =>
+    renderVst3Midi(id, notes, durationSec, sampleRate, signal, true));
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);

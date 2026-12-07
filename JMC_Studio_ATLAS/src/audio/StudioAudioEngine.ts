@@ -1076,69 +1076,33 @@ export class StudioAudioEngine {
   }
 
   /**
-   * Build O(blockSize) blockwise track source reader respecting ClipRegions (trim/split/move/fades/clipGain)
-   * or sessionPlaybackPlan offsets without allocating totalFrames per track.
+   * Read the same edited PCM and timeline offsets used by session playback.
    */
   private buildBlockwiseTrackReader(
-    track: import('../types/studio').TrackState,
-    buffer: AudioBuffer | null,
+    buffer: AudioBuffer,
     delayBeforePlaySec: number,
     mediaTimeSec: number,
-    rangeStart: number,
-    sr: number
-  ): ((startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void) | undefined {
-    if (!buffer) return undefined;
+    sampleRate: number
+  ): NonNullable<OfflineTrackSource['readBlock']> {
     const srcL = buffer.getChannelData(0);
     const srcR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : srcL;
-    const srcLen = srcL.length;
-    const regions = track.clipRegions;
-
-    if (regions && regions.length > 0) {
-      return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
-        outL.fill(0, 0, count);
-        outR.fill(0, 0, count);
-        const blkStartSec = rangeStart + startFrame / sr;
-        const blkEndSec = rangeStart + (startFrame + count) / sr;
-        for (const reg of regions) {
-          const regTlStart = reg.timelineStart ?? reg.start;
-          const regDur = Math.max(0, reg.end - reg.start);
-          const regEnd = regTlStart + regDur;
-          if (regDur <= 0 || regEnd <= blkStartSec || regTlStart >= blkEndSec) continue;
-          const gainLin = Math.pow(10, (reg.gainDb || 0) / 20);
-          for (let i = 0; i < count; i++) {
-            const tSec = rangeStart + (startFrame + i) / sr;
-            if (tSec < regTlStart || tSec >= regEnd) continue;
-            const localSec = tSec - regTlStart;
-            const srcIdx = Math.round((reg.start + localSec) * sr);
-            if (srcIdx < 0 || srcIdx >= srcLen) continue;
-            let env = gainLin;
-            if (reg.fadeIn > 0 && localSec < reg.fadeIn) {
-              env *= localSec / reg.fadeIn;
-            }
-            const rem = regDur - localSec;
-            if (reg.fadeOut > 0 && rem < reg.fadeOut) {
-              env *= Math.max(0, rem / reg.fadeOut);
-            }
-            outL[i] += srcL[srcIdx] * env;
-            outR[i] += srcR[srcIdx] * env;
-          }
-        }
-      };
-    }
-
-    const dstOffset = Math.max(0, Math.round(delayBeforePlaySec * sr));
-    const srcOffset = Math.max(0, Math.round(mediaTimeSec * sr));
-    return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
+    const dstOffset = Math.max(0, Math.round(delayBeforePlaySec * sampleRate));
+    const srcOffset = Math.max(0, Math.round(mediaTimeSec * buffer.sampleRate));
+    const rateRatio = buffer.sampleRate / sampleRate;
+    return (startFrame, count, outL, outR) => {
       for (let i = 0; i < count; i++) {
-        const tlFrame = startFrame + i;
-        if (tlFrame < dstOffset) {
+        const frame = startFrame + i - dstOffset;
+        const idx = srcOffset + frame * rateRatio;
+        if (frame < 0 || idx >= buffer.length) {
           outL[i] = 0;
           outR[i] = 0;
-        } else {
-          const idx = srcOffset + (tlFrame - dstOffset);
-          outL[i] = idx >= 0 && idx < srcLen ? srcL[idx] : 0;
-          outR[i] = idx >= 0 && idx < srcLen ? srcR[idx] : 0;
+          continue;
         }
+        const lo = Math.floor(idx);
+        const hi = Math.min(lo + 1, buffer.length - 1);
+        const phase = idx - lo;
+        outL[i] = srcL[lo] + (srcL[hi] - srcL[lo]) * phase;
+        outR[i] = srcR[lo] + (srcR[hi] - srcR[lo]) * phase;
       }
     };
   }
@@ -1192,19 +1156,10 @@ export class StudioAudioEngine {
           (track.mix.vstiInstrument ||
             track.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed))
       );
-      const hasAudio = Boolean(buffer && (plan?.shouldPlay || (track.clipRegions?.length ?? 0) > 0));
-      if (!hasAudio && !hasVstiMidi) continue;
-
-      const reader = hasAudio
-        ? this.buildBlockwiseTrackReader(
-            track,
-            buffer,
-            plan?.delayBeforePlaySec ?? 0,
-            plan?.mediaTimeSec ?? 0,
-            rangeStart,
-            sr
-          )
+      const reader = buffer && plan?.shouldPlay
+        ? this.buildBlockwiseTrackReader(buffer, plan.delayBeforePlaySec, plan.mediaTimeSec, sr)
         : undefined;
+      if (!reader && !hasVstiMidi && !track.mix.solo) continue;
 
       const resolvedFx = jmcResolveFx(track.mix);
       const eqActive = resolvedFx.eqEnabled !== false && (track.mix.eqLow || track.mix.eqMid || track.mix.eqHigh);
@@ -1252,6 +1207,7 @@ export class StudioAudioEngine {
         },
         automationLanes: track.automationLanes,
         midiClip: track.midiClip,
+        startSec: track.startSec,
         vstiInstrument: track.mix.vstiInstrument ?? null,
       });
     }
@@ -1287,6 +1243,7 @@ export class StudioAudioEngine {
     const rendered = await renderMixOfflineAsync({
       sampleRate: sr,
       totalFrames,
+      timelineStartSec: rangeStart,
       tracks: offlineSources,
       buses,
       masterDsp,
