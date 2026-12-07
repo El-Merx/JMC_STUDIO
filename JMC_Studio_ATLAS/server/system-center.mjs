@@ -3,6 +3,7 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
+import {ffmpegThreadBudget} from './velocity-graph.mjs';
 const exec=promisify(execFile);
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const executable=path.join(root,'native','bin',process.platform==='win32'?'jmc-native-core.exe':'jmc-native-core');
@@ -26,7 +27,7 @@ export function computeHardwareProfile({ logicalCpu = 4, memoryTotal = 0, memory
  const vramMb = primaryGpu ? Math.round((primaryGpu.dedicatedMemory || 0) / (1024 ** 2)) : 0;
  const preferredVideoEncoder = nvidia ? 'nvenc' : intel ? 'qsv' : amd ? 'amf' : 'cpu';
  // Always reserve at least 2 logical threads for realtime audio/ASIO when >= 6 threads exist
- const ffmpegThreads = cores >= 6 ? Math.min(12, cores - 2) : Math.max(2, cores - 1);
+ const ffmpegThreads = ffmpegThreadBudget(cores);
  const maxConcurrentVideoDecoders = (cores >= 8 && ramGb >= 14 && (vramMb >= 2048 || Boolean(nvidia || intel))) ? 8
   : (cores >= 4 && ramGb >= 7) ? 6 : 4;
  const proxyCacheLimitMb = diskGb === null ? 1024
@@ -53,13 +54,13 @@ export async function systemReport(){
  let native=null,nativeError=null;
  if(!['win32','linux'].includes(process.platform)||process.arch!=='x64')nativeError='Binario nativo no distribuido para esta plataforma.';
  else try{const {stdout}=await exec(executable,['diagnose'],{cwd:root,windowsHide:true,timeout:5000,maxBuffer:65536,env:{...process.env,JMC_DESKTOP_TOKEN:''}});native=validateReport(JSON.parse(stdout));}catch{nativeError='El diagnóstico nativo no respondió o es incompatible. El motor anterior sigue disponible.';}
- const cpus=os.cpus();const total=native?.memoryTotal??os.totalmem(),free=native?.memoryAvailable??os.freemem();
- const hw=computeHardwareProfile({logicalCpu:native?.logicalCpu??cpus.length,memoryTotal:total,memoryAvailable:free,diskAvailable:native?.diskAvailable??null,gpus:native?.gpus??null});
+ const cpus=os.cpus();const availableCpu=os.availableParallelism();const total=native?.memoryTotal??os.totalmem(),free=native?.memoryAvailable??os.freemem();
+ const hw=computeHardwareProfile({logicalCpu:Math.min(native?.logicalCpu??availableCpu,availableCpu),memoryTotal:total,memoryAvailable:free,diskAvailable:native?.diskAvailable??null,gpus:native?.gpus??null});
  const profile=hw.profile==='Performance'?'Performance':'Balanced';
  const reason=hw.profile==='Performance'
   ?'Pocos hilos o menos de 2 GiB libres: priorizar estabilidad de audio y reducir carga visual.'
   :hw.profile==='Studio'
-  ?`Hardware de alto rendimiento (${hw.logicalCpu} hilos, ${hw.ramTotalGb} GiB RAM${hw.gpuName?`, ${hw.gpuName}`:''}): aceleración ${hw.preferredVideoEncoder.toUpperCase()} y hasta ${hw.maxConcurrentVideoDecoders} videos simultáneos.`
+  ?`Hardware de alto rendimiento (${hw.logicalCpu} hilos, ${hw.ramTotalGb} GiB RAM${hw.gpuName?`, ${hw.gpuName}`:''}): codificador preferente ${hw.preferredVideoEncoder.toUpperCase()} y hasta ${hw.maxConcurrentVideoDecoders} videos simultáneos.`
   :`Configuración equilibrada (${hw.logicalCpu} hilos, codificador ${hw.preferredVideoEncoder.toUpperCase()}, ${hw.ffmpegThreads} hilos FFmpeg reservando margen al audio).`;
  return {schema:1,capturedAt:new Date().toISOString(),native,nativeError,system:{platform:process.platform,arch:process.arch,cpuModel:cpus[0]?.model??null,logicalCpu:cpus.length||null,memoryTotal:total,memoryAvailable:free,serverRss:process.memoryUsage().rss},hardwareProfile:hw,recommendation:{profile,reason},engines:{audio:'Motor C++17 unificado (ASIO/WASAPI + JMC SIGNAL FX) con respaldo WebAudio',video:`Render FFmpeg nativo (${hw.preferredVideoEncoder.toUpperCase()} / ${hw.ffmpegThreads} hilos) + proxies adaptativos`,plugins:'Host VST3 SDK 3.8 unificado instancia única con optimización silenceFlags',smart:'Motor Python local (análisis y separación)'}};
 }

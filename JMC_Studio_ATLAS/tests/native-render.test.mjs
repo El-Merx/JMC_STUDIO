@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {mkdtemp,rm,readFile} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';import http from 'node:http';import {nativeRenderApi,validateRender,validateSource,verifyOutput,ExactReader,chooseEncoder,encoderFailure,encoderOptions} from '../server/native-render.mjs';import {readFileSync} from 'node:fs';import {Readable} from 'node:stream';
+import test from 'node:test';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';import http from 'node:http';import {nativeRenderApi,validateRender,validateSource,verifyOutput,ExactReader,chooseEncoder,encoderFailure,encoderOptions} from '../server/native-render.mjs';import {readFileSync} from 'node:fs';import {Readable} from 'node:stream';
 const p={width:320,height:240,fps:30,count:60,videoRate:1500000,audioRate:192000,encoder:'cpu'};
 test('native rejects invalid dimensions, engine, time and frame count',()=>{assert.throws(()=>validateRender({...p,width:321}));assert.throws(()=>validateRender({...p,encoder:'arbitrary'}));assert.throws(()=>validateSource({width:640,height:360,offset:Infinity,count:3},p));assert.throws(()=>validateRender({...p,count:108001}));assert.equal(validateRender({...p,width:3840,height:2160,count:108000}).width,3840);});
 test('native reader reassembles short chunks exactly and rejects truncated data',async()=>{const r=new ExactReader(Readable.from([Buffer.from([1,2]),Buffer.from([3,4,5]),Buffer.from([6])]));assert.deepEqual([...await r.take(4)],[1,2,3,4]);assert.deepEqual([...await r.take(2)],[5,6]);await assert.rejects(r.take(1));});
@@ -52,5 +52,41 @@ test('VELOCITY API: direct CPU MP4, malformed request rejection, download and cl
   assert.equal(state?.state,'done',JSON.stringify(state));assert.equal(state.result.route,'velocity');assert.equal(state.result.frames,30);
   assert.ok((await (await call(base+'/download')).arrayBuffer()).byteLength>1000);
   await assert.rejects(call(base+'/frames/0?start=0&count=1'));await call(base,'DELETE');id=null;assert.equal(api.active(),false);
+
+  if(process.platform!=='win32'){
+   const previous={ff:process.env.JMC_FFMPEG,fp:process.env.JMC_FFPROBE,real:process.env.JMC_TEST_REAL_FFMPEG};
+   const wrapper=path.join(root,'encoder-device-fixture');
+   await writeFile(wrapper, `#!/bin/sh
+case " $* " in
+  *" h264_nvenc "*)
+    case " $* " in *" -f null "*) exit 0;; esac
+    echo "simulated encoder device loss" >&2
+    exit 42;;
+esac
+exec "$JMC_TEST_REAL_FFMPEG" "$@"
+`, {mode:0o700});
+   process.env.JMC_TEST_REAL_FFMPEG=previous.ff||'ffmpeg';
+   process.env.JMC_FFMPEG=wrapper;
+   process.env.JMC_FFPROBE=previous.fp||'ffprobe';
+   try{
+    const selected=await (await call('','POST',JSON.stringify({...config,encoder:'nvenc'}))).json();
+    id=selected.id;
+    assert.equal(selected.encoder,'nvenc');
+    const retry='/'+id;
+    await call(retry+'/source/0?w=320&h=240&count=30&offset=0.5','PUT',await readFile(source));
+    await call(retry+'/audio','PUT',await readFile(wav));
+    await call(retry+'/velocity','POST',JSON.stringify(spec));
+    for(let i=0;i<120;i++){state=await (await call(retry+'/velocity')).json();if(state.state!=='running')break;await new Promise(r=>setTimeout(r,250));}
+    assert.equal(state.state,'done',JSON.stringify(state));
+    assert.equal(state.result.encoder,'cpu');
+    assert.equal(state.result.frames,30);
+    assert.match(state.result.encoderFallback,/simulated encoder device loss/);
+    assert.ok((await (await call(retry+'/download')).arrayBuffer()).byteLength>1000);
+   }finally{
+    for(const [key,value] of [['JMC_FFMPEG',previous.ff],['JMC_FFPROBE',previous.fp],['JMC_TEST_REAL_FFMPEG',previous.real]]){
+     if(value===undefined)delete process.env[key];else process.env[key]=value;
+    }
+   }
+  }
  }finally{if(id)await call('/'+id,'DELETE').catch(()=>{});await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
 });
