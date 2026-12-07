@@ -59,6 +59,8 @@ export interface VstPluginSlot {
   bypassed: boolean;
   dryWet?: number;
   latencySamples: number;
+  tailSamples?: number;
+  tailSampleRate?: number;
   stateChunkBase64?: string;
   parameters: Record<string, number>;
   presetName?: string;

@@ -32,6 +32,7 @@ interface ExportModalProps {
   aspectRatio: AspectRatio;
   activeTracks: TrackState[];
   totalDurationSec: number;
+  effectTailSec: number;
   exportVisual: ExportVisualSettings;
   isExporting: boolean;
   exportProgress: number;
@@ -88,6 +89,7 @@ export function ExportModal({
   aspectRatio,
   activeTracks,
   totalDurationSec,
+  effectTailSec,
   exportVisual,
   isExporting,
   exportProgress,timing,mixWavReady,onDownloadMixWav,
@@ -122,7 +124,7 @@ export function ExportModal({
 
   const recordedTracks = activeTracks.filter((t) => Boolean(t.videoUrl));
   const visualTracks=recordedTracks.filter(t=>!t.audioOnly&&hasVisualContent(t));
-  const range=exportRange(activeTracks,totalDurationSec,scope);
+  const range=exportRange(activeTracks,totalDurationSec,scope,effectTailSec);
   const ratio = outputAspect(aspectRatio, exportVisual);
   const dims = getExportDimensions(ratio, resolution);
   const bitrates = computeExportBitrates(resolution, quality, fps);

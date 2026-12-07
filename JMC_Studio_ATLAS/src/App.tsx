@@ -14,7 +14,7 @@ import * as JsxU1 from "react/jsx-runtime";
 import {createDesktopExtras,captureRoute,inspectMidi,clearInspectedMidi,readRoute,streamMatches} from "./utils/desktopU1.mjs";
 import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from './utils/tempoAnalysis';
 import {calibrateVideoClap,matchRecordedAudio,plausibleAvMatch,resolveVideoDeviceLatencyMs} from './utils/avAlign';
-import {exportRange,visualPlan,captureVideoTrim,type ExportScope} from './utils/avRange';
+import {exportEffectTailSec,exportRange,visualPlan,captureVideoTrim,type ExportScope} from './utils/avRange';
 import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMovedClips,clipExtent,clipSourceTime,clipVisible,regionStart,type ClipRegion} from './utils/clipEditing';
 import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
 import { recordingStart, trackEnd, type EditorMarker } from './utils/editorMath';
@@ -1249,6 +1249,8 @@ export default function App() {
           enabled: true,
           bypassed: false,
           latencySamples: inst.latencySamples || 0,
+          tailSamples: inst.tailSamples,
+          tailSampleRate: inst.tailSampleRate,
           parameters: {},
         };
         setTracks((prev) =>
@@ -3128,7 +3130,7 @@ export default function App() {
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
       if(['exporting','recording','counting_in'].includes(statusRef.current) || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
       const hasMidiNotes = activeTracks.some(t => (t.midiClip?.notes?.length ?? 0) > 0);
-      const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
+      const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope,exportEffectTailSec(activeTracks,master));
       if ((!hasAnyTakes && !hasMidiNotes) || range.duration <= 0) {setExportError('No hay una toma o pista MIDI válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
       if (statusRef.current === 'playing') await handlePlayPause();
@@ -4319,6 +4321,7 @@ export default function App() {
         aspectRatio={aspectRatio}
         activeTracks={activeTracks}
         totalDurationSec={totalDurationSec}
+        effectTailSec={exportModalOpen ? exportEffectTailSec(activeTracks, master) : 0}
         exportVisual={exportVisual}
         isExporting={status === 'exporting'}
         exportProgress={exportProgress}

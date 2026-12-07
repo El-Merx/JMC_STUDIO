@@ -32,6 +32,7 @@ export interface OfflineTrackSource extends TrackRouteInput {
   right?: Float32Array;
   /** Blockwise source reader for O(blockSize) streaming on long sessions. */
   readBlock?: (startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void;
+  inserts?: readonly ChannelInsertItem[];
   /** Optional legacy 3-band EQ preserved when rendering through SIGNAL graph. */
   legacyEq?: { lowDb: number; midDb: number; highDb: number };
   /** Optional legacy nativeFx / channel-strip settings (HPF, Comp, Gate, Reverb send). */
@@ -465,13 +466,14 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const fs = opts.sampleRate || 48000;
   const totalFrames = Math.max(0, Math.floor(opts.totalFrames));
-  const buses = (opts.buses ?? []).map(bus => bus.inserts ? {
+  const buses = (opts.buses ?? []).map(bus => bus.inserts?.length ? {
     ...bus,
     dspChain: bus.inserts.flatMap(insert => insert.kind === 'dsp' ? [insert.dsp] : []),
     vstInserts: bus.inserts.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []),
   } : bus);
-  const masterDsp = opts.masterInserts?.flatMap(insert => insert.kind === 'dsp' ? [insert.dsp] : []) ?? opts.masterDsp ?? [];
-  const masterVst = opts.masterInserts?.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []) ?? opts.masterVst ?? [];
+  const orderedMaster = opts.masterInserts?.length ? opts.masterInserts : undefined;
+  const masterDsp = orderedMaster?.flatMap(insert => insert.kind === 'dsp' ? [insert.dsp] : []) ?? opts.masterDsp ?? [];
+  const masterVst = orderedMaster?.flatMap(insert => insert.kind === 'vst3' ? [insert.vst] : []) ?? opts.masterVst ?? [];
   const masterGain = opts.masterVolume ?? 1;
   const compensate = opts.compensateMasterLatency !== false;
   const anySolo = opts.tracks.some((t) => t.solo);
@@ -510,6 +512,27 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   if (hasVsti && !opts.renderVstiTrack) {
     throw new Error('Hay pistas MIDI con VSTi activas pero no se proporcionó sintetizador SIGNAL HOST.');
   }
+
+  const processDsp = (
+    rack: SignalDspRack, slots: SignalDspSlot[], left: Float32Array, right: Float32Array,
+    sidechain?: OfflineTrackSource,
+  ) => {
+    const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
+    const scL = new Float32Array(blockSize);
+    const scR = new Float32Array(blockSize);
+    const scMono = new Float32Array(blockSize);
+    for (let pos = 0; pos < left.length; pos += blockSize) {
+      opts.signal?.throwIfAborted();
+      const end = Math.min(pos + blockSize, left.length);
+      let detector: Float32Array | undefined;
+      if (sidechain) {
+        readTrackSource(sidechain, pos, end - pos, scL, scR);
+        for (let i = 0; i < end - pos; i++) scMono[i] = (scL[i] + scR[i]) * 0.5;
+        detector = scMono.subarray(0, end - pos);
+      }
+      rack.processBlock(left.subarray(pos, end), right.subarray(pos, end), slots, detector);
+    }
+  };
 
   // Stage 1: Synthesize VSTi tracks & process per-track VST3 FX chains (recording actual applied latency)
   const preparedTracks: OfflineTrackSource[] = [];
@@ -558,26 +581,55 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     // 1b. Execute per-track VST3 FX chain in strict order
     const fxSlots = activeFxVstSlots(t.vstSlots);
     let updatedVstSlots = t.vstSlots;
+    const orderedTrack = t.inserts?.length ? t.inserts : undefined;
     if (fxSlots.length > 0 && opts.processVstChain) {
       if (!workL || !workR) {
         workL = new Float32Array(totalFrames);
         workR = new Float32Array(totalFrames);
         if (t.readBlock) t.readBlock(0, totalFrames, workL, workR);
       }
-      const processed = await opts.processVstChain(
-        `track:${t.id}`,
-        fxSlots,
-        workL,
-        workR,
-        fs,
-        opts.signal
-      );
-      workL = processed.left;
-      workR = processed.right;
-      // Record exact applied latency (0 if host already compensated, >0 if uncompensated for DAG PDC)
+      let chainLatency = 0;
+      if (orderedTrack) {
+        const rack = new SignalDspRack(fs);
+        const sidechain = opts.tracks.find(source => source.id === t.sidechainSourceTrackId);
+        const effectiveDsp = buildEffectiveTrackDsp(t);
+        const legacyBefore = effectiveDsp.filter(slot => !t.dspSlots.includes(slot) && slot.id !== `__legacy_rev_${t.id}`);
+        const legacyAfter = effectiveDsp.filter(slot => slot.id === `__legacy_rev_${t.id}`);
+        const nativeSlots = [...legacyBefore, ...t.dspSlots, ...legacyAfter];
+        const nativeLatency = SignalDspRack.totalLatencySamples(nativeSlots);
+        if (nativeLatency) {
+          const paddedL = new Float32Array(workL.length + nativeLatency);
+          const paddedR = new Float32Array(workR.length + nativeLatency);
+          paddedL.set(workL);
+          paddedR.set(workR);
+          workL = paddedL;
+          workR = paddedR;
+        }
+        const vstById = new Map(fxSlots.map(slot => [slot.instanceId, slot]));
+        if (legacyBefore.length) processDsp(rack, legacyBefore, workL, workR, sidechain);
+        for (const insert of orderedTrack) {
+          if (insert.kind === 'dsp') {
+            processDsp(rack, [insert.dsp], workL, workR, sidechain);
+          } else {
+            const slot = vstById.get(insert.vst.instanceId);
+            if (!slot) continue;
+            const processed = await opts.processVstChain(`track:${t.id}`, [slot], workL, workR, fs, opts.signal);
+            workL = processed.left;
+            workR = processed.right;
+            chainLatency += processed.appliedLatencySamples;
+          }
+        }
+        if (legacyAfter.length) processDsp(rack, legacyAfter, workL, workR, sidechain);
+        chainLatency += nativeLatency;
+      } else {
+        const processed = await opts.processVstChain(`track:${t.id}`, fxSlots, workL, workR, fs, opts.signal);
+        workL = processed.left;
+        workR = processed.right;
+        chainLatency = processed.appliedLatencySamples;
+      }
       updatedVstSlots = fxSlots.map((slot, idx) => ({
         ...slot,
-        latencySamples: idx === 0 ? processed.appliedLatencySamples : 0,
+        latencySamples: idx === 0 ? chainLatency : 0,
       }));
     }
 
@@ -587,6 +639,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       right: workR ?? t.right,
       readBlock: workL ? undefined : t.readBlock,
       vstSlots: updatedVstSlots,
+      ...(orderedTrack && fxSlots.length > 0 ? { dspSlots: [], legacyEq: undefined, legacyNativeFx: undefined } : {}),
     });
   }
 
@@ -850,7 +903,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     ordered: readonly ChannelInsertItem[] | undefined,
     dsp: readonly SignalDspSlot[] = [], vst: readonly VstPluginSlot[] = [],
   ) => {
-    const inserts = ordered ?? [
+    const inserts = ordered?.length ? ordered : [
       ...dsp.map(slot => ({ id: slot.id, kind: 'dsp' as const, dsp: slot })),
       ...vst.map(slot => ({ id: slot.instanceId, kind: 'vst3' as const, vst: slot })),
     ];
@@ -858,10 +911,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     for (const insert of inserts) {
       opts.signal?.throwIfAborted();
       if (insert.kind === 'dsp' && insert.dsp.enabled) {
-        for (let pos = 0; pos < renderFrames; pos += blockSize) {
-          const end = Math.min(pos + blockSize, renderFrames);
-          rack.processBlock(left.subarray(pos, end), right.subarray(pos, end), [insert.dsp]);
-        }
+        processDsp(rack, [insert.dsp], left, right);
       } else if (insert.kind === 'vst3' && opts.processVstChain && activeFxVstSlots([insert.vst]).length) {
         const result = await opts.processVstChain(scope, [insert.vst], left, right, fs, opts.signal);
         left = result.left;
@@ -896,7 +946,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   }
 
   const { left: mL, right: mR } = await processRack(
-    'master', nodeBufL.get('master')!, nodeBufR.get('master')!, opts.masterInserts, masterDsp, masterVst,
+    'master', nodeBufL.get('master')!, nodeBufR.get('master')!, orderedMaster, masterDsp, masterVst,
   );
 
   const outL = new Float32Array(totalFrames);

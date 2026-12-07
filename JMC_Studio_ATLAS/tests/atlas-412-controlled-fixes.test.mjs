@@ -31,7 +31,7 @@ import {
   ensureDefaultChannelSignalFx,
 } from '../src/audio/signalDspRack.ts';
 import { createDefaultMixSettings } from '../src/types/studio.ts';
-import { exportRange, visualPlan } from '../src/utils/avRange.ts';
+import { exportEffectTailSec, exportRange, visualPlan } from '../src/utils/avRange.ts';
 import {
   calibrateVideoClap,
   detectCameraSourceKind,
@@ -167,6 +167,30 @@ test('Fix 7 & Fix 3: Native C++ track JMC SIGNAL FX processes real audio, update
     assert.equal((await bridge.renderOfflineWav({ outPath: wetOut, startSec: 0, endSec: 0.25, pcm24: false })).ok, true);
     const wetRms = rms(readWavFloat32(await fs.readFile(wetOut)).L);
     assert.ok(wetRms < dryRms * 0.35, `Active EQ -18dB cut must measurably attenuate 1kHz clip (dry=${dryRms}, wet=${wetRms})`);
+
+    const reference = readWavFloat32(await fs.readFile(dryOut)).L;
+    const effects = [
+      ['compressor', { threshold: -28, ratio: 8, attackMs: 1, releaseMs: 90 }],
+      ['reverb', { roomSize: .65, preDelayMs: 20 }],
+      ['delay', { timeMs: 30, feedback: .45 }],
+      ['noise_gate', { threshold: -3, rangeDb: -60, attackMs: 1, releaseMs: 40 }],
+      ['de_esser', { threshold: -48, freq: 1000, amount: 12 }],
+      ['limiter', { ceilingDb: -18, driveDb: 4, releaseMs: 50 }],
+    ];
+    for (const [dspType, params] of effects) {
+      const slot = { id: dspType, dspType, bypassed: false, wet: 1, params };
+      assert.equal((await bridge.configureTrackDspRack(1, [slot])).ok, true);
+      const outPath = path.join(tmpDir, dspType + '.wav');
+      assert.equal((await bridge.renderOfflineWav({ outPath, startSec: 0, endSec: .25 })).ok, true);
+      const wet = readWavFloat32(await fs.readFile(outPath)).L;
+      const difference = Float32Array.from(reference, (sample, i) => sample - wet[i]);
+      assert.ok(rms(difference) > .01, dspType + ' must change real PCM with MON OFF');
+      assert.equal((await bridge.configureTrackDspRack(1, [{ ...slot, bypassed: true }])).ok, true);
+      assert.equal((await bridge.renderOfflineWav({ outPath, startSec: 0, endSec: .25 })).ok, true);
+      assert.deepEqual(readWavFloat32(await fs.readFile(outPath)).L, reference, dspType + ' bypass');
+    }
+    assert.deepEqual(await fs.readFile(wavPath), wav, 'Source recording is preserved');
+
   } finally {
     await bridge.stop();
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -359,6 +383,20 @@ test('Master PCM combines four takes and two real VSTi through the isolated expo
   assert.ok(rms(mix.left.subarray(6000, 9500)) > 0.01, 'First VSTi reaches the master through the insert');
   assert.ok(rms(mix.right.subarray(14500, 17800)) > 0.01, 'Second VSTi reaches the right channel');
   assert.ok(rms(mix.left.subarray(14500, 17800)) < 0.001, 'Pan isolates the second instrument');
+  const fx = { ...tracks[0].vstSlots[0], parameters: { 0: -18 } };
+  const distortion = { id: 'mixed-distortion', type: 'distortion', enabled: true, dryWet: 100, params: { drive: 18 } };
+  const source = new Float32Array(4096).map((_, frame) => Math.sin(frame * .13) * .5);
+  const renderOrder = inserts => renderMixOfflineAsync({
+    sampleRate, totalFrames: source.length, processVstChain: processVstChainViaHost,
+    tracks: [{ id: 9, volume: 1, pan: -1, left: source, dspSlots: [distortion], vstSlots: [fx], inserts }],
+  });
+  const dspInsert = { id: distortion.id, kind: 'dsp', dsp: distortion };
+  const vstInsert = { id: fx.instanceId, kind: 'vst3', vst: fx };
+  const dspFirst = await renderOrder([dspInsert, vstInsert]);
+  const vstFirst = await renderOrder([vstInsert, dspInsert]);
+  assert.ok(rms(Float32Array.from(dspFirst.left, (value, index) => value - vstFirst.left[index])) > .03,
+    'The native distortion and the real VST attenuation execute in the saved order');
+
   const expressionTrack = structuredClone(tracks[4]);
   expressionTrack.midiClip.controls = [
     { type: 'cc', controller: 11, channel: 0, value: 28, timeSec: 0.1 },
@@ -437,4 +475,14 @@ test('Clap calibration adjusts only image in signed milliseconds and refuses amb
   assert.equal(left[24000], Math.fround(0.8));
   left[30000] = 0.8;
   assert.equal(calibrateVideoClap(pcm, 0.59, 20), null);
+});
+
+
+test('Full export reserves a delay tail while a take range stays fixed', () => {
+  const delay = { id: 'echo', type: 'delay', enabled: true, dryWet: 100, params: { timeMs: 250, feedback: .5 } };
+  const master = { dspChain: [delay] };
+  const tail = exportEffectTailSec([], master);
+  assert.equal(tail, 2.5);
+  assert.deepEqual(exportRange([], 2, 'full', tail), { start: 0, end: 4.5, duration: 4.5 });
+  assert.deepEqual(exportRange([], 2, 'takes', tail), { start: 0, end: 2, duration: 2 });
 });

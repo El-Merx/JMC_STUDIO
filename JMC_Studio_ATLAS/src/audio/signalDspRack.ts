@@ -384,6 +384,8 @@ const GRAPHIC_BANDS = [
 export class SignalDspRack {
   readonly sampleRate: number;
   private readonly states = new Map<string, SlotRuntime>();
+  private dryL = new Float32Array(0);
+  private dryR = new Float32Array(0);
 
   constructor(sampleRate = 48000) {
     this.sampleRate = sampleRate;
@@ -428,6 +430,7 @@ export class SignalDspRack {
       st.delayR = new Float32Array(maxLen);
     }
     if (slot.type === 'reverb') {
+      st.delayL = new Float32Array(Math.ceil(this.sampleRate * .12) + 2);
       st.combsL = COMB_TUNINGS.map((t) => ({ buf: new Float32Array(Math.max(32, Math.round(t * srScale))), idx: 0, lp: 0 }));
       st.combsR = COMB_TUNINGS.map((t) => ({ buf: new Float32Array(Math.max(32, Math.round((t + 23) * srScale))), idx: 0, lp: 0 }));
       st.apsL = AP_TUNINGS.map((t) => ({ buf: new Float32Array(Math.max(16, Math.round(t * srScale))), idx: 0 }));
@@ -453,8 +456,12 @@ export class SignalDspRack {
   ): void {
     const n = Math.min(left.length, right.length);
     if (n === 0 || !slots.length) return;
-    const dryL = new Float32Array(n);
-    const dryR = new Float32Array(n);
+    if (this.dryL.length < n) {
+      this.dryL = new Float32Array(n);
+      this.dryR = new Float32Array(n);
+    }
+    const dryL = this.dryL;
+    const dryR = this.dryR;
 
     for (const slot of slots) {
       if (!slot.enabled) continue;
@@ -628,8 +635,15 @@ export class SignalDspRack {
         const fb = Math.min(0.96, 0.5 + numParam(slot, 'roomSize', 0.6) * 0.45);
         const damp = numParam(slot, 'damping', 0.45);
         const combsL = st.combsL!, combsR = st.combsR!, apsL = st.apsL!, apsR = st.apsR!;
+        const predelay = st.delayL!;
+        const delay = Math.max(0, Math.min(predelay.length - 2, Math.round(numParam(slot, 'preDelayMs', 12) * fs / 1000)));
+        let write = st.delayIdx;
         for (let i = 0; i < n; i++) {
-          const inp = (L[i] + R[i]) * 0.15;
+          let inp = (L[i] + R[i]) * 0.15;
+          const read = (write + predelay.length - delay) % predelay.length;
+          predelay[write] = inp;
+          inp = predelay[read];
+          write = (write + 1) % predelay.length;
           let outL = 0, outR = 0;
           for (let c = 0; c < combsL.length; c++) {
             const cl = combsL[c];
@@ -659,6 +673,7 @@ export class SignalDspRack {
           }
           L[i] = outL; R[i] = outR;
         }
+        st.delayIdx = write;
         break;
       }
       case 'delay': {

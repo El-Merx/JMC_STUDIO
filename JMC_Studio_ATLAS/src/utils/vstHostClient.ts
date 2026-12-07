@@ -38,6 +38,8 @@ export interface HostedVstInstance {
   vendor: string;
   instrument: boolean;
   latencySamples: number;
+  tailSamples?: number;
+  tailSampleRate?: number;
   hasEditor: boolean;
   parameters: VstParamDescriptor[];
   params: Record<string, number>;

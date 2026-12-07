@@ -658,6 +658,8 @@ export function vstHostApi(opts = {}) {
           vendor: info.vendor,
           instrument: Boolean(info.instrument),
           latencySamples: info.latencySamples || 0,
+          tailSamples: info.tailSamples,
+          tailSampleRate: Number(body.sampleRate) || 48000,
           hasEditor: Boolean(info.hasEditor),
           parameters: info.parameters || [],
           params,

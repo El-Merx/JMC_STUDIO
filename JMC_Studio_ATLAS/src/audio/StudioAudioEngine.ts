@@ -1182,6 +1182,7 @@ export class StudioAudioEngine {
         auxSends: track.mix.auxSends ?? [],
         dspSlots: orderedDsp,
         vstSlots: orderedVst,
+        inserts: opts?.isolateVst === false ? undefined : track.mix.inserts,
         sidechainSourceTrackId: track.mix.sidechainSourceTrackId ?? null,
         readBlock: reader,
         legacyEq: eqActive
@@ -1249,7 +1250,9 @@ export class StudioAudioEngine {
       buses,
       masterDsp,
       masterVst,
-      masterInserts: opts?.masterDsp || opts?.masterVst ? undefined : master?.inserts,
+      masterInserts: opts?.masterDsp || opts?.masterVst || !master?.inserts?.length ? undefined
+        : opts?.isolateVst === false ? master.inserts
+        : [...master.inserts, ...extraMasterDsp.map(dsp => ({ id: dsp.id, kind: 'dsp' as const, dsp }))],
       masterVolume,
       compensateMasterLatency: true,
       signal: opts?.signal,
@@ -1327,7 +1330,16 @@ export class StudioAudioEngine {
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
     if (this.usesSignalGraph(tracks, this.lastMasterSettings)) {
-      return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
+      if (rangeStart <= 0) return this.renderOfflineSignalMix(tracks, 0, duration, { signal, progress });
+      const ctx = await this.ensureContextAsync();
+      const startFrame = Math.round(rangeStart * ctx.sampleRate);
+      const frames = Math.max(1, Math.round(duration * ctx.sampleRate));
+      const rendered = await this.renderOfflineSignalMix(tracks, 0, (startFrame + frames) / ctx.sampleRate, { signal, progress });
+      const selected = ctx.createBuffer(2, frames, ctx.sampleRate);
+      for (let channel = 0; channel < 2; channel++) {
+        selected.getChannelData(channel).set(rendered.getChannelData(channel).subarray(startFrame, startFrame + frames));
+      }
+      return selected;
     }
     const ctx=await this.ensureContextAsync();if(ctx.state!=='running'||!ctx.audioWorklet||!this.masterGain)throw Error('Captura maestra PCM no disponible.');
     if(!this.masterCaptureReady)this.masterCaptureReady=ctx.audioWorklet.addModule(new URL('./master-capture-worklet.js',import.meta.url)).catch(e=>{this.masterCaptureReady=null;throw e;});
