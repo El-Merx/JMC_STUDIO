@@ -229,7 +229,9 @@ jobs:
               (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.2-stable-continuation') ||
               (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' &&
               inputs.package_installer) || ((github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' &&
-              github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+              github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')) ||
+              ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.2-stable-continuation' &&
+              github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-414-package]')))) }}
         run: '"enabled=$env:PACKAGE_ENABLED" >> $env:GITHUB_OUTPUT'
       - name: Assemble and verify precompiled payload (ATLAS 4.1.4)
         if: steps.package.outputs.enabled == 'true'
