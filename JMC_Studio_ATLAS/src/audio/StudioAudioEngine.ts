@@ -1329,7 +1329,23 @@ export class StudioAudioEngine {
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
-    if (this.usesSignalGraph(tracks, this.lastMasterSettings)) {
+    const master = this.lastMasterSettings;
+    const anySolo = tracks.some(track => track.mix.solo);
+    const playingTracks = tracks.filter(t => !t.mix.muted && (!anySolo || t.mix.solo));
+    const racks = [master, ...(master?.buses ?? []).filter(bus => !bus.muted), ...playingTracks.map(t => t.mix)];
+    let hasOrderedEffects = false;
+    for (const rack of racks) {
+      const inserts = rack?.inserts?.length ? rack.inserts : undefined;
+      const vst = inserts?.flatMap(item => item.kind === 'vst3' ? [item.vst] : []) ?? rack?.vstInserts ?? [];
+      const missing = vst.find(slot => slot.enabled && !slot.bypassed && (slot.dryWet ?? 100) > 0 && slot.missingOnSystem);
+      if (missing) throw new Error(`No se puede exportar con el plugin ausente «${missing.pluginName}».`);
+      if (inserts?.some(item => item.kind === 'dsp'
+        ? item.dsp.enabled && (item.dsp.dryWet ?? 100) > 0
+        : item.vst.enabled && !item.vst.bypassed && (item.vst.dryWet ?? 100) > 0)) hasOrderedEffects = true;
+    }
+    const legacyEffects = Boolean(master?.compressorEnabled || master?.nativeFx?.peakGuard || playingTracks.some(t =>
+      t.mix.compEnabled || t.mix.gateEnabled || t.mix.reverbSend > 0 || t.mix.eqLow || t.mix.eqMid || t.mix.eqHigh));
+    if (hasOrderedEffects || legacyEffects || this.usesSignalGraph(tracks, master)) {
       if (rangeStart <= 0) return this.renderOfflineSignalMix(tracks, 0, duration, { signal, progress });
       const ctx = await this.ensureContextAsync();
       const startFrame = Math.round(rangeStart * ctx.sampleRate);
