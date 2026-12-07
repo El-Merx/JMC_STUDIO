@@ -283,10 +283,10 @@ export function HardwareModal({
                     <input
                       type="range"
                       aria-label="Compensación de retraso de imagen por cámara (ms)"
-                      min={0}
-                      max={400}
-                      step={5}
-                      value={Math.max(0, Math.min(400, currentMs))}
+                      min={-500}
+                      max={1000}
+                      step={1}
+                      value={currentMs}
                       onChange={(e) => setCamLatency(Number(e.target.value))}
                       className="w-full accent-jmc-accent"
                     />

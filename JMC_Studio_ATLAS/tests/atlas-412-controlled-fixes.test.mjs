@@ -31,6 +31,7 @@ import {
 import { createDefaultMixSettings } from '../src/types/studio.ts';
 import { exportRange, visualPlan } from '../src/utils/avRange.ts';
 import {
+  calibrateVideoClap,
   detectCameraSourceKind,
   defaultVideoLatencyMsForCamera,
   resolveVideoDeviceLatencyMs,
@@ -360,4 +361,15 @@ test('SIGNAL FX keeps a loaded channel rack in order and leaves adjacent channel
   assert.equal(after[1].dsp.dryWet, 65);
   assert.equal(before[1].dsp.dryWet, reverb.dryWet);
   assert.deepEqual(updateRackDspSlot(after, delay).map(item => item.id), [vst.id, reverb.id, delay.id]);
+});
+
+test('Clap calibration adjusts only image in signed milliseconds and refuses ambiguous PCM', () => {
+  const left = new Float32Array(48000);
+  left[24000] = 0.8;
+  const pcm = { sampleRate: 48000, length: left.length, numberOfChannels: 1, getChannelData: () => left };
+  assert.equal(calibrateVideoClap(pcm, 0.59, 20), 110);
+  assert.equal(calibrateVideoClap(pcm, 0.46, 15), -25);
+  assert.equal(left[24000], Math.fround(0.8));
+  left[30000] = 0.8;
+  assert.equal(calibrateVideoClap(pcm, 0.59, 20), null);
 });

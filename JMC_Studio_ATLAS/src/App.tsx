@@ -13,7 +13,7 @@ import * as ReactU1 from "react";
 import * as JsxU1 from "react/jsx-runtime";
 import {createDesktopExtras,captureRoute,inspectMidi,clearInspectedMidi,readRoute,streamMatches} from "./utils/desktopU1.mjs";
 import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from './utils/tempoAnalysis';
-import {matchRecordedAudio,plausibleAvMatch,resolveVideoDeviceLatencyMs} from './utils/avAlign';
+import {calibrateVideoClap,matchRecordedAudio,plausibleAvMatch,resolveVideoDeviceLatencyMs} from './utils/avAlign';
 import {exportRange,visualPlan,captureVideoTrim,type ExportScope} from './utils/avRange';
 import {clipRegions,renderClipAudio,originalClipAudio,playbackClipTrack,hasMovedClips,clipExtent,clipSourceTime,clipVisible,regionStart,type ClipRegion} from './utils/clipEditing';
 import {sessionPlaybackPlan,type RenderTiming,type RenderPhase} from './utils/sessionPlayback';
@@ -4408,6 +4408,26 @@ export default function App() {
                   </button>
                 ))}
               </div>
+            )}
+            {syncTrack?.audioBuffer && syncTrack.videoUrl && (
+              <button
+                type="button"
+                className="flagship-btn sm"
+                title="Sitúa el cursor sobre el fotograma de la palmada"
+                disabled={status!=='stopped'&&status!=='paused'}
+                onClick={() => {
+                  const sourceSec = clipSourceTime(syncTrack, currentTimeSec);
+                  const advance = sourceSec === null || !syncTrack.audioBuffer ? null : calibrateVideoClap(
+                    originalClipAudio(syncTrack.audioBuffer), sourceSec, syncTrack.mix.videoAdvanceMs ?? 0
+                  );
+                  if (advance === null) {
+                    setBannerNotice('Sitúa el cursor en una palmada visible con un golpe de audio aislado.');
+                    return;
+                  }
+                  handleUpdateTrackMix(syncTrack.id, { videoAdvanceMs: advance });
+                  setBannerNotice(`Adelanto de imagen de esta toma: ${advance} ms.`);
+                }}
+              >Calibrar palmada</button>
             )}
           </div>
           <span className="text-[11px] text-[var(--muted)]">{syncTrack?'Ajusta A/V conjunto o solo imagen en ms con precisión sobre la pista activa.':'Graba o importa una toma para ajustar la sincronización.'}</span>

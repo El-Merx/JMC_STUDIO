@@ -75,3 +75,30 @@ export function resolveVideoDeviceLatencyMs(
  }
  return 0;
 }
+
+/** A visible clap marks the search centre in the take's unshifted PCM timeline. */
+export function calibrateVideoClap(
+ pcm: AudioBuffer, visibleClapSourceSec: number, priorVideoAdvanceMs: number
+): number | null {
+ if(!Number.isFinite(visibleClapSourceSec)||!Number.isFinite(priorVideoAdvanceMs))return null;
+ const sr=pcm.sampleRate,step=Math.max(1,Math.round(sr*.005));
+ const first=Math.max(0,Math.round((visibleClapSourceSec-.45)*sr));
+ const end=Math.min(pcm.length,Math.round((visibleClapSourceSec+.4)*sr));
+ const left=pcm.getChannelData(0),right=pcm.numberOfChannels>1?pcm.getChannelData(1):left;
+ const windows:{frame:number;peak:number;score:number}[]=[];
+ for(let start=first;start+step<=end;start+=step){
+  let peak=0,frame=start;
+  for(let i=start;i<start+step;i++){
+   const level=Math.max(Math.abs(left[i]),Math.abs(right[i]));
+   if(level>peak){peak=level;frame=i;}
+  }
+  const previous=windows.slice(-5);
+  const floor=previous.reduce((sum,win)=>sum+win.peak,0)/Math.max(1,previous.length);
+  windows.push({frame,peak,score:previous.length===5&&peak>=.025?Math.max(0,peak-4*floor):0});
+ }
+ const strongest=windows.reduce<typeof windows[number]|null>((best,win)=>!best||win.score>best.score?win:best,null);
+ if(!strongest||strongest.score<.02)return null;
+ if(windows.some(win=>Math.abs(win.frame-strongest.frame)>sr*.05&&win.score>=strongest.score*.65))return null;
+ const deltaMs=Math.round((visibleClapSourceSec-strongest.frame/sr)*1000);
+ return Math.max(-1000,Math.min(1000,priorVideoAdvanceMs+deltaMs));
+}

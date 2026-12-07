@@ -1,3 +1,4 @@
+import {visualSourceOffsetSec} from './avRange';
 import {SequentialVp8} from './sequentialVideo';
 import {clipSourceTime,hasMovedClips} from './clipEditing';
 import {compositionTiles,outputAspect,paintComposition,loadCompositionLogo} from './exportComposition';
@@ -48,7 +49,7 @@ export async function exportFixedVideo(o:ExportOptions):Promise<ExportCompositeR
    timing('video',0,count);const videoStarted=performance.now();
    for(let i=0;i<count;i++){check();const queueStarted=performance.now();await waitQueue(ve);profile.queue+=performance.now()-queueStarted;const t=scope+i/fps;const seekStarted=performance.now();
      // Seek only tracks visible in the composition. Await decode before painting.
-     await Promise.all(tiles.map(async tile=>{const tr=tile.track,v=tr&&videos.get(tr.id);if(!tr||!v)return;const local=clipSourceTime(tr,t);if(local===null)return;const target=Math.max(0,local+(tr.audioBuffer?(tr.trimStartSec||0)+(tr.mix.videoAdvanceMs??0)/1000:0));const at=Number.isFinite(v.duration)?Math.min(target,Math.max(0,v.duration-.001)):target;
+     await Promise.all(tiles.map(async tile=>{const tr=tile.track,v=tr&&videos.get(tr.id);if(!tr||!v)return;const local=clipSourceTime(tr,t);if(local===null)return;const target=Math.max(0,local+visualSourceOffsetSec(tr));const at=Number.isFinite(v.duration)?Math.min(target,Math.max(0,v.duration-.001)):target;
        const reader=sequential.get(tr.id);if(reader){try{sources.set(tr.id,await reader.frameAt(at,signal));return;}catch{reader.close();sequential.delete(tr.id);fastTracks.delete(tr.id);fallbackCount++;check();}}
        sources.set(tr.id,v);try{if(v.seeking||v.readyState<2||Math.abs(v.currentTime-at)>.0005)await ready(v,'seeked',signal,()=>{v.currentTime=at;},()=>!v.seeking&&v.readyState>=2&&Math.abs(v.currentTime-at)<.003);}catch{throw Error(`No se pudo decodificar ${tr.name} en ${t.toFixed(3)} s. No se exportó un fotograma negro.`);}
      }));check();profile.seek+=performance.now()-seekStarted;const paintStarted=performance.now();paintComposition(g,width,height,tiles,config.visual,sources,logo,t);profile.paint+=performance.now()-paintStarted;
