@@ -246,12 +246,13 @@ export function expandMidiClipForVsti(
  * Uses `compensate = false` so the caller's routing DAG handles full-graph parallel PDC cleanly.
  */
 export async function processVstChainViaHost(
-  _scopeKey: string,
+  scopeKey: string,
   slots: readonly VstPluginSlot[],
   left: Float32Array,
   right: Float32Array,
   sampleRate: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isolate = true
 ): Promise<VstChainProcessResult> {
   let curL = left;
   let curR = right;
@@ -264,8 +265,9 @@ export async function processVstChainViaHost(
     const dryR = curR;
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);
     // compensate = false: preserve exact plugin delay so offlineMixRenderer aligns parallel paths once
-    const rendered = await withVstRenderInstance(slot, sampleRate, id =>
-      renderVst3Audio(id, wavBytes, sampleRate, false, signal, true));
+    const rendered = isolate
+      ? await withVstRenderInstance(slot, sampleRate, id => renderVst3Audio(id, wavBytes, sampleRate, false, signal, true))
+      : await renderVst3Audio(await ensureVstSlotInstance(slot, sampleRate, scopeKey), wavBytes, sampleRate, false, signal);
     if (rendered.bypassed) continue;
 
     const decoded = decodeWavToStereoFloat32(rendered.wav);
@@ -305,7 +307,8 @@ export async function renderVstiTrackViaHost(
   totalFrames: number,
   sampleRate: number,
   signal?: AbortSignal,
-  rangeStartSec = 0
+  rangeStartSec = 0,
+  isolate = true
 ): Promise<{ left: Float32Array; right: Float32Array } | null> {
   if (!track.midiClip?.notes?.length) return null;
   const vsti =
@@ -313,7 +316,10 @@ export async function renderVstiTrackViaHost(
     track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed && !v.missingOnSystem) ??
     null;
   if (!vsti || !vsti.enabled || vsti.bypassed) return null;
-  if (vsti.missingOnSystem) throw new Error(`Instrumento VST3 no disponible para exportar: ${vsti.pluginName}.`);
+  if (vsti.missingOnSystem) {
+    if (!isolate) return null;
+    throw new Error(`Instrumento VST3 no disponible para exportar: ${vsti.pluginName}.`);
+  }
 
   const durationSec = Math.max(0.05, totalFrames / sampleRate);
   const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec - (track.startSec ?? 0), durationSec);
@@ -321,8 +327,9 @@ export async function renderVstiTrackViaHost(
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
 
-  const rendered = await withVstRenderInstance(vsti, sampleRate, id =>
-    renderVst3Midi(id, notes, durationSec, sampleRate, signal, true));
+  const rendered = isolate
+    ? await withVstRenderInstance(vsti, sampleRate, id => renderVst3Midi(id, notes, durationSec, sampleRate, signal, true))
+    : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal);
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);

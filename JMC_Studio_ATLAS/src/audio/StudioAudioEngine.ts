@@ -1125,6 +1125,7 @@ export class StudioAudioEngine {
       progress?: (n: number) => void;
       onOutputBlock?: (left: Float32Array, right: Float32Array, frameOffset: number) => void | Promise<void>;
       skipOutputBuffer?: boolean;
+      isolateVst?: boolean;
     }
   ): Promise<AudioBuffer> {
     const ctx = await this.ensureContextAsync();
@@ -1255,9 +1256,10 @@ export class StudioAudioEngine {
       onOutputBlock: opts?.onOutputBlock,
       skipOutputBuffer: opts?.skipOutputBuffer,
       onProgress: (f) => opts?.progress?.(Math.min(99, Math.round(f * 100))),
-      processVstChain: processVstChainViaHost,
+      processVstChain: (scope, slots, left, right, rate, sig) =>
+        processVstChainViaHost(scope, slots, left, right, rate, sig, opts?.isolateVst),
       renderVstiTrack: (t, frames, rate, sig) =>
-        renderVstiTrackViaHost(t, frames, rate, sig, rangeStart),
+        renderVstiTrackViaHost(t, frames, rate, sig, rangeStart, opts?.isolateVst),
     });
 
     this.lastSignalMeters = rendered.meters;
@@ -1293,6 +1295,7 @@ export class StudioAudioEngine {
     const safeDur = Math.max(0.1, duration);
     const rendered = await this.renderOfflineSignalMix(tracks, rangeStart, safeDur, {
       buses: master?.buses,
+      isolateVst: false,
       masterVolume: 1, // Applied once downstream via this.masterGain (REV-02 fix)
     });
     this.stopSignalGraphPlayback();
