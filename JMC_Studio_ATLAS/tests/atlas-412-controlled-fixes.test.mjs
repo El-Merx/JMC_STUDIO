@@ -13,14 +13,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
 import { computeHardwareProfile } from '../server/system-center.mjs';
 import { pruneProxyCache } from '../server/vision-proxies.mjs';
 import { renderMixOffline, renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
-import { processVstChainViaHost, renderVstiTrackViaHost } from '../src/audio/vstGraphBridge.ts';
+import { encodeStereoFloat32Wav, processVstChainViaHost, renderVstiTrackViaHost } from '../src/audio/vstGraphBridge.ts';
 import { vstHostApi } from '../server/vst-host-api.mjs';
+import { nativeRenderApi } from '../server/native-render.mjs';
 import { updateRackDspSlot } from '../src/components/ChannelInsertRack.tsx';
 import { bundledPluginDir } from '../server/vst-host.mjs';
 import {
@@ -289,10 +291,23 @@ test('Fix 6: Hardware optimization profile adapts to NVIDIA/Intel/AMD GPU, CPU c
 
 
 test('Master PCM combines four takes and two real VSTi through the isolated export host', async (t) => {
-  const api = vstHostApi();
-  const server = http.createServer((req, res) => void api.handle(req, res, new URL(req.url, 'http://127.0.0.1')));
+  const pluginApi = vstHostApi();
+  const renderDir = await fs.mkdtemp(path.join(os.tmpdir(), 'atlas-export-master-'));
+  const renderApi = nativeRenderApi(renderDir);
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const api = url.pathname.startsWith('/api/native-render') ? renderApi : pluginApi;
+    void api.handle(req, res, url).catch(error => {
+      res.writeHead(error.statusCode || 500);
+      res.end(error.message);
+    });
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(async () => {
+    await renderApi.close();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(renderDir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${server.address().port}`;
   const originalFetch = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', (url, options) => originalFetch(new URL(url, base), options));
@@ -356,6 +371,46 @@ test('Master PCM combines four takes and two real VSTi through the isolated expo
 
   const { instances } = await fetch('/api/vst3/instances').then(res => res.json());
   assert.deepEqual(instances, [before], 'Render preserves host state and releases temporary instances');
+
+  const native = async (suffix, method, body) => {
+    const res = await fetch('/api/native-render' + suffix, { method, body });
+    assert.ok(res.ok, res.ok ? '' : await res.text());
+    return res;
+  };
+  const ffmpeg = (args, input) => {
+    const run = spawnSync(process.env.JMC_FFMPEG || 'ffmpeg', ['-v', 'error', ...args], { input, timeout: 30000 });
+    assert.equal(run.status, 0, run.stderr?.toString());
+    return run.stdout;
+  };
+  const source = ffmpeg([
+    '-f', 'lavfi', '-i', 'testsrc2=size=160x120:rate=30', '-frames:v', '15',
+    '-c:v', 'libx264', '-threads', '1', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1',
+  ]);
+  const { id } = await (await native('', 'POST', JSON.stringify({
+    width: 320, height: 240, fps: 30, count: 15, videoRate: 1500000, audioRate: 192000, encoder: 'cpu',
+  }))).json();
+  const tiles = [];
+  for (let i = 0; i < 4; i++) {
+    tiles.push({ id: i, x: (i % 2) * 160, y: Math.floor(i / 2) * 120, width: 160, height: 120,
+      fit: 'contain', zoom: 1, mirrored: false });
+    await native(`/${id}/source/${i}?w=160&h=120&count=15&offset=0`, 'PUT', source);
+  }
+  await native(`/${id}/audio`, 'PUT', encodeStereoFloat32Wav(mix.left, mix.right, sampleRate));
+  await native(`/${id}/velocity`, 'POST', JSON.stringify({ background: '#090a0c', radius: 0, logo: false, tiles }));
+  let state;
+  for (let i = 0; i < 100; i++) {
+    state = await (await native(`/${id}/velocity`, 'GET')).json();
+    if (state.state !== 'running') break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(state?.state, 'done', JSON.stringify(state));
+  assert.equal(state.result.frames, 15);
+  const mp4 = Buffer.from(await (await native(`/${id}/download`, 'GET')).arrayBuffer());
+  const aacPcm = ffmpeg(['-i', 'pipe:0', '-map', '0:a:0', '-ac', '2', '-ar', '48000', '-f', 'f32le', 'pipe:1'], mp4);
+  const rmsAac = (from, to, channel) => rms(Float32Array.from({ length: to - from },
+    (_, frame) => aacPcm.readFloatLE(((from + frame) * 2 + channel) * 4)));
+  assert.ok(rmsAac(6500, 9000, 0) > 0.01, 'First VSTi survived AAC encoding');
+  assert.ok(rmsAac(14900, 17500, 1) > 0.01, 'Second VSTi survived AAC encoding');
 });
 
 
