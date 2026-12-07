@@ -308,7 +308,12 @@ export function openPluginStream({
       }
     };
 
-    child.stdout.on('data', (d) => { buf = Buffer.concat([buf, d]); pump(); });
+    child.stdout.on('data', (chunk) => {
+      // Complete IPC frames usually arrive as one chunk. Keep that buffer owned by the
+      // reader and concatenate only a continuation of a previously incomplete frame.
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      pump();
+    });
     child.on('error', (e) => {
       finishReady(false, e);
       fault({ error: 'spawn_failed', message: e.message });
