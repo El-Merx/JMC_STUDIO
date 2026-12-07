@@ -246,7 +246,10 @@ jobs:
           Pop-Location
           & ./.ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe --verify-only 2>&1 | Tee-Object -FilePath ci-evidence/setup-verify.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
+          $setupHash = Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe
+          $setupHash | Format-List | Out-File ci-evidence/setup-hash.txt
+          ('Setup.exe SHA-256: `{0}`' -f $setupHash.Hash) >> $env:GITHUB_STEP_SUMMARY
+          Write-Output "::notice title=ATLAS 4.1.4 Setup SHA-256::$($setupHash.Hash)"
       - name: Download the approved ATLAS 4.1.2 installer for upgrade validation
         if: steps.package.outputs.enabled == 'true'
         uses: actions/download-artifact@v4
