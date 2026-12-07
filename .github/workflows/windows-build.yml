@@ -1,4 +1,4 @@
-name: ATLAS 4.1.2 Windows x64 MSVC Unified Engineering
+name: ATLAS 4.1.4 Windows x64 MSVC Unified Engineering
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +11,7 @@ on:
   pull_request:
 permissions:
   contents: read
+  actions: read
 jobs:
   canvas-t04:
     # Run Linux PDC/capture regressions and 3x T-04 with original thresholds on stable continuation and Canvas packaging.
@@ -230,7 +231,7 @@ jobs:
               inputs.package_installer) || ((github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' &&
               github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
         run: '"enabled=$env:PACKAGE_ENABLED" >> $env:GITHUB_OUTPUT'
-      - name: Assemble and verify precompiled payload (ATLAS 4.1.2)
+      - name: Assemble and verify precompiled payload (ATLAS 4.1.4)
         if: steps.package.outputs.enabled == 'true'
         shell: pwsh
         run: |
@@ -240,19 +241,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:GOOS='windows';$env:GOARCH='amd64';$env:CGO_ENABLED='0'
           Push-Location constructor_setup
-          go build -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -o ../.ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe .
+          go build -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -o ../.ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
-          & ./.ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe --verify-only 2>&1 | Tee-Object -FilePath ci-evidence/setup-verify.log
+          & ./.ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe --verify-only 2>&1 | Tee-Object -FilePath ci-evidence/setup-verify.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
+          Get-FileHash .ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe | Format-List | Out-File ci-evidence/setup-hash.txt
+      - name: Download the approved ATLAS 4.1.2 installer for upgrade validation
+        if: steps.package.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: atlas-4.1.2-setup-47351645343
+          run-id: 47351645343
+          github-token: ${{ github.token }}
+          path: .ci-output/approved-412
       - name: Deployment smoke on clean CI runner and update/rollback fixture
         if: steps.package.outputs.enabled == 'true'
         shell: pwsh
         run: |
           ./release/smoke-deploy.ps1 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
-      - name: Real Electron UI E2E against installed 4.1.2 Setup.exe (A08)
+      - name: Real Electron UI E2E against installed 4.1.4 Setup.exe (A08)
         if: steps.package.outputs.enabled == 'true'
         shell: pwsh
         run: |
@@ -285,16 +294,16 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: atlas-4.1.2-ci-evidence-${{ github.run_id }}
+          name: atlas-4.1.4-ci-evidence-${{ github.run_id }}
           path: ci-evidence/
           if-no-files-found: warn
-      - name: Upload Windows x64 ATLAS 4.1.2 Unified Installer
+      - name: Upload Windows x64 ATLAS 4.1.4 Unified Installer
         if: steps.package.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: atlas-4.1.2-setup-${{ github.run_id }}
+          name: atlas-4.1.4-setup-${{ github.run_id }}
           path: |
-            .ci-output/JMC_Studio_ATLAS_4.1.2_Setup.exe
+            .ci-output/JMC_Studio_ATLAS_4.1.4_Setup.exe
             ci-evidence/setup-hash.txt
             SBOM.cdx.json
           if-no-files-found: error

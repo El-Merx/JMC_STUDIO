@@ -412,7 +412,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--external-midi") externalMidi = true;
         if (std::string(argv[i]) == "--version") {
-            emitJsonLine("{\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}");
+            emitJsonLine("{\"engine\":\"jmc-audio-engine\",\"version\":\"4.1.4\",\"sdk\":\"Steinberg VST3 SDK 3.8.1 (MIT)\",\"ok\":true}");
             return 0;
         }
     }
@@ -452,7 +452,7 @@ int main(int argc, char** argv) {
         }
     });
 
-    emitJsonLine(std::string("{\"type\":\"ready\",\"engine\":\"jmc-audio-engine\",\"version\":\"4.0.0-unified\",\"protocol\":\"atlas-unified-v2\",\"ok\":true,\"midiInputOwner\":\"") + (externalMidi ? "external" : "native") + "\"}");
+    emitJsonLine(std::string("{\"type\":\"ready\",\"engine\":\"jmc-audio-engine\",\"version\":\"4.1.4\",\"protocol\":\"atlas-unified-v2\",\"ok\":true,\"midiInputOwner\":\"") + (externalMidi ? "external" : "native") + "\"}");
 
     std::string line;
     while (std::getline(std::cin, line)) {

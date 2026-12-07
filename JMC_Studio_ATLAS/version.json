@@ -1,7 +1,7 @@
 {
-  "version": "4.1.2",
+  "version": "4.1.4",
   "codename": "UNIFIED AUDIO ARCHITECTURE",
-  "releaseDate": "2026-12-02",
+  "releaseDate": "2026-12-07",
   "highlights": [
     "Motor de audio C++ unificado (jmc-audio-engine) con ASIO / WASAPI Exclusive y WinMM MIDI",
     "Host VST3 SDK 3.8.1 (MIT) instancia única (IComponent + IAudioProcessor + IEditController) con multi-out",
