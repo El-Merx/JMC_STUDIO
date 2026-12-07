@@ -2010,6 +2010,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           ).finally(() => {
             route.blockInFlight = false;
           });
+          // A manually requested block has no device deadline. The plugin stream still
+          // enforces its own timeout. Scheduled playback keeps the original route budget.
+          if (!realtimeRunning) return work;
           let timer = null;
           const timeoutPromise = new Promise((resolve) => {
             timer = setTimeout(() => resolve(LATE_SENTINEL), routeBudgetMs);
