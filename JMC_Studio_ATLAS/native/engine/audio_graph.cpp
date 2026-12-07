@@ -69,8 +69,7 @@ void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockS
     vstiRecordL_.resize(static_cast<size_t>(bs));
     vstiRecordR_.resize(static_cast<size_t>(bs));
     for (auto& t : tracks_) {
-        t->scratchLiveL.assign(static_cast<size_t>(bs), 0.0f);
-        t->scratchLiveR.assign(static_cast<size_t>(bs), 0.0f);
+        t->inputSilence.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChL.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChR.assign(static_cast<size_t>(bs), 0.0f);
     }
@@ -345,8 +344,7 @@ bool AudioGraphEngine::configureTrack(const TrackConfigPatch& patch) {
             t->gain.store(std::max(0.0f, std::min(4.0f, patch.gain)), std::memory_order_release);
             t->pan.store(std::max(-1.0f, std::min(1.0f, patch.pan)), std::memory_order_release);
             const size_t bs = static_cast<size_t>(maxBlockSize_.load(std::memory_order_acquire));
-            t->scratchLiveL.assign(bs, 0.0f);
-            t->scratchLiveR.assign(bs, 0.0f);
+            t->inputSilence.assign(bs, 0.0f);
             t->scratchChL.assign(bs, 0.0f);
             t->scratchChR.assign(bs, 0.0f);
             tracks_.push_back(std::move(t));
@@ -1475,8 +1473,6 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     const auto trackMixStart = profile ? callbackCpuNs() : 0;
     // 1. Evaluate all tracks -> sum into target Group Bus OR Master (NEVER both!)
     for (auto& t : tracks_) {
-        float* liveL = t->scratchLiveL.data();
-        float* liveR = t->scratchLiveR.data();
         float* chL = t->scratchChL.data();
         float* chR = t->scratchChR.data();
         std::memset(chL, 0, sizeof(float) * static_cast<size_t>(numFrames));
@@ -1488,32 +1484,18 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         if (t->kind == TrackKind::Audio) {
             bool inputInvalid = false;
             if (!isOffline && t->input.enabled) {
+                const float* liveL = nullptr;
+                const float* liveR = nullptr;
                 {
-                const CallbackStageTimer timer(profile, CallbackStage::input);
-                if (!hwInputs || numHwInputs <= 0) {
-                    inputInvalid = true;
-                    std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                    std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                } else if (!t->input.stereo) {
-                    if (t->input.chL >= 0 && t->input.chL < numHwInputs && hwInputs[t->input.chL]) {
-                        const float* src = hwInputs[t->input.chL];
-                        std::memcpy(liveL, src, sizeof(float) * static_cast<size_t>(numFrames));
-                        std::memcpy(liveR, src, sizeof(float) * static_cast<size_t>(numFrames));
-                    } else {
-                        inputInvalid = true;
-                        std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                        std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                    }
-                } else {
-                    const bool okL = (t->input.chL >= 0 && t->input.chL < numHwInputs && hwInputs[t->input.chL]);
-                    const bool okR = (t->input.chR >= 0 && t->input.chR < numHwInputs && hwInputs[t->input.chR]);
-                    if (!okL || !okR) inputInvalid = true;
-                    if (okL) std::memcpy(liveL, hwInputs[t->input.chL], sizeof(float) * static_cast<size_t>(numFrames));
-                    else std::memset(liveL, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                    if (okR) std::memcpy(liveR, hwInputs[t->input.chR], sizeof(float) * static_cast<size_t>(numFrames));
-                    else std::memset(liveR, 0, sizeof(float) * static_cast<size_t>(numFrames));
-                }
-
+                    const CallbackStageTimer timer(profile, CallbackStage::input);
+                    const auto inputChannel = [&](int32_t channel) -> const float* {
+                        return hwInputs && channel >= 0 && channel < numHwInputs ? hwInputs[channel] : nullptr;
+                    };
+                    liveL = inputChannel(t->input.chL);
+                    liveR = t->input.stereo ? inputChannel(t->input.chR) : liveL;
+                    inputInvalid = !liveL || !liveR;
+                    if (!liveL) liveL = t->inputSilence.data();
+                    if (!liveR) liveR = t->inputSilence.data();
                 }
 
                 // DRY PRE-INSERT RECORDING TAP TO LOCK-FREE SPSC RING

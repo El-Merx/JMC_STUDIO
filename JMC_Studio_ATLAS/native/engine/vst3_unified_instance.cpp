@@ -953,32 +953,24 @@ void Vst3UnifiedInstance::processBlock(const float* inL,
     if (processData_.numInputs > 0 && processData_.inputs) {
         auto& bus = processData_.inputs[0];
         uint64 silentMask = 0;
+        const size_t bytes = sizeof(float) * static_cast<size_t>(n);
+        const auto silent = [n](const float* input) noexcept {
+            return !input || std::all_of(input, input + n, [](float sample) { return sample == 0.0f; });
+        };
+        bool leftSilent = false;
+        bool leftChecked = false;
         if (bus.numChannels >= 1 && bus.channelBuffers32 && bus.channelBuffers32[0]) {
-            if (inL) {
-                std::memcpy(bus.channelBuffers32[0], inL, sizeof(float) * static_cast<size_t>(n));
-                bool chSilent = true;
-                for (int32_t i = 0; i < n; ++i) {
-                    if (std::fabs(inL[i]) > 1e-7f) { chSilent = false; break; }
-                }
-                if (chSilent) silentMask |= 1ULL;
-            } else {
-                std::memset(bus.channelBuffers32[0], 0, sizeof(float) * static_cast<size_t>(n));
-                silentMask |= 1ULL;
-            }
+            if (inL) std::memcpy(bus.channelBuffers32[0], inL, bytes);
+            else std::memset(bus.channelBuffers32[0], 0, bytes);
+            leftSilent = silent(inL);
+            leftChecked = true;
+            if (leftSilent) silentMask |= 1ULL;
         }
         if (bus.numChannels >= 2 && bus.channelBuffers32 && bus.channelBuffers32[1]) {
             const float* srcR = inR ? inR : inL;
-            if (srcR) {
-                std::memcpy(bus.channelBuffers32[1], srcR, sizeof(float) * static_cast<size_t>(n));
-                bool chSilent = true;
-                for (int32_t i = 0; i < n; ++i) {
-                    if (std::fabs(srcR[i]) > 1e-7f) { chSilent = false; break; }
-                }
-                if (chSilent) silentMask |= 2ULL;
-            } else {
-                std::memset(bus.channelBuffers32[1], 0, sizeof(float) * static_cast<size_t>(n));
-                silentMask |= 2ULL;
-            }
+            if (srcR) std::memcpy(bus.channelBuffers32[1], srcR, bytes);
+            else std::memset(bus.channelBuffers32[1], 0, bytes);
+            if (leftChecked && srcR == inL ? leftSilent : silent(srcR)) silentMask |= 2ULL;
         }
         bus.silenceFlags = silentMask;
     }

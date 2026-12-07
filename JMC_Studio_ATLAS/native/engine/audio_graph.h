@@ -291,8 +291,7 @@ struct EngineTrack {
     SpscAudioRing dryRing{131072};
 
     // Preallocated RT scratch buffers per track (zero heap alloc in RT!)
-    std::vector<float> scratchLiveL;
-    std::vector<float> scratchLiveR;
+    std::vector<float> inputSilence;
     std::vector<float> scratchChL;
     std::vector<float> scratchChR;
 
