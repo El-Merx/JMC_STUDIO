@@ -86,7 +86,7 @@ import { Maximize, Minimize, Play, Pause } from 'lucide-react';
 import { SignalDiagnostics } from "./components/SignalDiagnostics";
 import { TopTransportBar } from './components/TopTransportBar';
 import { VuMeter } from './components/VuMeter';
-import { VideoTile } from './components/VideoTile';
+import { VideoTile, type VideoPreviewQuality } from './components/VideoTile';
 import { useMediaHardware } from './hooks/useMediaHardware';
 import {
   createDefaultExportVisual,
@@ -517,6 +517,10 @@ export default function App() {
   const referenceBeatGridRef = useRef<MeterBeatGrid | null>(null);
 
   const cameraTracks = useMemo(() => cameras(tracks, template), [tracks, template]);
+  const [previewQuality, setPreviewQuality] = useState<VideoPreviewQuality>('auto');
+  const previewQualityForTiles = previewQuality === 'auto'
+    ? cameraTracks.filter(track => track.videoUrl).length > 4 ? 'balanced' : 'full'
+    : previewQuality;
   const syncTrack=cameraTracks.find(t=>t.id===selectedTrackId&&t.videoUrl);
   const visualTrack=syncTrack ?? (editMode==='video' ? cameraTracks.find(t=>t.videoUrl) : undefined);
   const activeTracks = useMemo(() => sessionChannels(tracks, template).map(playbackClipTrack), [tracks, template]);
@@ -4024,7 +4028,19 @@ export default function App() {
       {workspace==='edit'&&<div className="reset-edit-bar canvas-contextbar"><div><small>02 / Edición</small><strong>Edición audiovisual</strong></div><span className="canvas-context-space"/><div className="reset-view-switch" role="group" aria-label="Modo de edición">{([['audio','Audio'],['sync','A/V'],['video','Video']] as const).map(([id,label])=><button key={id} type="button" aria-pressed={editMode===id} onClick={()=>setEditMode(id)}>{label}</button>)}</div>{editMode!=='video'&&<><button type="button" className="flagship-btn sm" data-testid="canvas-toggle-mixer" aria-pressed={mixerOpen} onClick={toggleMixerView}>Mezclador</button><button type="button" className="flagship-btn sm" onClick={()=>switchWorkspace('piano')}>Piano Roll</button></>}<button type="button" className="flagship-btn icon sm" aria-label="Ampliar monitor" disabled={editMode==='audio'} onClick={()=>void toggleFullPreview()}><Maximize size={15}/></button></div>}
       {/* Main Multitrack Video Stage — Dominates 75%–85% of viewport */}
       <main ref={stageRef} hidden={workspace!=='record'&&(workspace!=='edit'||editMode==='audio')} aria-hidden={workspace!=='record'&&(workspace!=='edit'||editMode==='audio')} data-preview-full={fullPreview} data-preview-controls={previewControls} onPointerMove={()=>{if(fullPreview)revealPreviewControls();}} className="studio-workspace jmc-stage flex-1 min-h-0 flex flex-col items-center px-3 py-2 studio-stage-bg">
-        {workspace==='edit'&&<div className="reset-monitor-head"><span>Monitor · {formatTimecode(currentTimeSec)}</span><div className="reset-monitor-scope" role="group" aria-label="Imagen del monitor"><button type="button" aria-pressed={monitorScope==='composition'} onClick={()=>setMonitorScope('composition')}>Composición</button><button type="button" disabled={!visualTrack} aria-pressed={monitorScope==='take'&&!!visualTrack} onClick={()=>setMonitorScope('take')}>Toma seleccionada</button></div><span>{aspectRatio} · {cameraTracks.length} cuadros</span>{editMode==='video'&&<button type="button" className="editor-fullscreen" disabled={['recording','counting_in','exporting'].includes(status)} onClick={()=>void toggleFullPreview()} title="Pantalla completa (Esc para salir)"><Maximize size={14}/> Pantalla completa</button>}</div>}
+        {workspace==='edit'&&<div className="reset-monitor-head"><span>Monitor · {formatTimecode(currentTimeSec)}</span><div className="reset-monitor-scope" role="group" aria-label="Imagen del monitor"><button type="button" aria-pressed={monitorScope==='composition'} onClick={()=>setMonitorScope('composition')}>Composición</button><button type="button" disabled={!visualTrack} aria-pressed={monitorScope==='take'&&!!visualTrack} onClick={()=>setMonitorScope('take')}>Toma seleccionada</button></div><span>{aspectRatio} · {cameraTracks.length} cuadros</span>
+          <select
+            aria-label="Calidad de vista previa"
+            title="Calidad de vista previa"
+            value={previewQuality}
+            onChange={event => setPreviewQuality(event.target.value as VideoPreviewQuality)}
+          >
+            <option value="auto">Automático</option>
+            <option value="performance">Rendimiento</option>
+            <option value="balanced">Equilibrado</option>
+            <option value="full">Calidad completa</option>
+          </select>
+          {editMode==='video'&&<button type="button" className="editor-fullscreen" disabled={['recording','counting_in','exporting'].includes(status)} onClick={()=>void toggleFullPreview()} title="Pantalla completa (Esc para salir)"><Maximize size={14}/> Pantalla completa</button>}</div>}
         {/* Compact Waveform Timeline + Loop A-B + Armed Track Indicator */}
         <TimelineWaveformBar
           peaks={masterWaveformPeaks}
@@ -4075,14 +4091,13 @@ export default function App() {
                   isArmed={track.id === armedTrackId}
                   isVisualSelected={track.id===(workspace==='edit'&&editMode==='video' ? visualTrack?.id : selectedTrackId)}
                   onInspectImage={workspace==='edit'&&editMode==='video'&&!fullPreview&&track.videoUrl?selectImageTake:undefined}
-                  onSelectTake={workspace==='record' || workspace==='edit'&&editMode==='sync' ? id => {
-                    setSelectedTrackId(id);
-                  } : undefined}
+                  onSelectTake={workspace==='record' || workspace==='edit'&&editMode==='sync' ? setSelectedTrackId : undefined}
                   isRecording={status === 'recording'}
                   isCountingIn={status === 'counting_in'}
                   isForceLivePreview={workspace==='record'&&forceLiveTrackId === track.id}
                   isEffectivelyAudible={computeEffectiveAudible(idx, activeTracks)}
                   clipIsVisible={clipVisible(track,currentTimeSec)}
+                  previewQuality={previewQualityForTiles}
                   recordingElapsedSec={status==='recording'&&track.id===armedTrackId ? currentTimeSec : 0}
                   liveStream={hardware.liveStream}
                   countInState={track.id===armedTrackId?countInState:EMPTY_COUNT_IN}

@@ -22,6 +22,8 @@ import {
 import type { CountInState, TrackState } from '../types/studio';
 import { formatMsOffset, formatTimecode } from '../utils/audioMath';
 
+export type VideoPreviewQuality = 'auto' | 'performance' | 'balanced' | 'full';
+
 interface VideoTileProps {
   track: TrackState;
   index: number;
@@ -35,6 +37,7 @@ interface VideoTileProps {
   isEffectivelyAudible: boolean;
   recordingElapsedSec: number;
   clipIsVisible?: boolean;
+  previewQuality?: Exclude<VideoPreviewQuality, 'auto'>;
   liveStream: MediaStream | null;
   countInState: CountInState;
   onSelectArm: (trackId: number) => void;
@@ -66,6 +69,7 @@ function VideoTileInner({
   isEffectivelyAudible,
   recordingElapsedSec,
   clipIsVisible=true,
+  previewQuality='full',
   liveStream,
   countInState,
   onSelectArm,
@@ -115,7 +119,12 @@ function VideoTileInner({
   const zoom = track.zoom ?? 1;
   const [visualHeight,setVisualHeight]=useState(720);
   useEffect(()=>{const el=recordedVideoRef.current;if(!el)return;const measure=()=>{if(el.clientHeight>0)setVisualHeight(el.clientHeight);};measure();const observer=new ResizeObserver(measure);observer.observe(el);return()=>observer.disconnect();},[hasTake]);
-  const tileVisualStyle=useMemo(()=>visualStyle(track.visualFx,zoom,track.mirrored,visualHeight,track.id),[track.visualFx,zoom,track.mirrored,visualHeight,track.id]);
+  const tileVisualStyle = useMemo(() => {
+    const fx = track.visualFx && previewQuality === 'performance'
+      ? { ...track.visualFx, disabledEffects: [...(track.visualFx.disabledEffects ?? []), 'blur', 'sharpness', 'grain', 'chroma'] }
+      : track.visualFx;
+    return visualStyle(fx, zoom, track.mirrored, visualHeight, track.id);
+  }, [track.visualFx, zoom, track.mirrored, visualHeight, track.id, previewQuality]);
   const fitMode = track.fitMode ?? 'cover';
   const videoTransform =
     `${track.mirrored ? 'scaleX(-1) ' : ''}${
@@ -208,7 +217,15 @@ function VideoTileInner({
           } ${showLivePreview || !clipIsVisible ? 'opacity-0 pointer-events-none' : 'opacity-100'} ${
             !isEffectivelyAudible && !showLivePreview ? 'brightness-65 saturate-50' : ''
           }`}
-          style={{ transform: videoTransform === 'none' ? 'translateZ(0)' : `${videoTransform} translateZ(0)`, contain: 'layout paint style', willChange: 'transform', transitionDuration:track.clipRegions!==undefined?'0ms':undefined, ...(showLivePreview||!clipIsVisible?{}:tileVisualStyle) }}
+          style={{
+            transform: previewQuality === 'full'
+              ? videoTransform === 'none' ? 'translateZ(0)' : `${videoTransform} translateZ(0)`
+              : videoTransform,
+            contain: 'layout paint style',
+            willChange: previewQuality === 'full' ? 'transform' : undefined,
+            transitionDuration: track.clipRegions!==undefined?'0ms':undefined,
+            ...(showLivePreview||!clipIsVisible?{}:tileVisualStyle),
+          }}
         />
       )}
 
