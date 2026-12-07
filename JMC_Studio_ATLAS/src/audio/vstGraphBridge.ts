@@ -14,6 +14,7 @@ import {
   deleteVst3Instance,
   getVst3Instance,
   VstHostRequestError,
+  type VstRenderMidiControl,
   listVst3Instances,
   renderVst3Audio,
   renderVst3Midi,
@@ -201,14 +202,15 @@ export function expandMidiClipForVsti(
   clip: MidiTrackClip,
   rangeStartSec = 0,
   durationSec?: number
-): { startSec: number; durationSec: number; pitch: number; velocity: number }[] {
+): { startSec: number; durationSec: number; pitch: number; velocity: number; channel: number }[] {
   const cc64 = (clip.controls ?? [])
     .filter((c) => c.type === 'cc' && c.controller === 64)
     .sort((a, b) => a.timeSec - b.timeSec);
 
-  const findSustainRelease = (noteEndSec: number): number => {
+  const findSustainRelease = (noteEndSec: number, channel: number): number => {
     let down = false;
     for (const ev of cc64) {
+      if ((ev.channel ?? 0) !== channel) continue;
       if (ev.timeSec <= noteEndSec) {
         down = ev.value >= 64;
       } else if (down && ev.value < 64) {
@@ -218,10 +220,11 @@ export function expandMidiClipForVsti(
     return noteEndSec;
   };
 
-  const out: { startSec: number; durationSec: number; pitch: number; velocity: number }[] = [];
+  const out: { startSec: number; durationSec: number; pitch: number; velocity: number; channel: number }[] = [];
   for (const n of clip.notes ?? []) {
     const rawEnd = n.startSec + Math.max(0.01, n.durationSec);
-    const sustainedEnd = findSustainRelease(rawEnd);
+    const channel = Math.max(0, Math.min(15, Math.round(n.channel ?? 0)));
+    const sustainedEnd = findSustainRelease(rawEnd, channel);
     const relStart = n.startSec - rangeStartSec;
     const relEnd = sustainedEnd - rangeStartSec;
     if (relEnd <= 0) continue;
@@ -236,9 +239,39 @@ export function expandMidiClipForVsti(
       durationSec: dur,
       pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
       velocity: vel,
+      channel,
     });
   }
   return out.sort((a, b) => a.startSec - b.startSec);
+}
+
+/** Seed the selected range with the last controller value on each MIDI channel. */
+function renderMidiControls(clip: MidiTrackClip, rangeStartSec: number, durationSec: number): VstRenderMidiControl[] {
+  const prior = new Map<string, VstRenderMidiControl>();
+  const within: VstRenderMidiControl[] = [];
+  const controls = [...(clip.controls ?? [])].sort((a,b) => a.timeSec - b.timeSec);
+  for (const event of controls) {
+    const timeSec = event.timeSec - rangeStartSec;
+    if (!Number.isFinite(timeSec) || timeSec >= durationSec || !Number.isFinite(event.value)) continue;
+    let controller: number;
+    let value = event.value / 127;
+    if (event.type === 'pitch_bend') {
+      controller = 129;
+      value = (event.value + 8192) / 16383;
+    } else if (event.type === 'channel_pressure') {
+      controller = 128;
+    } else if (event.type === 'cc' && Number.isInteger(event.controller) && event.controller !== 64) {
+      // Sustain is already represented by the duration of each note on this channel.
+      controller = event.controller!;
+    } else {
+      continue;
+    }
+    const channel = Math.max(0, Math.min(15, Math.round(event.channel ?? 0)));
+    const control = { timeSec: Math.max(0, timeSec), channel, controller, value: Math.max(0, Math.min(1, value)) };
+    if (timeSec < 0) prior.set(`${channel}:${controller}`, control);
+    else within.push(control);
+  }
+  return [...prior.values(), ...within];
 }
 
 /**
@@ -322,13 +355,15 @@ export async function renderVstiTrackViaHost(
   }
 
   const durationSec = Math.max(0.05, totalFrames / sampleRate);
-  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec - (track.startSec ?? 0), durationSec);
+  const localStartSec = rangeStartSec - (track.startSec ?? 0);
+  const notes = expandMidiClipForVsti(track.midiClip, localStartSec, durationSec);
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
 
   const rendered = isolate
-    ? await withVstRenderInstance(vsti, sampleRate, id => renderVst3Midi(id, notes, durationSec, sampleRate, signal, true))
+    ? await withVstRenderInstance(vsti, sampleRate, id => renderVst3Midi(
+      id, notes, durationSec, sampleRate, signal, true, renderMidiControls(track.midiClip!, localStartSec, durationSec)))
     : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal);
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);

@@ -223,7 +223,8 @@ struct NoteSpec {
     int channel;
 };
 
-static std::vector<NoteSpec> readNotes(const std::string& path, std::string& err) {
+static std::vector<NoteSpec> readNotes(const std::string& path, std::string& err,
+                                       std::vector<ScheduledEvent>& controls, double rate, size_t frames) {
     std::vector<NoteSpec> notes;
     std::vector<uint8_t> raw = readFileBytes(path);
     if (raw.empty()) {
@@ -232,6 +233,19 @@ static std::vector<NoteSpec> readNotes(const std::string& path, std::string& err
     }
     try {
         JsonValue j = jmc::parseJson(std::string(raw.begin(), raw.end()));
+        const JsonValue* controlArray = j.get("controls");
+        if (controlArray && controlArray->isArray()) {
+            for (const auto& control : controlArray->arrVal) {
+                const double time = control.getNumber("timeSec", -1);
+                const auto channel = control.getInt("channel", 0);
+                const auto number = control.getInt("controller", -1);
+                const double value = control.getNumber("value");
+                if (time < 0 || time * rate >= static_cast<double>(frames) ||
+                    channel < 0 || channel > 15 || number < 0 || number > 129) continue;
+                controls.emplace_back(static_cast<size_t>(time * rate), false,
+                    static_cast<int>((channel << 16) | number), static_cast<float>(std::clamp(value, 0.0, 1.0)), 2);
+            }
+        }
         const JsonValue* arr = j.get("notes");
         if (arr && arr->isArray()) {
             for (const JsonValue& n : arr->arrVal) {
@@ -271,8 +285,9 @@ static int cmdRender() {
     }
 
     std::vector<NoteSpec> notes;
+    std::vector<ScheduledEvent> evs;
     if (!arg("midi").empty()) {
-        notes = readNotes(arg("midi"), err);
+        notes = readNotes(arg("midi"), err, evs, in.sampleRate, in.frames);
         if (!err.empty()) return fail(err);
     }
 
@@ -289,7 +304,6 @@ static int cmdRender() {
     }
 
     const int block = static_cast<int>(argNum("block", 512));
-    std::vector<ScheduledEvent> evs;
     for (const NoteSpec& n : notes) {
         size_t on = static_cast<size_t>(n.startSec * in.sampleRate);
         size_t off = static_cast<size_t>((n.startSec + n.durSec) * in.sampleRate);

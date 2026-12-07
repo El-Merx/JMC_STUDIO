@@ -772,6 +772,7 @@ export function vstHostApi(opts = {}) {
             const stateOutPath = path.join(dir, 'out.state');
             let inputWav = null;
             let midiNotes = null;
+            let midiControls = null;
             let durationSec = Number(url.searchParams.get('duration')) || 2;
             let sampleRate = Number(url.searchParams.get('sr')) || 48000;
             const compensate = url.searchParams.get('compensate') !== '0';
@@ -780,6 +781,7 @@ export function vstHostApi(opts = {}) {
             if (contentType.includes('application/json')) {
               const body = JSON.parse((await readBody(req, 32 * 1024 * 1024)).toString('utf8'));
               if (Array.isArray(body.midiNotes)) midiNotes = body.midiNotes;
+              if (snapshot && Array.isArray(body.midiControls)) midiControls = body.midiControls;
               if (Number.isFinite(Number(body.durationSec))) durationSec = Number(body.durationSec);
               if (Number.isFinite(Number(body.sampleRate))) sampleRate = Number(body.sampleRate);
               if (typeof body.audioBase64 === 'string' && body.audioBase64) {
@@ -839,6 +841,7 @@ export function vstHostApi(opts = {}) {
               durationSec,
               sampleRate,
               midiNotes,
+              midiControls,
               params,
               stateIn,
               stateOut: snapshot ? undefined : stateOutPath,

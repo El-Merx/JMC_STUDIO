@@ -110,7 +110,7 @@ export function pluginInfo(pluginPath, { classIndex = 0, sampleRate = 48000, tim
  */
 export async function renderThroughPlugin({
   pluginPath, classIndex = 0, inputWav, outputWav, durationSec, sampleRate = 48000, block = 512,
-  midiNotes, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000, realtime = false,
+  midiNotes, midiControls, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000, realtime = false,
 }) {
   const args = ['render', '--plugin', pluginPath, '--class', String(classIndex), '--out', outputWav,
     '--sr', String(sampleRate), '--block', String(block), '--format', format, '--timeout-ms', String(Math.max(1000, timeoutMs - 2000))];
@@ -125,9 +125,9 @@ export async function renderThroughPlugin({
     args.push('--params', Object.entries(params).map(([k, v]) => `${k}=${v}`).join(','));
   }
   let tmpMidi = null;
-  if (midiNotes?.length) {
+  if (midiNotes?.length || midiControls?.length) {
     tmpMidi = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'jmc-midi-')), 'notes.json');
-    fs.writeFileSync(tmpMidi, JSON.stringify({ notes: midiNotes }));
+    fs.writeFileSync(tmpMidi, JSON.stringify({ notes: midiNotes, controls: midiControls }));
     args.push('--midi', tmpMidi);
   }
   try {

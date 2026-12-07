@@ -344,6 +344,16 @@ test('Master PCM combines four takes and two real VSTi through the isolated expo
   assert.ok(rms(mix.left.subarray(6000, 9500)) > 0.01, 'First VSTi reaches the master through the insert');
   assert.ok(rms(mix.right.subarray(14500, 17800)) > 0.01, 'Second VSTi reaches the right channel');
   assert.ok(rms(mix.left.subarray(14500, 17800)) < 0.001, 'Pan isolates the second instrument');
+  const expressionTrack = structuredClone(tracks[4]);
+  expressionTrack.midiClip.controls = [
+    { type: 'cc', controller: 11, channel: 0, value: 28, timeSec: 0.1 },
+    { type: 'cc', controller: 11, channel: 0, value: 127, timeSec: 0.33 },
+  ];
+  const expressive = await renderVstiTrackViaHost(expressionTrack, 9600, sampleRate, undefined, 1.26);
+  const quiet = rms(expressive.left.subarray(1600, 2900));
+  const loud = rms(expressive.left.subarray(3900, 5900));
+  assert.ok(loud > 0.01 && quiet > 0.001 && quiet < loud * 0.4, `CC11 range chase: quiet ${quiet}, loud ${loud}`);
+
   const { instances } = await fetch('/api/vst3/instances').then(res => res.json());
   assert.deepEqual(instances, [before], 'Render preserves host state and releases temporary instances');
 });
