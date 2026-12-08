@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {lowerRenderPriority} from './render-priority.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const nativeDir = path.resolve(here, '..', 'native');
@@ -55,7 +56,8 @@ function parseLastJson(text) {
 }
 
 /** Run one host command to completion with a hard wall-clock limit. Never throws for plugin faults. */
-export function runHost(args, { timeoutMs = 60000, env } = {}) {
+export function runHost(args, { timeoutMs = 60000, env, signal, background = false } = {}) {
+  if(signal?.aborted)return Promise.resolve({ok:false,error:'render_cancelled',isolated:true});
   const bin = hostBinaryPath();
   if (!bin) return Promise.resolve({ ok: false, error: 'host_unavailable', message: 'jmc-vst3-host no esta compilado.' });
   return new Promise((resolve) => {
@@ -64,24 +66,33 @@ export function runHost(args, { timeoutMs = 60000, env } = {}) {
       windowsHide: true,
       env: { ...process.env, ...env, JMC_DESKTOP_TOKEN: '' },
     });
+    if(background)lowerRenderPriority(child);
     let out = '';
     let err = '';
-    let done = false;
-    const finish = (res) => { if (!done) { done = true; clearTimeout(timer); resolve(res); } };
-    const timer = setTimeout(() => {
+    let done = false, termination = null, spawnError = null;
+    const terminate = reason => {
+      if(termination)return;
+      termination=reason;
       child.kill('SIGKILL');
-      finish({ ok: false, error: 'plugin_timeout', isolated: true, hardKill: true });
-    }, timeoutMs);
-    child.stdout.on('data', (d) => { out += d; });
-    child.stderr.on('data', (d) => { err += d; });
-    child.on('error', (e) => finish({ ok: false, error: 'spawn_failed', message: e.message }));
-    child.on('close', (code, signal) => {
+    };
+    const abort=()=>terminate('render_cancelled');
+    const finish = (res) => { if (!done) { done = true; clearTimeout(timer); signal?.removeEventListener('abort',abort); resolve(res); } };
+    // Await the child close event, including on cancellation, before deleting its WAV/state files.
+    const timer = setTimeout(() => terminate('plugin_timeout'), timeoutMs);
+    signal?.addEventListener('abort',abort,{once:true});
+    if(signal?.aborted)abort();
+    child.stdout.on('data', (d) => { out = (out+d).slice(-4*1024*1024); });
+    child.stderr.on('data', (d) => { err = (err+d).slice(-16000); });
+    child.on('error', (e) => {spawnError=e;});
+    child.on('close', (code, exitSignal) => {
+      if(termination)return finish({ok:false,error:termination,isolated:true,hardKill:true});
+      if(spawnError)return finish({ok:false,error:'spawn_failed',message:spawnError.message});
       const json = parseLastJson(out);
       if (json) return finish({ ...json, exitCode: code });
       finish({
         ok: false,
-        error: signal ? 'plugin_crashed' : 'host_failed',
-        signal,
+        error: exitSignal ? 'plugin_crashed' : 'host_failed',
+        signal: exitSignal,
         exitCode: code,
         isolated: true,
         stderr: err.slice(-2000),
@@ -110,7 +121,7 @@ export function pluginInfo(pluginPath, { classIndex = 0, sampleRate = 48000, tim
  */
 export async function renderThroughPlugin({
   pluginPath, classIndex = 0, inputWav, outputWav, durationSec, sampleRate = 48000, block = 512,
-  midiNotes, midiControls, outputBusMask, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000, realtime = false,
+  midiNotes, midiControls, outputBusMask, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000, realtime = false, signal,
 }) {
   const args = ['render', '--plugin', pluginPath, '--class', String(classIndex), '--out', outputWav,
     '--sr', String(sampleRate), '--block', String(block), '--format', format, '--timeout-ms', String(Math.max(1000, timeoutMs - 2000))];
@@ -132,7 +143,7 @@ export async function renderThroughPlugin({
     args.push('--midi', tmpMidi);
   }
   try {
-    return await runHost(args, { timeoutMs });
+    return await runHost(args, { timeoutMs, signal, background:true });
   } finally {
     if (tmpMidi) fs.rmSync(path.dirname(tmpMidi), { recursive: true, force: true });
   }

@@ -199,3 +199,18 @@ test('4.1.7: VSTi reports signal within the requested range, independently of ta
  const r=await renderThroughPlugin({pluginPath:SYNTH,outputWav:out,sampleRate:44100,durationSec:.5,midiNotes:[{startSec:.05,durationSec:.2,pitch:60,velocity:.8,channel:0}],outputBusMask:1});
  assert.equal(r.ok,true,JSON.stringify(r));assert.ok(r.requestedRangePeak>1e-5);assert.ok(r.peak>=r.requestedRangePeak);
 });
+
+test('4.1.7 cancelled isolated VST render stops its worker before returning',{skip:!ready,timeout:15000},async()=>{
+ const out=path.join(tmp,'cancelled.wav'),controller=new AbortController();
+ const pending=renderThroughPlugin({pluginPath:SYNTH,outputWav:out,durationSec:30,
+  sampleRate:44100,midiNotes:[{startSec:0,durationSec:29,pitch:60,velocity:.8}],realtime:true,signal:controller.signal,timeoutMs:45000});
+ const timer=setTimeout(()=>controller.abort(),250);
+ try{
+  const result=await pending;
+  assert.equal(result.ok,false);assert.equal(result.error,'render_cancelled');
+  const size=fs.existsSync(out)?fs.statSync(out).size:0;
+  await new Promise(r=>setTimeout(r,100));
+  assert.equal(fs.existsSync(out)?fs.statSync(out).size:0,size);
+  fs.rmSync(out,{force:true});
+ }finally{clearTimeout(timer);controller.abort();}
+});

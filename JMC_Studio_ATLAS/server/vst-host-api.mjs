@@ -766,6 +766,10 @@ export function vstHostApi(opts = {}) {
         if (action === 'render' && req.method === 'POST') {
           const contentType = String(req.headers['content-type'] || '').toLowerCase();
           const dir = await mkdtemp(path.join(os.tmpdir(), 'jmc-vst-inst-'));
+          const renderAbort=new AbortController();
+          const cancel=()=>{if(!res.writableEnded)renderAbort.abort();};
+          res.once('close',cancel);
+          if(res.destroyed)renderAbort.abort();
           try {
             const outWav = path.join(dir, 'out.wav');
             const stateInPath = path.join(dir, 'in.state');
@@ -849,8 +853,10 @@ export function vstHostApi(opts = {}) {
               stateIn,
               stateOut: snapshot ? undefined : stateOutPath,
               compensate,
+              signal:renderAbort.signal,
             };
             let result = await renderThroughPlugin(renderOptions);
+            if(renderAbort.signal.aborted)return;
             let usedRealtime = false;
             const expectsMidiSignal = inst.instrument && midiNotes?.some(n=>Number(n.velocity)>0);
             const silentMidi = r => Boolean(r.ok && expectsMidiSignal && Number(r.requestedRangePeak ?? r.peak) <= 1e-8);
@@ -866,6 +872,7 @@ export function vstHostApi(opts = {}) {
               const timeoutMs = Math.min(3_720_000, Math.max(120_000, Math.ceil(seconds*1000)+60_000));
               const retry = await renderThroughPlugin({ ...renderOptions, realtime: true, timeoutMs });
               result = retry;
+              if(renderAbort.signal.aborted)return;
               usedRealtime = true;
             }
             if (snapshot && silentMidi(result)) {
@@ -898,6 +905,7 @@ export function vstHostApi(opts = {}) {
             res.end(outBuf);
             return;
           } finally {
+            res.removeListener('close',cancel);
             await rm(dir, { recursive: true, force: true }).catch(() => {});
           }
         }

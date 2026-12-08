@@ -262,3 +262,27 @@ test('4.1.6: native VST chain stays loaded when MON changes and registry retains
     await engine.stopMonitorSession(3);
   }
 });
+
+test('4.1.7: a VSTi loaded by MIDI routing registers its actual native owner for export snapshots',async()=>{
+ const calls=[];
+ const ack=async(type,p)=>{calls.push([type,p]);return {ok:true};};
+ const bridge={getPid:()=>123,isRunning:()=>true,configureTrack:p=>ack('track',p),
+  loadPlugin:p=>ack('load',p),unloadPlugin:p=>ack('unload',p),
+  applyPluginState:p=>ack('state',p),setParam:p=>ack('param',p),
+  capturePluginState:async p=>{calls.push(['capture',p]);return {ok:true,stateBase64:'bGl2ZQ=='};}};
+ const canonical={instanceId:'synth-1',instrument:true,trackId:8,slotIndex:0,unifiedEngine:false,ownerPid:null,pluginPath:'synth.vst3',classIndex:0,params:{}};
+ const engine=createSignalLiveEngine({resolveVstInstance:id=>id==='synth-1'?canonical:null,
+  deviceManager:{getDeviceSession:()=>({owner:'unified',driverOpened:true}),getUnifiedBridge:()=>bridge}});
+ engine.setUnifiedEngineActive(true);
+ try{
+  const route={trackId:8,vstiInstanceId:'synth-1',vstiPluginPath:'synth.vst3',vstiClassIndex:0,armed:false,monitorMode:'off'};
+  assert.equal((await engine.configureMidiRoute(route)).ok,true);
+  assert.equal(canonical.unifiedEngine,true);assert.equal(canonical.ownerPid,123);
+  assert.equal(canonical.trackId,8);assert.equal(canonical.slotIndex,0);
+  assert.equal((await engine.configureMidiRoute(route)).ok,true);
+  assert.equal(calls.filter(([t])=>t==='load').length,1);
+  await engine.deleteMidiRoute(8);
+  assert.equal(canonical.unifiedEngine,false);assert.equal(canonical.stateBase64,'bGl2ZQ==');
+  assert.equal(calls.filter(([t])=>t==='capture').length,1);
+ }finally{await engine.deleteMidiRoute(8);}
+});

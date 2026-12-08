@@ -1077,6 +1077,8 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       const alreadyLoadedByVstApi = Boolean(
         canonical?.unifiedEngine &&
         canonical.ownerPid === unifiedBridge.getPid() &&
+        parseNumTrackId(canonical.trackId) === numericTid &&
+        Number(canonical.slotIndex ?? 0) === 0 &&
         canonical.pluginPath === effPath &&
         Number(canonical.classIndex || 0) === effClassIndex
       );
@@ -1146,6 +1148,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
             }
           }
         }
+      }
+      // The route may have loaded the instance rather than the VST API.
+      // Register the actual owner so export snapshots read the live preset.
+      if (canonical && unifiedLoaded && effPath) {
+        canonical.trackId = numericTid;
+        canonical.slotIndex = 0;
+        canonical.unifiedEngine = true;
+        canonical.ownerPid = unifiedBridge.getPid();
       }
     } else if (needsNewStream) {
       // S04/BUG-010/011: Open, validate, and hydrate replacement stream BEFORE closing previous stream (45s timeout for heavy samplers)
@@ -1298,6 +1308,13 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         const unifiedBridge = getUnifiedBridge();
         const numericTid = parseNumTrackId(trackId);
         if (route.unifiedEngine && unifiedBridge && numericTid >= 0) {
+          const canonical=route.vstiInstanceId && typeof resolveVstInstance==='function' ? resolveVstInstance(route.vstiInstanceId) : null;
+          if(canonical?.unifiedEngine && canonical.ownerPid===unifiedBridge.getPid() &&
+             parseNumTrackId(canonical.trackId)===numericTid && Number(canonical.slotIndex??0)===0){
+            const saved=await unifiedBridge.capturePluginState({trackId:numericTid,isInstrument:true,slot:0}).catch(()=>null);
+            if(saved?.ok && saved.stateBase64)canonical.stateBase64=saved.stateBase64;
+            canonical.unifiedEngine=false;canonical.ownerPid=null;
+          }
           await unifiedBridge.unloadPlugin({ trackId: numericTid, isInstrument: true, slot: 0 }).catch(() => {});
         } else if (route.stream) {
           try { await route.stream.close(); } catch { /* ignore */ }
