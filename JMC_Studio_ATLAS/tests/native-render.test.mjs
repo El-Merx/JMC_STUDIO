@@ -1,4 +1,4 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {mkdtemp,rm,readFile} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';import http from 'node:http';import {nativeRenderApi,validateRender,validateSource,verifyOutput,ExactReader,chooseEncoder,encoderFailure,encoderOptions} from '../server/native-render.mjs';import {readFileSync} from 'node:fs';import {Readable} from 'node:stream';
+import test from 'node:test';import assert from 'node:assert/strict';import {spawnSync} from 'node:child_process';import {mkdtemp,rm,readFile,readdir} from 'node:fs/promises';import {tmpdir} from 'node:os';import path from 'node:path';import http from 'node:http';import {nativeRenderApi,validateRender,validateSource,verifyOutput,ExactReader,chooseEncoder,encoderFailure,encoderOptions} from '../server/native-render.mjs';import {readFileSync} from 'node:fs';import {Readable} from 'node:stream';
 const p={width:320,height:240,fps:30,count:60,videoRate:1500000,audioRate:192000,encoder:'cpu'};
 test('native rejects invalid dimensions, engine, time and frame count',()=>{assert.throws(()=>validateRender({...p,width:321}));assert.throws(()=>validateRender({...p,encoder:'arbitrary'}));assert.throws(()=>validateSource({width:640,height:360,offset:Infinity,count:3},p));assert.throws(()=>validateRender({...p,count:108001}));assert.equal(validateRender({...p,width:3840,height:2160,count:108000}).width,3840);});
 test('native reader reassembles short chunks exactly and rejects truncated data',async()=>{const r=new ExactReader(Readable.from([Buffer.from([1,2]),Buffer.from([3,4,5]),Buffer.from([6])]));assert.deepEqual([...await r.take(4)],[1,2,3,4]);assert.deepEqual([...await r.take(2)],[5,6]);await assert.rejects(r.take(1));});
@@ -76,8 +76,12 @@ test('4.1.6: preview proxy preserves original duration, removes audio and bounds
   assert.ok(streams[0].width<=854&&streams[0].height<=480);
   assert.ok(Math.abs(Number(streams[0].duration)-2)<=.12);
   assert.deepEqual(await readFile(source),original);
-  assert.equal(api.active(),false);
+  assert.equal(api.active(),false,'response EOF must follow release of proxy job');
+  assert.deepEqual(await readdir(path.join(root,'jobs')),[],'temporary proxy directory must be removed');
   const invalid=await fetch(url,{method:'POST',body:Buffer.from('not a video')});
-  assert.equal(invalid.ok,false);await invalid.arrayBuffer();
+  assert.equal(invalid.ok,false);assert.notEqual(invalid.status,409,'invalid input must be rejected by decoding, not a busy slot');
+  await invalid.arrayBuffer();
+  assert.equal(api.active(),false);
+  assert.deepEqual(await readdir(path.join(root,'jobs')),[],'failed decode must also clean up');
  }finally{await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
 });

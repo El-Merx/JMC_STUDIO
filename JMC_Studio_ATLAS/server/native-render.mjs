@@ -67,7 +67,7 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
   if(url.pathname==='/api/native-render/status'&&req.method==='GET'){const bin=await binaries();return send(res,200,{available:!!bin,version:bin?.version||''});}
   if(url.pathname==='/api/native-render/proxy'&&req.method==='POST'){
    if(current||busyRequest)return send(res,409,{message:'Hay otro proceso de video activo.'});
-   busyRequest=true;let j=null;let disconnected=false;
+   busyRequest=true;let j=null;let disconnected=false;let responseReady=false;
    res.once('close',()=>{if(!res.writableEnded){disconnected=true;if(j){j.cancelled=true;for(const c of j.children)c.kill('SIGKILL');}}});
    try{
     const bin=await binaries();if(disconnected)return;
@@ -90,9 +90,24 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
     requireValue(pv&&pv.height<=480&&pv.width<=854&&Math.abs(pd-duration)<=.12&&Math.abs(ps)<=.04&&!after.streams.some(s=>s.codec_type==='audio'),'Proxy no conserva la duración o el origen temporal del video.');
     if(disconnected)return;
     const st=await stat(output);
-    res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':st.size,'Cache-Control':'no-store'});
-    await pipeline(createReadStream(output),res);return;
-   }finally{if(j?.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150}).catch(()=>{});busyRequest=false;}
+    requireValue(st.size>0,'Proxy vacío.');
+    // Chunked transfer: do not signal EOF to the client until the file
+    // stream is closed, the job directory is removed and the slot released.
+    // A Content-Length response can finish on the client before cleanup
+    // completes, particularly while Windows releases file handles.
+    res.writeHead(200,{'Content-Type':'video/mp4','Cache-Control':'no-store'});
+    const sourceStream=createReadStream(output);
+    const sourceClosed=new Promise(resolve=>sourceStream.once('close',resolve));
+    try{await pipeline(sourceStream,res,{end:false});}
+    finally{sourceStream.destroy();await sourceClosed;}
+    responseReady=true;
+   }finally{
+    try{if(j?.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150});}
+    catch(error){if(!res.destroyed)res.destroy(error);throw error;}
+    finally{busyRequest=false;}
+    if(responseReady&&!disconnected&&!res.destroyed)res.end();
+   }
+   return;
   }
   if(url.pathname==='/api/native-render/flac'&&req.method==='POST'){
    const bin=await binaries();if(!bin)return send(res,503,{message:'FFmpeg no disponible para codificar FLAC.'});
