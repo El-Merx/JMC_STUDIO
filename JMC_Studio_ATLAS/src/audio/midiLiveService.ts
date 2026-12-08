@@ -871,7 +871,7 @@ class MidiLiveService {
   }
 
   public stopRealtimeMidiPlayback() {
-    void fetch('/api/live/midi/playback/stop', {
+    return fetch('/api/live/midi/playback/stop', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify({}),

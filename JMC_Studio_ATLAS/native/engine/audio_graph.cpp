@@ -24,6 +24,7 @@ AudioGraphEngine::AudioGraphEngine(Vst3UiThread& uiThread) : uiThread_(uiThread)
 }
 
 AudioGraphEngine::~AudioGraphEngine() {
+    std::string captureError; finishMasterCapture(true,captureError);
     stopRecording();
     structuralEditInProgress_.store(true, std::memory_order_seq_cst);
     while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
@@ -1526,6 +1527,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     const double tempo = tempo_.load(std::memory_order_relaxed);
     const int32_t sigNum = timeSigNum_.load(std::memory_order_relaxed);
     const int32_t sigDen = timeSigDen_.load(std::memory_order_relaxed);
+    const bool masterCapture = !isOffline && masterCaptureActive_.load(std::memory_order_acquire);
     const bool isPlaying = playing_.load(std::memory_order_relaxed) || isOffline;
     const bool isRec = !isOffline && recording_.load(std::memory_order_acquire);
     const int64_t recStart = recStartSamplePos_.load(std::memory_order_relaxed);
@@ -1579,7 +1581,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
 
         if (t->kind == TrackKind::Audio) {
             bool inputInvalid = false;
-            if (!isOffline && t->input.enabled) {
+            if (!isOffline && !masterCapture && t->input.enabled) {
                 {
                 const CallbackStageTimer timer(profile, CallbackStage::input);
                 if (!hwInputs || numHwInputs <= 0) {
@@ -1666,6 +1668,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 const CallbackStageTimer timer(profile, CallbackStage::midi);
                 RtMidiEvent ev{};
                 while (t->liveMidiQueue.pop(ev)) {
+                    if(masterCapture)continue;
                     for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
                         auto& ins = t->inserts[idx];
                         const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
@@ -1686,7 +1689,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     ev.kind == RtMidiEvent::Kind::NoteOff ||
                     (ev.kind == RtMidiEvent::Kind::ControlChange &&
                      (ev.data1 == 123 || ev.data1 == 120 || (ev.data1 == 64 && ev.value <= 0.01f)));
-                if ((monOn || isReleaseEvent) && t->instrument && t->instrument->isLoaded()) {
+                if ((!masterCapture && monOn || isReleaseEvent) && t->instrument && t->instrument->isLoaded()) {
                     t->instrument->enqueueMidiEvent(ev);
                     if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1728,6 +1731,13 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 const float ar = std::fabs(chR[i]);
                 if (al > preFxL) preFxL = al;
                 if (ar > preFxR) preFxR = ar;
+            }
+            if(masterCapture && isPlaying && t->kind==TrackKind::Instrument && blockEnd>masterCaptureStart_ && blockStart<masterCaptureEnd_){
+                float peak=t->exportInstrumentPeak.load(std::memory_order_relaxed);
+                const auto first=std::max<int64_t>(0,masterCaptureStart_-blockStart);
+                const auto last=std::min<int64_t>(numFrames,masterCaptureEnd_-blockStart);
+                for(auto i=first;i<last;++i)peak=std::max({peak,std::fabs(chL[i]),std::fabs(chR[i])});
+                t->exportInstrumentPeak.store(peak,std::memory_order_relaxed);
             }
             t->preFxPeakL.store(preFxL, std::memory_order_relaxed);
             t->preFxPeakR.store(preFxR, std::memory_order_relaxed);
@@ -1929,7 +1939,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
 
     const auto masterOutputStart = profile ? callbackCpuNs() : 0;
     // 3. Built-in C++ Metronome driven strictly by projectSamplePos (supports variable MIDI tempo/meter maps)
-    if (!isOffline && isPlaying && metroEnabled_.load(std::memory_order_relaxed)) {
+    if (!isOffline && !masterCapture && isPlaying && metroEnabled_.load(std::memory_order_relaxed)) {
         const float mGain = metroGain_.load(std::memory_order_relaxed);
         const int64_t clickLenDefault = std::max<int64_t>(1, static_cast<int64_t>(sr * 0.015));
         if (!metroGrid_.empty()) {
@@ -1976,7 +1986,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     }
 
     // The diagnostic tone must pass through this graph and physical driver, not a legacy Node mix.
-    if (!isOffline && (diagnosticTestToneEnabled_.load(std::memory_order_relaxed) || diagnosticTestToneEnv_ > 0.0001f)) {
+    if (!isOffline && !masterCapture && (diagnosticTestToneEnabled_.load(std::memory_order_relaxed) || diagnosticTestToneEnv_ > 0.0001f)) {
         const double inc = (2.0 * kPi * 440.0) / std::max(8000.0, sr);
         for (int32_t i = 0; i < numFrames; ++i) {
             const bool enabled = diagnosticTestToneEnabled_.load(std::memory_order_relaxed);
@@ -2008,12 +2018,25 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
         if (std::fabs(r) > mPkR) mPkR = std::fabs(r);
     }
 
+    if(masterCapture && isPlaying && !masterCaptureDone_.load(std::memory_order_relaxed)){
+        if(clockEpoch_.load(std::memory_order_relaxed)!=masterCaptureEpoch_ || (masterCaptureLastDevice_>=0 && devPos!=masterCaptureLastDevice_))masterCaptureFault_.store(true,std::memory_order_relaxed);
+        masterCaptureLastDevice_=devPos+numFrames;
+        const auto first=std::max(blockStart,masterCaptureStart_);
+        const auto end=std::min(blockEnd,masterCaptureEnd_);
+        if(end>first){
+            const auto count=static_cast<size_t>(end-first);
+            const auto pushed=masterCaptureRing_.push(outMasterL+(first-blockStart),outMasterR+(first-blockStart),count);
+            masterCaptureFrames_.fetch_add(static_cast<int64_t>(pushed),std::memory_order_release);
+            if(pushed!=count)masterCaptureFault_.store(true,std::memory_order_relaxed);
+        }
+        if(blockEnd>=masterCaptureEnd_){playing_.store(false,std::memory_order_release);masterCaptureDone_.store(true,std::memory_order_release);}
+    }
     if (!isOffline) {
         masterPeakL_.store(mPkL, std::memory_order_relaxed);
         masterPeakR_.store(mPkR, std::memory_order_relaxed);
 
         // Hardware loopback impulse injection & detection on strictly monotonic deviceSamplePos!
-        if (lbArmed_.load(std::memory_order_relaxed)) {
+        if (!masterCapture && lbArmed_.load(std::memory_order_relaxed)) {
             if (!lbPulseSent_.load(std::memory_order_relaxed)) {
                 const int32_t pLen = std::min<int32_t>(4, numFrames);
                 for (int32_t i = 0; i < pLen; ++i) outMasterL[i] = 0.85f;
@@ -2070,7 +2093,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     }
     if (isPlaying || isOffline) {
         int64_t nextProj = blockEnd;
-        if (!isOffline && loopEnabled_.load(std::memory_order_relaxed)) {
+        if (!isOffline && !masterCapture && loopEnabled_.load(std::memory_order_relaxed)) {
             const int64_t lEnd = loopEndSample_.load(std::memory_order_relaxed);
             const int64_t lStart = loopStartSample_.load(std::memory_order_relaxed);
             if (lEnd > lStart && nextProj >= lEnd) {
@@ -2165,6 +2188,66 @@ void AudioGraphEngine::processAudioCallback(const float* const* hwInputs,
 }
 
 // ==================== OFFLINE WAV RENDER (100% MIX FIDELITY) ====================
+
+bool AudioGraphEngine::beginMasterCapture(const std::string& outPath,double startSec,double endSec,std::vector<int32_t> expected,std::string& err){
+    if(masterCaptureActive_.load()||recording_.load()||recordingScheduled_.load()||playing_.load()){
+        err="Detén la reproducción/grabación antes de capturar el máster.";return false;
+    }
+    const auto sr=sampleRate_.load();
+    if(!std::isfinite(startSec)||!std::isfinite(endSec)||startSec<0||endSec<=startSec||endSec>3600){
+        err="Rango de captura inválido.";return false;
+    }
+    const auto frames=static_cast<int64_t>(std::llround((endSec-startSec)*sr));
+    if(frames<=0||frames>static_cast<int64_t>(512*1024*1024/8)){err="Captura supera el límite PCM.";return false;}
+    // Start writer before enabling the realtime producer.
+    masterCaptureRing_.reset();
+    TrackRecordingTarget target;
+    target.trackId=-1;target.filePath=outPath;target.stereo=true;target.nonDestructive=true;target.ring=&masterCaptureRing_;
+    if(!masterCaptureWriter_.start({target},static_cast<uint32_t>(sr))){err="No se pudo abrir el WAV maestro.";return false;}
+    masterCaptureSavedPos_=projectSamplePos_.load();
+    seekSamples(0);
+    structuralEditInProgress_.store(true,std::memory_order_seq_cst);
+    while(rtCallbackActive_.load(std::memory_order_seq_cst))std::this_thread::yield();
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        for(auto& t:tracks_){t->pdcDelay.reset();t->exportInstrumentPeak.store(0.0f);}
+        masterCaptureExpected_=std::move(expected);
+        // Run from project zero so notes and controller state before a selected range are preserved.
+        const auto latency=std::max<int32_t>(0,maxGraphLatencySamples_.load());
+        masterCaptureStart_=static_cast<int64_t>(std::llround(startSec*sr))+latency;
+        masterCaptureEnd_=masterCaptureStart_+frames;
+        masterCaptureFrames_.store(0);masterCaptureDone_.store(false);masterCaptureFault_.store(false);
+        masterCaptureLastDevice_=-1;masterCaptureEpoch_=clockEpoch_.load();
+        masterCaptureActive_.store(true,std::memory_order_release);
+        playing_.store(true,std::memory_order_release);
+    }
+    structuralEditInProgress_.store(false,std::memory_order_release);
+    return true;
+}
+
+bool AudioGraphEngine::finishMasterCapture(bool cancel,std::string& err){
+    if(!masterCaptureActive_.load(std::memory_order_acquire)){if(!cancel)err="No hay captura activa.";return cancel;}
+    setTransportPlaying(false);
+    // The active flag also gates inputs/click until the last producer finishes.
+    structuralEditInProgress_.store(true,std::memory_order_seq_cst);
+    while(rtCallbackActive_.load(std::memory_order_seq_cst))std::this_thread::yield();
+    bool ok=masterCaptureDone_.load()&&!masterCaptureFault_.load()&&masterCaptureFrames_.load()==masterCaptureEnd_-masterCaptureStart_;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        for(const auto id:masterCaptureExpected_){
+            auto* t=findTrackLocked(id);
+            if(!t||t->exportInstrumentPeak.load()<=1e-8f){ok=false;err="Instrumento sin señal en captura nativa, pista "+std::to_string(id);break;}
+        }
+        masterCaptureActive_.store(false,std::memory_order_release);
+    }
+    structuralEditInProgress_.store(false,std::memory_order_release);
+    seekSamples(masterCaptureSavedPos_);
+    const auto files=masterCaptureWriter_.stopAndFinalize();
+    if(files.size()!=1||files[0].writeFailed||files[0].ringOverruns||files[0].framesWritten!=static_cast<uint64_t>(masterCaptureEnd_-masterCaptureStart_))ok=false;
+    masterCaptureExpected_.clear();
+    if(!ok&&err.empty())err="Captura maestra incompleta, discontinuidad de audio o fallo de escritura.";
+    return cancel||ok;
+}
 
 bool AudioGraphEngine::renderOfflineWav(const std::string& outWavPath,
                                         double startSec,

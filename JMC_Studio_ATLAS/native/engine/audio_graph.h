@@ -303,6 +303,7 @@ struct EngineTrack {
 
     // DRY pre-insert recording ring buffer
     SpscAudioRing dryRing{131072};
+    std::atomic<float> exportInstrumentPeak{0.0f};
 
     // Preallocated RT scratch buffers per track (zero heap alloc in RT!)
     std::vector<float> scratchLiveL;
@@ -418,6 +419,11 @@ public:
                           bool pcm24,
                           std::string& errOut);
 
+    bool beginMasterCapture(const std::string& outPath, double startSec, double endSec, std::vector<int32_t> expected, std::string& err);
+    int64_t masterCaptureFrames() const noexcept { return masterCaptureFrames_.load(std::memory_order_acquire); }
+    bool masterCaptureDone() const noexcept { return masterCaptureDone_.load(std::memory_order_acquire); }
+    bool finishMasterCapture(bool cancel, std::string& err);
+
     // ==================== REALTIME AUDIO CALLBACK ====================
     // Strictly zero allocations, zero disk I/O, zero blocking locks!
     void processAudioCallback(const float* const* hwInputs,
@@ -512,6 +518,16 @@ private:
     std::vector<float> vstiRecordL_, vstiRecordR_;
     AsyncMultitrackDiskWriter diskWriter_;
     SpscQueue<RecordedMidiEvent, 4096> recordedMidiQueue_;
+
+    // Separate asynchronous writer; never shares the DRY recording ring.
+    SpscAudioRing masterCaptureRing_{262144};
+    AsyncMultitrackDiskWriter masterCaptureWriter_;
+    std::atomic<bool> masterCaptureActive_{false}, masterCaptureDone_{false}, masterCaptureFault_{false};
+    std::atomic<int64_t> masterCaptureFrames_{0};
+    int64_t masterCaptureStart_=0, masterCaptureEnd_=0, masterCaptureSavedPos_=0;
+    int64_t masterCaptureLastDevice_=-1;
+    uint64_t masterCaptureEpoch_=0;
+    std::vector<int32_t> masterCaptureExpected_;
 
     // Loopback calibrator (lock-free atomics for RT)
     std::atomic<bool> lbArmed_{false};

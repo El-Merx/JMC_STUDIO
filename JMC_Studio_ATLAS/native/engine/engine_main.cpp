@@ -940,6 +940,20 @@ int main(int argc, char** argv) {
         } else if (cmd == "loopback_pulse") {
             graph.triggerLoopbackPulse(static_cast<int32_t>(jNum(msg, "inputCh", 0)));
             ack(true);
+        } else if(cmd=="master_capture_start"){
+            std::vector<int32_t> expected;
+            // The HTTP layer passes numeric IDs as a comma-separated list.
+            std::istringstream ids(jStr(msg,"expected",""));
+            std::string id;
+            while(std::getline(ids,id,',')){try{expected.push_back(std::stoi(id));}catch(...){}} 
+            std::string err;
+            const bool ok=graph.beginMasterCapture(jStr(msg,"outPath"),jNum(msg,"startSec",0),jNum(msg,"endSec",0),std::move(expected),err);
+            ack(ok,ok?"":("\"error\":\""+jsonEsc(err)+"\""));
+        } else if(cmd=="master_capture_status"){
+            ack(true,"\"done\":"+std::string(graph.masterCaptureDone()?"true":"false")+",\"frames\":"+std::to_string(graph.masterCaptureFrames()));
+        } else if(cmd=="master_capture_finish"){
+            std::string err;const bool ok=graph.finishMasterCapture(jBool(msg,"cancel",false),err);
+            ack(ok,ok?"":("\"error\":\""+jsonEsc(err)+"\""));
         } else if (cmd == "render_offline_wav") {
             std::string outPath = jStr(msg, "outPath");
             double startSec = jNum(msg, "startSec", 0.0);

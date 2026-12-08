@@ -26,6 +26,7 @@ import { snapshotTrack, restorePcm } from './utils/recovery';
 import { cameras, sessionChannels, masterGuide, chooseTempoTrack, migrateBacking, prepareBacking } from './utils/backingTracks';
 import { musicRequest, scaleGrid } from './utils/musicClient';
 import { exportMasterWav } from './utils/wavExport';
+import {decodeWavToStereoFloat32} from './audio/vstGraphBridge';
 import { VisualInspector } from './components/VisualInspector';
 import { ReferencePanel, type NativeMidiTrackSelection } from './components/ReferencePanel';
 import { MidiPianoRollModal } from './components/MidiPianoRollModal';
@@ -3347,6 +3348,7 @@ export default function App() {
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
       if(sessionCommands.current.transitioning || statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
+      if(statusRef.current==='recording'||statusRef.current==='counting_in')return;
       if (!hasAnyTakes || totalDurationSec <= 0) {setExportError('No hay una toma válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
       const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
@@ -3376,6 +3378,29 @@ export default function App() {
         );
       });
 
+        const hasInstrument=(t:TrackState)=>Boolean((t.mix.vstiInstrument?.enabled&&!t.mix.vstiInstrument.bypassed)||t.mix.vstInserts?.some(v=>v.isInstrument&&v.enabled&&!v.bypassed));
+        if(studioAudioEngine.isNativeUnifiedEngineActive()&&snapshot.some(t=>hasInstrument(t)&&t.midiClip?.notes?.length)){
+          // Use the already working native instances. Do not recreate commercial instruments.
+          await sessionCommands.current.drain();
+          await unifiedEngineClient.transportStop();
+          await midiLiveService.stopRealtimeMidiPlayback();
+          for(const t of snapshot)if((t.videoUrl||t.blob)&&!t.audioBuffer&&!t.isInstrumentTrack)throw Error('Audio no preparado para captura nativa: '+t.name);
+          await syncSessionToUnifiedEngine(snapshot,null);
+          const staged=await midiLiveService.startRealtimeMidiPlayback(snapshot,0);
+          if(staged.failedTracks.length)throw Error('No se pudo preparar MIDI: '+staged.failedTracks.join(', '));
+          controller.signal.throwIfAborted();
+          studioAudioEngine.setNativeMasterExportCapture(async(start,duration,signal,progress)=>{
+            signal?.throwIfAborted();progress(0);
+            const expected=snapshot.filter((t,i)=>hasInstrument(t)&&computeEffectiveAudible(i,snapshot)&&t.midiClip?.notes?.some(n=>n.startSec+(t.startSec??0)<start+duration&&n.startSec+n.durationSec+(t.startSec??0)>start)).map(t=>t.id);
+            const resp=await fetch('/api/audio/unified/master-capture',{method:'POST',headers:{'x-jmc-studio':'1','Content-Type':'application/json'},body:JSON.stringify({startSec:start,endSec:start+duration,expected}),signal});
+            if(!resp.ok){const failure=await resp.json().catch(()=>null);throw Error(failure?.error||'Error capturando el máster nativo.');}
+            const decoded=decodeWavToStereoFloat32(await resp.arrayBuffer());
+            if(decoded.left.length!==Math.round(duration*decoded.sampleRate)||decoded.right.length!==decoded.left.length)throw Error('Longitud de captura nativa incorrecta.');
+            const ctx=await studioAudioEngine.ensureContextAsync(),buffer=ctx.createBuffer(2,decoded.left.length,decoded.sampleRate);
+            buffer.getChannelData(0).set(decoded.left);buffer.getChannelData(1).set(decoded.right);
+            progress(100);return buffer;
+          });
+        }
         if(config==='wav'){
           const blob=await exportMasterWav(snapshot,range.duration,controller.signal,n=>{setExportProgress(n);report(n===100?'done':'audio',n/100*range.duration,range.duration);},range.start);
           const filename=sanitizeFilename(currentProjectName)+'_mezcla.wav';
@@ -3410,12 +3435,13 @@ export default function App() {
         setExportError(msg);setExportMixWav(null);
         setExportNotice(null);
       } finally {
+        studioAudioEngine.setNativeMasterExportCapture(null);
         exportAbortRef.current = null;
         setStatus('stopped');
         statusRef.current = 'stopped';
       }
     },
-    [activeTracks, aspectRatio, currentProjectName, hasAnyTakes, stopAll, template, totalDurationSec, master]
+    [activeTracks, aspectRatio, currentProjectName, hasAnyTakes, stopAll, template, totalDurationSec, master,syncSessionToUnifiedEngine]
   );
 
   const handleCancelExport = useCallback(() => {

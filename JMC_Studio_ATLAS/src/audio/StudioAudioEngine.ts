@@ -87,6 +87,9 @@ export class StudioAudioEngine {
   private masterMeterSink:GainNode|null=null;
   private masterSignalStats:{frames:number;peak:number;overs:number;invalid:number}|null=null;
   private lastMasterExport:{peak:number;overs:number}|null=null;
+  private nativeMasterExportCapture:((start:number,duration:number,signal:AbortSignal|undefined,progress:(n:number)=>void)=>Promise<AudioBuffer>)|null=null;
+  public setNativeMasterExportCapture(capture:typeof this.nativeMasterExportCapture){this.nativeMasterExportCapture=capture;}
+  public hasNativeMasterExportCapture(){return this.nativeMasterExportCapture!==null;}
   private captureStats:{droppedFrames:number;emptyInputFrames:number;suspectZeroRuns:number;flushAcknowledged:boolean}|null=null;
   private lastCaptureEngine:'AudioWorklet'|'ScriptProcessor'|null=null;
   private nativeUnifiedEngineActive = false;
@@ -1277,6 +1280,7 @@ export class StudioAudioEngine {
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
+    if(this.nativeMasterExportCapture)return this.nativeMasterExportCapture(rangeStart,duration,signal,progress);
     return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
   }
 

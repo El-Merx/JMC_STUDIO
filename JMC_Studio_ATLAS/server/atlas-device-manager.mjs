@@ -16,11 +16,13 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import {pipeline} from 'node:stream/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { signalEnginePath, signalDevices } from './signal-core.mjs';
 import { createUnifiedEngineBridge } from './unified-engine-bridge.mjs';
 
+let masterCaptureBusy=false;
 const MAGIC_JMCP = 0x50434d4a; // "JMCP" LE
 const MAGIC_JMCK = 0x4b434d4a; // "JMCK" LE
 const MAGIC_JMCI = 0x49434d4a; // "JMCI" LE
@@ -1539,8 +1541,51 @@ export function createAtlasDeviceManager(opts = {}) {
         deviceSession.recording = false;
         return sendJson(res, 200, await unifiedBridge.stop());
       }
+      if (p === '/api/audio/unified/master-capture' && req.method === 'POST') {
+        const body=await readJson(req);
+        const start=Number(body.startSec),end=Number(body.endSec);
+        const expected=Array.isArray(body.expected)?body.expected:[];
+        if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>3600||expected.length>128||expected.some(x=>!Number.isInteger(x)||x<0||x>2147483647))
+          return sendJson(res,400,{ok:false,error:'Rango o pistas de captura inválidos.'});
+        if(masterCaptureBusy||!deviceSession.driverOpened||!unifiedBridge.isRunning())
+          return sendJson(res,409,{ok:false,error:'Dispositivo nativo no disponible o captura ocupada.'});
+        masterCaptureBusy=true;
+        let dir=null,started=false,aborted=false;
+        const cancel=()=>{if(!res.writableEnded)aborted=true;};
+        res.once('close',cancel);
+        try{
+          dir=await mkdtemp(path.join(os.tmpdir(),'jmc-master-'));
+          const file=path.join(dir,'master.wav');
+          const ack=await unifiedBridge.sendCommand({cmd:'master_capture_start',outPath:file,startSec:start,endSec:end,expected:expected.join(',')});
+          if(!ack?.ok)throw Error(ack?.error||'No se pudo iniciar captura nativa.');
+          started=true;
+          const deadline=Date.now()+end*1000+60000;
+          while(!aborted&&!res.destroyed){
+            if(Date.now()>deadline)throw Error('Tiempo de espera agotado en captura nativa.');
+            const state=await unifiedBridge.sendCommand({cmd:'master_capture_status'});
+            if(!state?.ok)throw Error(state?.error||'Captura sin respuesta.');
+            if(state.done)break;
+            await new Promise(resolve=>setTimeout(resolve,200));
+          }
+          if(aborted||res.destroyed)return;
+          const done=await unifiedBridge.sendCommand({cmd:'master_capture_finish',cancel:false},{timeoutMs:15000});
+          started=false;
+          if(!done?.ok)throw Error(done?.error||'No se pudo finalizar captura.');
+          const size=(await fs.promises.stat(file)).size;
+          res.writeHead(200,{'Content-Type':'audio/wav','Content-Length':size,'Cache-Control':'no-store'});
+          await pipeline(fs.createReadStream(file),res);
+        }catch(e){
+          if(!res.destroyed&&!res.headersSent)return sendJson(res,422,{ok:false,error:String(e.message||e)});
+        }finally{
+          if(started)await unifiedBridge.sendCommand({cmd:'master_capture_finish',cancel:true},{timeoutMs:15000}).catch(()=>{});
+          if(dir)await rm(dir,{recursive:true,force:true}).catch(()=>{});
+          masterCaptureBusy=false;res.removeListener('close',cancel);
+        }
+        return;
+      }
       if (p === '/api/audio/unified/command' && req.method === 'POST') {
         const body = await readJson(req);
+        if(String(body.cmd||'').startsWith('master_capture_'))return sendJson(res,403,{ok:false,error:'Comando reservado a exportación.'});
         if (!unifiedBridge.isRunning()) await unifiedBridge.start();
         return sendJson(res, 200, await unifiedBridge.sendCommand(body));
       }
