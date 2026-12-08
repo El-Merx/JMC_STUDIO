@@ -5,7 +5,7 @@ export function isDrums(t: Pick<TrackState,'name'>){
  return /\b(drums?|drumkit|bateria|batería|kit de bateria)\b/i.test(t.name.normalize('NFD').replace(/[\u0300-\u036f]/g,''));
 }
 export function cameras(tracks:TrackState[], template:number){return tracks.filter(t=>t.id<8&&!t.audioOnly).slice(0,template);}
-export function sessionChannels(tracks:TrackState[], template:number){return [...cameras(tracks,template),...tracks.filter(t=>t.audioOnly&&(t.blob||t.isInstrumentTrack||t.midiClip))];}
+export function sessionChannels(tracks:TrackState[], template:number){return [...cameras(tracks,template),...tracks.filter(t=>t.audioOnly&&(t.blob||t.audioBuffer||t.isInstrumentTrack||t.midiClip||t.mix.vstiInstrument||t.mix.vstInserts?.some(v=>v.isInstrument)))];}
 export function masterGuide(tracks:TrackState[]){return tracks.find(t=>t.audioOnly&&t.referenceInfo&&t.referenceInfo.role!=='rhythm')??tracks.find(t=>t.audioOnly&&t.referenceInfo);}
 export function tempoPriority(t:TrackState){
  if(t.referenceInfo?.source==='manual'||t.referenceInfo?.midi)return 0;

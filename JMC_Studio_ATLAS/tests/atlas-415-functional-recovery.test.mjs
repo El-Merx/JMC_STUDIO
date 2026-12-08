@@ -334,3 +334,72 @@ test('ATLAS 4.1.5 P1: Structural guards — no jmc-channel-signal-fx-bar, collap
   assert.ok(cssSrc.includes('.signal-strip-name{flex:0 0 auto;min-height:19px;') && cssSrc.includes('position:sticky;bottom:0;'), 'signal-strip-name must be structurally reserved and sticky');
   assert.ok(appSrc.includes('confirmedTrackDspSigRef') && appSrc.includes('trackDspSeqRef') && appSrc.includes('configureTrackDspRack'), 'App.tsx must use ACK-confirmed sequence-guarded track DSP sync');
 });
+
+import http from 'node:http';
+import {spawnSync} from 'node:child_process';
+import {vstHostApi} from '../server/vst-host-api.mjs';
+import {nativeRenderApi} from '../server/native-render.mjs';
+
+test('4.1.7: recorded signal and real reference VSTi both reach decoded MP4 audio',{timeout:180000},async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'atlas-417-master-'));
+ const vapi=vstHostApi({catalogDir:path.join(dir,'catalog')});
+ const api=nativeRenderApi(path.join(dir,'jobs'));
+ const server=http.createServer(async(req,res)=>{
+  try{
+   const url=new URL(req.url,'http://localhost');
+   if(url.pathname.startsWith('/api/vst3/'))await vapi.handle(req,res,url);
+   else await api.handle(req,res,url);
+  }catch(e){if(!res.headersSent){res.writeHead(e.statusCode||500,{'Content-Type':'application/json'});res.end(JSON.stringify({message:e.message}));}else res.destroy(e);}
+ });
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const base='http://127.0.0.1:'+server.address().port;
+ const originalFetch=globalThis.fetch;
+ globalThis.fetch=(input,init)=>originalFetch(typeof input==='string'&&input.startsWith('/')?base+input:input,init);
+ const call=async(url,method='GET',body)=>{
+  const r=await fetch(url,{method,body,...(typeof body==='string'?{headers:{'Content-Type':'application/json'}}:{})});
+  if(!r.ok)throw Error(await r.text());return r;
+ };
+ const run=args=>{const r=spawnSync(process.env.JMC_FFMPEG||'ffmpeg',['-v','error','-y',...args],{encoding:'utf8',timeout:30000});assert.equal(r.status,0,r.stderr);};
+ let job=null;
+ try{
+  const plugin=findRefVst3('PolySynth');assert.ok(plugin);
+  const sr=48000,frames=sr*2;
+  const L=new Float32Array(frames),R=new Float32Array(frames);
+  for(let i=0;i<sr*.7;i++)L[i]=R[i]=Math.sin(i*2*Math.PI*440/sr)*.25;
+  const track={id:0,name:'Toma',muted:false,solo:false,volume:1,pan:0,outputBusId:'master',auxSends:[],dspSlots:[],vstSlots:[],left:L,right:R};
+  const midi={...track,id:8,name:'Instrumento',left:undefined,right:undefined,
+   vstiInstrument:{instanceId:'fixture-synth-417',pluginPath:plugin,pluginName:'Reference PolySynth',vendor:'JMC',isInstrument:true,enabled:true,bypassed:false,dryWet:100,parameters:{}},
+   midiClip:{id:'clip',name:'MIDI',ppq:480,notes:[{id:'n',startSec:1,durationSec:.6,pitch:72,velocity:100,channel:0}],controls:[]}};
+  // This is the actual offline mix and VST HTTP snapshot path, not injected silent fixture PCM.
+  const mix=await renderMixOfflineAsync({sampleRate:sr,totalFrames:frames,tracks:[track,midi],renderVstiTrack:(t,n,rate,s)=>renderVstiTrackViaHost(t,n,rate,s,0)});
+  const energy=(samples,a,b)=>{let sum=0;for(let i=Math.floor(a*sr);i<Math.floor(b*sr);i++)sum+=samples[i]*samples[i];return Math.sqrt(sum/Math.floor((b-a)*sr));};
+  assert.ok(energy(mix.left,.1,.5)>.03,'recorded source missing');
+  assert.ok(energy(mix.left,1.15,1.45)>.005,'VSTi missing from PCM master');
+  const master=path.join(dir,'master.wav'),source=path.join(dir,'source.mp4'),out=path.join(dir,'final.mp4'),decoded=path.join(dir,'decoded.f32');
+  writeTestWav(master,mix.left,mix.right,sr);
+  run(['-f','lavfi','-i','testsrc2=size=320x240:rate=30','-t','2','-c:v','libx264','-threads','1',source]);
+  const cfg={width:320,height:240,fps:30,count:60,videoRate:1500000,audioRate:192000,encoder:'cpu'};
+  job=(await (await call('/api/native-render','POST',JSON.stringify(cfg))).json()).id;
+  const route='/api/native-render/'+job;
+  await call(route+'/source/0?w=320&h=240&count=60&offset=0','PUT',fs.readFileSync(source));
+  await call(route+'/audio','PUT',fs.readFileSync(master));
+  await call(route+'/velocity','POST',JSON.stringify({background:'#090a0c',radius:0,logo:false,tiles:[{id:0,x:0,y:0,width:320,height:240,fit:'cover',zoom:1,mirrored:false}]}));
+  let status;
+  for(let i=0;i<240;i++){status=await (await call(route+'/velocity')).json();if(status.state!=='running')break;await new Promise(r=>setTimeout(r,250));}
+  assert.equal(status?.state,'done',JSON.stringify(status));
+  fs.writeFileSync(out,Buffer.from(await (await call(route+'/download')).arrayBuffer()));
+  run(['-i',out,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le',decoded]);
+  const b=fs.readFileSync(decoded),samples=new Float32Array(b.length/4);
+  for(let i=0;i<samples.length;i++)samples[i]=b.readFloatLE(i*4);
+  assert.ok(samples.length>=frames-1024);
+  assert.ok(energy(samples,.1,.5)>.025,'recording missing after AAC mux');
+  assert.ok(energy(samples,1.15,1.45)>.004,'VSTi missing after AAC mux');
+  assert.ok(energy(samples,.8,.95)<.008,'test windows must distinguish sources');
+ }finally{
+  if(job)await call('/api/native-render/'+job,'DELETE').catch(()=>{});
+  await api.close();await vapi.shutdown();
+  globalThis.fetch=originalFetch;
+  server.closeAllConnections();await new Promise(r=>server.close(r));
+  fs.rmSync(dir,{recursive:true,force:true});
+ }
+});

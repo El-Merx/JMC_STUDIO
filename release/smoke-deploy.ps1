@@ -137,6 +137,7 @@ try{
  # Exercise both the legacy approved baseline and the exact preceding real release.
  $baselines=@(@{Version='4.1.2';Folder='approved-412'})
  if($UseInno){$baselines+=@{Version='4.1.5';Folder='approved-415';Sha256='6826E4A4016A1A9646A133923DF344A87E41383A181B382E8771A5BA8B2575C5'}}
+ if($Version -eq '4.1.7'){$baselines+=@{Version='4.1.6';Folder='approved-416';Sha256='71A4152DEF91AC28E1309AC78170DE80726683F09F3E75B0B290C988424F2038'}}
  foreach($baseline in $baselines){
   $oldVersion=$baseline.Version
   $artifactDir=Join-Path $root ('.ci-output\'+$baseline.Folder)
@@ -145,8 +146,9 @@ try{
   $approvedHash=Get-ChildItem -LiteralPath $artifactDir -Recurse -File -Filter 'setup-hash.txt'
   $actualHash=(Get-FileHash -LiteralPath $approved.FullName -Algorithm SHA256).Hash
   if(@($approvedHash).Count -ne 1 -or (Get-Content -LiteralPath $approvedHash.FullName -Raw) -notmatch $actualHash){throw 'Approved installer hash mismatch'}
-  if($baseline.Sha256 -and $actualHash -ne $baseline.Sha256){throw 'Approved 4.1.5 does not match the pinned released installer'}
-  $oldSetup=Start-Process -FilePath $approved.FullName -ArgumentList @('--silent','--mode=complete') -Wait -PassThru
+  if($baseline.Sha256 -and $actualHash -ne $baseline.Sha256){throw "Approved $oldVersion does not match the pinned released installer"}
+  $oldArgs=if($oldVersion -eq '4.1.6'){@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/ATLASMODE=complete')}else{@('--silent','--mode=complete')}
+  $oldSetup=Start-Process -FilePath $approved.FullName -ArgumentList $oldArgs -Wait -PassThru
   if($oldSetup.ExitCode -ne 0 -or (Get-ItemProperty -LiteralPath $reg).DisplayVersion -ne $oldVersion){throw "Approved ATLAS $oldVersion failed to install"}
   $oldEngine=Get-AtlasSha256 (Join-Path $defaultTarget 'native\bin\jmc-audio-engine.exe')
   $oldProfile=Join-Path $base ('Profile\IndexedDB\project-'+$oldVersion+'-restore-verification.bin')

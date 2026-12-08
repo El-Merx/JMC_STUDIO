@@ -1,12 +1,12 @@
 {
-  "version": "4.1.6",
-  "codename": "HYBRID NATIVE CORE",
+  "version": "4.1.7",
+  "codename": "PRECISION & STABILITY",
   "releaseDate": "2026-12-08",
   "highlights": [
-    "Motor C++ ASIO / WASAPI y VST3 unificado; procesamiento paralelo de dos hilos optativo",
-    "PCM por bloques para WAV y MP4, staging secuencial y caché de clips",
-    "Freeze reversible de pistas de audio compatibles (sesión, MON OFF)",
-    "Proxies 480p a 30 FPS, gobernador de presión del callback y telemetría",
-    "Asistente Inno Setup 6 con despliegue transaccional, SHA-256 y rollback"
+    "Visibilidad MIDI en Audio, selección de fuentes WAV/MP4",
+    "Enrutamiento MIDI y captura del estado de VST3; rechazo de PCM incompleto o inesperadamente silencioso",
+    "Retiro de recursos de sesión sin cerrar ASIO",
+    "Procesos de exportación cancelables con prioridad de fondo y límites de hilos",
+    "CANVAS V, modo paralelo experimental e Inno Setup con rollback"
   ]
 }

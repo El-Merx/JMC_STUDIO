@@ -11,7 +11,7 @@ const sleep=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms));
 // Do not silently draw a stale or unavailable image. Abort with the affected track/time.
 function ready(v:HTMLVideoElement,event:string,signal:AbortSignal|undefined,action:()=>void,ok:()=>boolean){return new Promise<void>((resolve,reject)=>{const clean=()=>{clearTimeout(timer);v.removeEventListener(event,done);v.removeEventListener('error',error);signal?.removeEventListener('abort',abort);};const error=()=>{clean();reject(Error('No se pudo decodificar el fotograma.'));};const abort=()=>{clean();reject(Error('Exportación cancelada.'));};const done=()=>{if(ok()){clean();resolve();}};const timer=setTimeout(error,12000);v.addEventListener(event,done);v.addEventListener('error',error);signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted){abort();return;}try{action();done();}catch(e){clean();reject(e);}});}
 export async function exportFixedVideo(o:ExportOptions):Promise<ExportCompositeResult>{
- const {config,signal,onProgress,audioEngine}=o;const timing=o.onTiming??(()=>{});const isMp4=config.format==='mp4';const scope=o.rangeStartSec??0,tracks=sessionChannels(o.tracks,o.template).map(playbackClipTrack),fps=config.fps;
+ const {config,signal,onProgress,audioEngine}=o;const timing=o.onTiming??(()=>{});const isMp4=config.format==='mp4';const scope=o.rangeStartSec??0,audioTracks=sessionChannels(o.tracks,o.template),tracks=audioTracks.map(playbackClipTrack),fps=config.fps;
  const {width,height}=getExportDimensions(outputAspect(o.aspectRatio,config.visual),config.resolution),rates=computeExportBitrates(config.resolution,config.quality,fps);
  const AE=(globalThis as any).AudioEncoder,AD=(globalThis as any).AudioData;
  if(typeof VideoEncoder==='undefined'||!AE||!AD)throw Error('Este entorno no admite WebCodecs. Actualiza ATLAS/Electron; no se generó un video de FPS incorrectos.');
@@ -35,7 +35,7 @@ export async function exportFixedVideo(o:ExportOptions):Promise<ExportCompositeR
  const sequential=new Map<number,SequentialVp8>(), sources=new Map<number,HTMLVideoElement|VideoFrame>(), fastTracks=new Set<number>();let fallbackCount=0;
  try{ve.configure(vc);ae.configure(ac);check();
    // Capture audio without concurrent video decoding. Uses the existing master FX, mute/solo and sample clock.
-   timing('audio',0,duration);let pcm=await audioEngine.captureMasterPcm(tracks,scope,duration,signal,n=>{onProgress(Math.round(n*.25));timing('audio',n/100*duration,duration);});check();timing('encodeAudio',0,1);
+   timing('audio',0,duration);let pcm=await audioEngine.captureMasterPcm(audioTracks,scope,duration,signal,n=>{onProgress(Math.round(n*.25));timing('audio',n/100*duration,duration);});check();timing('encodeAudio',0,1);
    if(pcm.sampleRate!==audioRate){const off=new OfflineAudioContext(2,Math.round(duration*audioRate),audioRate),src=off.createBufferSource();src.buffer=pcm;src.connect(off.destination);src.start();pcm=await off.startRendering();check();}
    o.onMasterPcm?.(pcm);
    if(o.onMasterWav)o.onMasterWav(wavBlob(pcm));

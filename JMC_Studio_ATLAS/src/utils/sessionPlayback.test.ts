@@ -225,3 +225,12 @@ test('4.1.7 active MIDI synthesis must not silently return missing or incomplete
  await assert.rejects(()=>renderMixOfflineAsync({sampleRate:48000,totalFrames:1024,tracks:[track],renderVstiTrack:async()=>null}),/No se generó PCM/);
  await assert.rejects(()=>renderMixOfflineAsync({sampleRate:48000,totalFrames:1024,tracks:[track],renderVstiTrack:async()=>({left:new Float32Array(1),right:new Float32Array(1)})}),/PCM VSTi incompleto/);
 });
+
+import {sessionChannels as masterSessionChannels} from './backingTracks';
+test('4.1.7: session audio projection retains MIDI/VSTi and PCM-only guides outside video grid',()=>{
+ const raw=createInitialTracks(),base=raw[0];
+ const synth={...base,id:8,audioOnly:true,isInstrumentTrack:true,midiClip:{name:'Drums',ppq:480,notes:[],controls:[]},blob:null,videoUrl:null,audioBuffer:null};
+ const pcm={...base,id:9,audioOnly:true,blob:null,videoUrl:null,audioBuffer:new TestAudioBuffer({length:512,numberOfChannels:1,sampleRate:48000}) as unknown as AudioBuffer};
+ const tracks=masterSessionChannels([...raw,synth,pcm] as TrackState[],1);
+ assert.deepEqual(tracks.map(t=>t.id),[0,8,9]);
+});
