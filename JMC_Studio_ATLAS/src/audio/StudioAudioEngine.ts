@@ -25,7 +25,7 @@ import {
   generateImpulseResponseSamples,
 } from '../utils/audioMath';
 import { configurePanInput } from './panRouting';
-import {sessionPlaybackPlan,audibleClock} from '../utils/sessionPlayback';
+import {sessionPlaybackPlan,audibleClock,createTimelinePcmReader} from '../utils/sessionPlayback';
 import { stitchAndTrimPcmChunks, type PcmChunk } from '../utils/pcmBuffer';
 import {
   detectPulseLatencyMs,
@@ -96,7 +96,9 @@ export class StudioAudioEngine {
    * parallel WebAudio mixing to prevent dual clocks and double audio output.
    */
   public setNativeUnifiedEngineActive(active: boolean): void {
-    this.nativeUnifiedEngineActive = Boolean(active);
+    const next = Boolean(active);
+    if (this.nativeUnifiedEngineActive === next) return;
+    this.nativeUnifiedEngineActive = next;
     if (this.ctx && this.musicMonitorGate) {
       const now = this.ctx.currentTime;
       setAudioTarget(this.musicMonitorGate.gain, this.nativeUnifiedEngineActive ? 0 : 1, now);
@@ -1086,69 +1088,6 @@ export class StudioAudioEngine {
    * Build O(blockSize) blockwise track source reader respecting ClipRegions (trim/split/move/fades/clipGain)
    * or sessionPlaybackPlan offsets without allocating totalFrames per track.
    */
-  private buildBlockwiseTrackReader(
-    track: import('../types/studio').TrackState,
-    buffer: AudioBuffer | null,
-    delayBeforePlaySec: number,
-    mediaTimeSec: number,
-    rangeStart: number,
-    sr: number
-  ): ((startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void) | undefined {
-    if (!buffer) return undefined;
-    const srcL = buffer.getChannelData(0);
-    const srcR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : srcL;
-    const srcLen = srcL.length;
-    const regions = track.clipRegions;
-
-    if (regions && regions.length > 0) {
-      return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
-        outL.fill(0, 0, count);
-        outR.fill(0, 0, count);
-        const blkStartSec = rangeStart + startFrame / sr;
-        const blkEndSec = rangeStart + (startFrame + count) / sr;
-        for (const reg of regions) {
-          const regTlStart = reg.timelineStart ?? reg.start;
-          const regDur = Math.max(0, reg.end - reg.start);
-          const regEnd = regTlStart + regDur;
-          if (regDur <= 0 || regEnd <= blkStartSec || regTlStart >= blkEndSec) continue;
-          const gainLin = Math.pow(10, (reg.gainDb || 0) / 20);
-          for (let i = 0; i < count; i++) {
-            const tSec = rangeStart + (startFrame + i) / sr;
-            if (tSec < regTlStart || tSec >= regEnd) continue;
-            const localSec = tSec - regTlStart;
-            const srcIdx = Math.round((reg.start + localSec) * sr);
-            if (srcIdx < 0 || srcIdx >= srcLen) continue;
-            let env = gainLin;
-            if (reg.fadeIn > 0 && localSec < reg.fadeIn) {
-              env *= localSec / reg.fadeIn;
-            }
-            const rem = regDur - localSec;
-            if (reg.fadeOut > 0 && rem < reg.fadeOut) {
-              env *= Math.max(0, rem / reg.fadeOut);
-            }
-            outL[i] += srcL[srcIdx] * env;
-            outR[i] += srcR[srcIdx] * env;
-          }
-        }
-      };
-    }
-
-    const dstOffset = Math.max(0, Math.round(delayBeforePlaySec * sr));
-    const srcOffset = Math.max(0, Math.round(mediaTimeSec * sr));
-    return (startFrame: number, count: number, outL: Float32Array, outR: Float32Array) => {
-      for (let i = 0; i < count; i++) {
-        const tlFrame = startFrame + i;
-        if (tlFrame < dstOffset) {
-          outL[i] = 0;
-          outR[i] = 0;
-        } else {
-          const idx = srcOffset + (tlFrame - dstOffset);
-          outL[i] = idx >= 0 && idx < srcLen ? srcL[idx] : 0;
-          outR[i] = idx >= 0 && idx < srcLen ? srcR[idx] : 0;
-        }
-      }
-    };
-  }
 
   /**
    * Unified offline/live mix renderer executing SIGNAL DSP (20 FX), SIGNAL HOST (real out-of-process VST3 FX + VSTi MIDI),
@@ -1193,24 +1132,19 @@ export class StudioAudioEngine {
     const planned = sessionPlaybackPlan(prepared, rangeStart);
     const offlineSources: OfflineTrackSource[] = [];
 
-    for (const { track, buffer, plan } of planned) {
+    for (const { track, buffer } of planned) {
       const hasVstiMidi = Boolean(
         track.midiClip?.notes?.length &&
           ((track.mix.vstiInstrument?.enabled && !track.mix.vstiInstrument.bypassed) ||
             track.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed))
       );
-      const hasAudio = Boolean(buffer && (plan?.shouldPlay || (track.clipRegions?.length ?? 0) > 0));
+      // sessionPlaybackPlan has already materialized clip moves, fades and gain.
+      // Do not read those regions a second time or use the video timebase for PCM.
+      const hasAudio = Boolean(buffer);
       if (!hasAudio && !hasVstiMidi) continue;
 
-      const reader = hasAudio
-        ? this.buildBlockwiseTrackReader(
-            track,
-            buffer,
-            plan?.delayBeforePlaySec ?? 0,
-            plan?.mediaTimeSec ?? 0,
-            rangeStart,
-            sr
-          )
+      const reader = buffer
+        ? createTimelinePcmReader(buffer, rangeStart, track.startSec ?? 0, track.mix.syncOffsetMs ?? 0, sr)
         : undefined;
 
       const hasLegacyNativeFx =

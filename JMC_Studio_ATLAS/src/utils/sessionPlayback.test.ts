@@ -107,3 +107,59 @@ test('rehearsal count-in is optional and keeps variable grid timing', () => {
   assert.equal(twoBars.length, 7);
   assert.deepEqual(twoBars.map(tick => Number(tick.beforeStartSec.toFixed(2))), [3.9, 3.4, 2.9, 2.4, 1.8, 1.2, 0.6]);
 });
+
+import { createTimelinePcmReader } from './sessionPlayback';
+import { renderMixOfflineAsync } from '../audio/offlineMixRenderer';
+
+test('4.1.6: edited PCM export applies clip movement, gain, track start and sync offset exactly once', () => withAudio(b => {
+  const track = { ...createInitialTracks()[0], audioBuffer:b, videoUrl:'blob:a', durationSec:1,
+    startSec:0.2, mix:{...createInitialTracks()[0].mix,syncOffsetMs:50},
+    clipRegions:[{start:0.25,end:0.5,timelineStart:0.6,gainDb:-6,fadeIn:0,fadeOut:0}] };
+  const plan = sessionPlaybackPlan([track],0)[0];
+  const reader = createTimelinePcmReader(plan.buffer!,0,track.startSec,50,48000);
+  const l = new Float32Array(48000), r = new Float32Array(48000);
+  reader(0,l.length,l,r);
+  assert.equal(l[24000],0);
+  assert.ok(Math.abs(l[45600] - .5 * Math.pow(10,-6/20)) < 1e-6);
+  assert.ok(Math.abs(r[45600] + .5 * Math.pow(10,-6/20)) < 1e-6);
+  assert.equal(b.getChannelData(0)[24000],.5);
+}));
+
+test('4.1.6: 44.1 kHz recorded PCM retains duration and pitch at 48 kHz output', () => {
+  const b = new TestAudioBuffer({length:44100,numberOfChannels:2,sampleRate:44100}) as unknown as AudioBuffer;
+  for(let i=0;i<b.length;i++) {
+    b.getChannelData(0)[i]=Math.sin(2*Math.PI*440*i/44100)*.5;
+    b.getChannelData(1)[i]=b.getChannelData(0)[i];
+  }
+  const read=createTimelinePcmReader(b,0,0,0,48000);
+  const l=new Float32Array(48100),r=new Float32Array(l.length);
+  read(0,l.length,l,r);
+  let err=0;
+  for(let i=100;i<47900;i++) err=Math.max(err,Math.abs(l[i]-.5*Math.sin(2*Math.PI*440*i/48000)));
+  assert.ok(err<.001,'Resampler error '+err);
+  assert.equal(l[48000],0);
+  assert.equal(l[48099],0);
+  const x=new Float32Array(512),y=new Float32Array(512);
+  read(20000,512,x,y);
+  assert.deepEqual(x,l.subarray(20000,20512));
+});
+
+test('4.1.6: output streaming waits for sink backpressure and does not retain a full master PCM', async () => {
+  let expected=0, pending=false;
+  const result=await renderMixOfflineAsync({
+    sampleRate:48000,totalFrames:4096,blockSize:256,skipOutputBuffer:true,
+    tracks:[{id:1,name:'voice',muted:false,solo:false,volume:1,pan:0,outputBusId:'master',
+      auxSends:[],dspSlots:[],vstSlots:[],left:new Float32Array(4096).fill(.25),right:new Float32Array(4096).fill(.125)}],
+    onOutputBlock:async(l,r,off)=>{
+      assert.equal(pending,false); pending=true;
+      assert.equal(off,expected);
+      const before=l[0];
+      await new Promise(resolve=>setTimeout(resolve,1));
+      assert.equal(l[0],before); assert.ok(Math.abs(l[0])>.1);
+      expected+=l.length; pending=false;
+    }
+  });
+  assert.equal(expected,4096);
+  assert.equal(result.left.length,0);
+  assert.equal(result.right.length,0);
+});

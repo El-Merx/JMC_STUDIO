@@ -15,7 +15,7 @@ permissions:
 jobs:
   canvas-t04:
     # Run Linux PDC/capture regressions and 3x T-04 with original thresholds on 4.1.5 recovery & packaging.
-    if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.5-functional-recovery' || ((github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
+    if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.5-functional-recovery' || ((github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[canvas-package]')))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -224,7 +224,7 @@ jobs:
         id: package
         shell: pwsh
         env:
-          PACKAGE_ENABLED: ${{ ((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.5-functional-recovery') || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]'))))) }}
+          PACKAGE_ENABLED: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.6-hybrid-native-core' && (((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.5-functional-recovery') || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]'))))) ) }}
         run: '"enabled=$env:PACKAGE_ENABLED" >> $env:GITHUB_OUTPUT'
       - name: Assemble and verify precompiled payload (ATLAS 4.1.5)
         if: steps.package.outputs.enabled == 'true'

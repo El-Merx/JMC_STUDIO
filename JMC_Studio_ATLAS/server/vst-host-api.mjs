@@ -848,8 +848,24 @@ export function vstHostApi(opts = {}) {
               compensate,
             };
             let result = await renderThroughPlugin(renderOptions);
-            if (!result.ok && snapshot && !res.destroyed) {
-              result = await renderThroughPlugin({ ...renderOptions, realtime: true });
+            let usedRealtime = false;
+            const unexpectedSilence = result.ok && Number(result.peak) <= 1e-8 &&
+              (Number(result.inputPeak) > 1e-4 || (inst.instrument && midiNotes?.length > 0));
+            if ((!result.ok || unexpectedSilence || Number(result.nonFiniteSamples) > 0) && snapshot && !res.destroyed) {
+              // Some commercial plugins return success but no audio in kOffline.
+              // Reinitialize from exactly the same captured state in kRealtime.
+              // Do not substitute dry PCM or a different preset for a failed effect.
+              const seconds = Number(result.inputFrames) > 0 && Number(result.sampleRate) > 0
+                ? Number(result.inputFrames) / Number(result.sampleRate)
+                : inputWav ? (await fs.promises.stat(inputWav)).size / (Math.max(1,sampleRate)*4)
+                : Math.max(0, durationSec);
+              const timeoutMs = Math.min(3_720_000, Math.max(120_000, Math.ceil(seconds*1000)+60_000));
+              const retry = await renderThroughPlugin({ ...renderOptions, realtime: true, timeoutMs });
+              result = retry;
+              usedRealtime = true;
+            }
+            if (result.ok && Number(result.nonFiniteSamples) > 0) {
+              return sendJson(res, 502, {ok:false,message:`El VST3 ${inst.name} produjo PCM no finito.`});
             }
             if (!result.ok) {
               return sendJson(res, 502, result);
@@ -867,6 +883,8 @@ export function vstHostApi(opts = {}) {
               'X-JMC-VST3-Latency': String(result.latencySamples ?? 0),
               'X-JMC-VST3-Compensated': compensate ? '1' : '0',
               'X-JMC-VST3-Peak': String(result.peak ?? 0),
+              'X-JMC-VST3-Input-Peak': String(result.inputPeak ?? 0),
+              'X-JMC-VST3-Render-Mode': usedRealtime ? 'realtime' : 'offline',
               'X-JMC-VST3-NonFinite': String(result.nonFiniteSamples ?? 0),
               'Cache-Control': 'no-store',
             });

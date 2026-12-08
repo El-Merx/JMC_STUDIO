@@ -298,9 +298,12 @@ static int cmdRender() {
 
     // stereo working buffers
     std::vector<float> inL(totalIn, 0.0f), inR(totalIn, 0.0f), outL(totalIn, 0.0f), outR(totalIn, 0.0f);
+    double inputPeak = 0.0;
     for (size_t i = 0; i < in.frames; ++i) {
         inL[i] = in.planar[0][i];
         inR[i] = in.channels > 1 ? in.planar[1][i] : in.planar[0][i];
+        if (std::isfinite(inL[i])) inputPeak = std::max(inputPeak, static_cast<double>(std::fabs(inL[i])));
+        if (std::isfinite(inR[i])) inputPeak = std::max(inputPeak, static_cast<double>(std::fabs(inR[i])));
     }
 
     const int block = static_cast<int>(argNum("block", 512));
@@ -363,6 +366,7 @@ static int cmdRender() {
     o.set("latencySamples", JsonValue::makeInt(static_cast<int64_t>(latency)));
     o.set("compensated", JsonValue::makeBool(compensate));
     o.set("inputFrames", JsonValue::makeInt(static_cast<int64_t>(in.frames)));
+    o.set("inputPeak", JsonValue::makeNumber(inputPeak));
     o.set("outputFrames", JsonValue::makeInt(static_cast<int64_t>(outFrames)));
     o.set("sampleRate", JsonValue::makeInt(in.sampleRate));
     o.set("peak", JsonValue::makeNumber(peak));

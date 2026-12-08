@@ -485,19 +485,9 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       Boolean(t.vstiInstrument || t.vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed))
   );
 
-  // Fast path: if no VST3/VSTi is active and no async output sink, run synchronous O(blockSize) engine directly
-  if (!hasTrackVst && !hasBusVst && !hasMasterVst && !hasVsti) {
-    return renderMixOffline({
-      ...opts,
-      buses,
-      masterDsp,
-      masterVst: [],
-      onOutputBlock: opts.onOutputBlock
-        ? (l, r, off) => {
-            void opts.onOutputBlock!(l, r, off);
-          }
-        : undefined,
-    });
+  // Only use the synchronous fast path if no asynchronous sink needs backpressure.
+  if (!hasTrackVst && !hasBusVst && !hasMasterVst && !hasVsti && !opts.onOutputBlock) {
+    return renderMixOffline({ ...opts, buses, masterDsp, masterVst: [], onOutputBlock: undefined });
   }
 
   if ((hasTrackVst || hasBusVst || hasMasterVst) && !opts.processVstChain) {
@@ -648,8 +638,9 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
   // Allocate per-node planar accumulators when buses or master have VST3, else use standard blockwise pass
   if (!hasBusVst && !hasMasterVst) {
     // Evaluate tracks -> buses -> master with exact PDC including track VST latencies
-    const outL = new Float32Array(totalFrames);
-    const outR = new Float32Array(totalFrames);
+    const allocateOut = !(opts.skipOutputBuffer && opts.onOutputBlock);
+    const outL = new Float32Array(allocateOut ? totalFrames : 0);
+    const outR = new Float32Array(allocateOut ? totalFrames : 0);
     const meters = new SignalMeterSuite(fs);
     const blockSize = Math.max(64, Math.min(4096, opts.blockSize ?? 512));
 
@@ -791,8 +782,10 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
           const outOffset = pos + validStart - skip;
           const sliceL = mL.subarray(validStart, validEnd);
           const sliceR = mR.subarray(validStart, validEnd);
-          outL.set(sliceL, outOffset);
-          outR.set(sliceR, outOffset);
+          if (allocateOut) {
+            outL.set(sliceL, outOffset);
+            outR.set(sliceR, outOffset);
+          }
           if (opts.onOutputBlock) await opts.onOutputBlock(sliceL, sliceR, outOffset);
           meters.analyzeBlock(sliceL, sliceR);
         }

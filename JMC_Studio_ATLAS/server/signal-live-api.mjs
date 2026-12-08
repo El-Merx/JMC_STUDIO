@@ -73,7 +73,7 @@ export function signalLiveApi({ allowedVstRoots = defaultScanRoots, resolveVstIn
 
       if (p === '/api/live/monitor/params' && req.method === 'POST') {
         const body = await readJson(req, 16 * 1024 * 1024);
-        return sendJson(res, 200, engine.updateMonitorParams(body.trackId, body));
+        return sendJson(res, 200, await engine.updateMonitorParams(body.trackId, body));
       }
 
       if (p === '/api/live/monitor/stop' && req.method === 'POST') {

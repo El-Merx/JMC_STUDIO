@@ -429,7 +429,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       await unifiedBridge.configureTrack({
         trackId: numericTid,
         kind: 'audio',
-        monitorEnabled: String(monitorMode || 'on') !== 'off' && !Boolean(muted),
+        monitorEnabled: (monitorMode === 'on' || (monitorMode === 'auto' && Boolean(armed))) && !Boolean(muted),
         recArmed: Boolean(armed),
         muted: Boolean(muted),
         solo: Boolean(solo),
@@ -446,7 +446,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         const effState = typeof spec.stateBase64 === 'string' && spec.stateBase64.trim()
           ? spec.stateBase64
           : (typeof canonical?.stateBase64 === 'string' && canonical.stateBase64.trim() ? canonical.stateBase64 : null);
-        const loadRes = await unifiedBridge.loadPlugin({
+        // The UI may already own this exact native instance. Do not load a
+        // second copy or reset its preset just because monitoring was configured.
+        const reuse = Boolean(canonical?.unifiedEngine &&
+          canonical.ownerPid === unifiedBridge.getPid() &&
+          parseNumTrackId(canonical.trackId) === numericTid &&
+          canonical.slotIndex === slot && canonical.pluginPath === spec.pluginPath &&
+          canonical.classIndex === (Number(spec.classIndex) || 0));
+        const loadRes = reuse ? {ok:true} : await unifiedBridge.loadPlugin({
           trackId: numericTid,
           isInstrument: false,
           slot,
@@ -456,10 +463,11 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         if (!loadRes?.ok) {
           throw new Error(loadRes?.error || `No se pudo cargar insert VST3 en el motor unificado: ${path.basename(spec.pluginPath)}`);
         }
-        if (effState) {
-          await unifiedBridge.applyPluginState({ trackId: numericTid, isInstrument: false, slot, stateBase64: effState }).catch(() => {});
+        if (!reuse && effState) {
+          const ack = await unifiedBridge.applyPluginState({ trackId: numericTid, isInstrument: false, slot, stateBase64: effState });
+          if (!ack?.ok) throw new Error(ack?.error || 'No se pudo restaurar el estado del insert VST3.');
         }
-        for (const [pk, pv] of Object.entries(effParams)) {
+        for (const [pk, pv] of Object.entries(reuse ? {} : effParams)) {
           const pid = Number(pk);
           const val = Number(pv);
           if (Number.isFinite(pid) && Number.isFinite(val)) {
@@ -471,6 +479,13 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           slot,
           bypassed: Boolean(spec.bypassed),
         }).catch(() => {});
+        // Keep the export/GUI registry bound to the actual graph position.
+        if (canonical) {
+          canonical.trackId = numericTid;
+          canonical.slotIndex = slot;
+          canonical.unifiedEngine = true;
+          canonical.ownerPid = unifiedBridge.getPid();
+        }
         unifiedChain.push({
           instanceId: spec.instanceId ? String(spec.instanceId) : null,
           pluginPath: spec.pluginPath,
@@ -655,7 +670,47 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     };
   }
 
-  function updateMonitorParams(trackId, { instanceId, params, stateBase64, bypassed, dryWet, monitorMode, armed, gain, pan, muted, solo } = {}) {
+  function updateMonitorParams(trackId, changes = {}) {
+    const { instanceId, params, stateBase64, bypassed, dryWet, monitorMode, armed, gain, pan, muted, solo } = changes;
+    const s = monitorSessions.get(String(trackId));
+    if (!s) throw new Error(`No hay sesión de monitoreo activa en pista ${trackId}.`);
+    if (!s.unifiedEngine) return updateMonitorParamsLocal(trackId, changes);
+    return (async () => {
+      const bridge = getUnifiedBridge();
+      if (!bridge || s.ownerPid !== bridge.getPid()) throw new Error('La sesión VST3 pertenece a otro motor.');
+      const tid = parseNumTrackId(trackId);
+      const target = instanceId ? s.insertChain.find(it => it.instanceId === String(instanceId)) : s.insertChain[0];
+      if (instanceId && !target) throw new Error('Insert VST3 no encontrado en la pista.');
+      const requireAck = (ack) => { if (!ack?.ok) throw new Error(ack?.error || 'Cambio VST3 no confirmado.'); };
+      if (target) {
+        for (const [k,v] of Object.entries(params || {})) {
+          if (Number.isFinite(Number(k)) && Number.isFinite(Number(v)) && Number(target.params?.[k]) !== Number(v))
+            requireAck(await bridge.setParam({trackId:tid,isInstrument:false,slot:target.slot,paramId:Number(k),value:Number(v)}));
+        }
+        if (typeof bypassed === 'boolean' && bypassed !== target.bypassed)
+          requireAck(await bridge.setInsertBypass({trackId:tid,slot:target.slot,bypassed}));
+        if (typeof stateBase64 === 'string' && stateBase64.trim() && stateBase64 !== target.stateBase64) {
+          requireAck(await bridge.applyPluginState({trackId:tid,isInstrument:false,slot:target.slot,stateBase64}));
+          target.stateBase64 = stateBase64;
+        }
+      }
+      const mode = typeof monitorMode === 'string' ? monitorMode : s.monitorMode;
+      const nextArmed = typeof armed === 'boolean' ? armed : s.armed;
+      const nextMuted = typeof muted === 'boolean' ? muted : s.muted;
+      const patch = {trackId:tid};
+      if (mode !== s.monitorMode || nextArmed !== s.armed || nextMuted !== s.muted)
+        patch.monitorEnabled = !nextMuted && (mode === 'on' || (mode === 'auto' && nextArmed));
+      if (nextArmed !== s.armed) patch.recArmed = nextArmed;
+      if (nextMuted !== s.muted) patch.muted = nextMuted;
+      if (typeof solo === 'boolean' && solo !== s.solo) patch.solo = solo;
+      if (Number.isFinite(Number(gain)) && Number(gain) !== s.gain) patch.gain = Math.max(0,Math.min(4,Number(gain)));
+      if (Number.isFinite(Number(pan)) && Number(pan) !== s.pan) patch.pan = Math.max(-1,Math.min(1,Number(pan)));
+      if (Object.keys(patch).length > 1) requireAck(await bridge.configureTrack(patch));
+      return updateMonitorParamsLocal(trackId, changes);
+    })();
+  }
+
+  function updateMonitorParamsLocal(trackId, { instanceId, params, stateBase64, bypassed, dryWet, monitorMode, armed, gain, pan, muted, solo } = {}) {
     const s = monitorSessions.get(String(trackId));
     if (!s) throw new Error(`No hay sesión de monitoreo activa en pista ${trackId}.`);
     const targetInsert = instanceId
@@ -852,6 +907,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
     if (s.unifiedEngine && unifiedBridge && numericTid >= 0 && Array.isArray(s.insertChain)) {
       for (const ins of s.insertChain) {
         const slot = Number.isInteger(ins.slot) ? ins.slot : 0;
+        const canonical = ins.instanceId && typeof resolveVstInstance === 'function' ? resolveVstInstance(ins.instanceId) : null;
+        if (canonical?.unifiedEngine && canonical.ownerPid === unifiedBridge.getPid() &&
+            canonical.slotIndex === slot && parseNumTrackId(canonical.trackId) === numericTid) {
+          const saved = await unifiedBridge.capturePluginState({trackId:numericTid,isInstrument:false,slot}).catch(()=>null);
+          if (saved?.ok && saved.stateBase64) canonical.stateBase64 = saved.stateBase64;
+          canonical.unifiedEngine = false;
+          canonical.ownerPid = null;
+        }
         await unifiedBridge.unloadPlugin({ trackId: numericTid, isInstrument: false, slot }).catch(() => {});
       }
     } else if (Array.isArray(s.insertChain) && s.insertChain.length > 0) {

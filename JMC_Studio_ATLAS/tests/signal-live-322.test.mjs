@@ -224,3 +224,41 @@ test('LIVE-05: Storage Manager rejects unsafe paths, migrates with SHA-256 verif
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('4.1.6: native VST chain stays loaded when MON changes and registry retains actual slot ownership', async () => {
+  const calls=[];
+  const ack=async (method, payload)=>{calls.push([method,payload]);return {ok:true}};
+  const bridge={
+    getPid:()=>123, isRunning:()=>true,
+    configureTrack:p=>ack('track',p),
+    loadPlugin:p=>ack('load',p),
+    unloadPlugin:p=>ack('unload',p),
+    setParam:p=>ack('param',p),
+    setInsertBypass:p=>ack('bypass',p),
+    applyPluginState:p=>ack('restore',p),
+    capturePluginState:async p=>{calls.push(['capture',p]);return {ok:true,stateBase64:'dGVzdA=='}}
+  };
+  const canonical={instanceId:'instance-1',trackId:3,slotIndex:0,unifiedEngine:true,ownerPid:123,pluginPath:'voice.vst3',classIndex:0,params:{0:.4}};
+  const engine=createSignalLiveEngine({
+    resolveVstInstance:id=>id===canonical.instanceId?canonical:null,
+    deviceManager:{getDeviceSession:()=>({owner:'unified',driverOpened:true}),getUnifiedBridge:()=>bridge}
+  });
+  engine.setUnifiedEngineActive(true);
+  try {
+    const result=await engine.startMonitorSession({trackId:3,monitorMode:'auto',armed:false,
+      inserts:[{instanceId:'instance-1',pluginPath:'voice.vst3',classIndex:0,params:{0:.4}}]});
+    assert.equal(result.ok,true);
+    assert.equal(calls.filter(([type])=>type==='load').length,0,'reuse already loaded VST instance');
+    assert.equal(calls.find(([type])=>type==='track')[1].monitorEnabled,false,'unarmed AUTO must not monitor');
+    calls.length=0;
+    assert.equal((await engine.updateMonitorParams(3,{instanceId:'instance-1',monitorMode:'on',armed:false,params:{0:.4}})).ok,true);
+    assert.equal((await engine.updateMonitorParams(3,{instanceId:'instance-1',monitorMode:'off',armed:false,params:{0:.4}})).ok,true);
+    assert.deepEqual(calls.map(([type,p])=>[type,p.monitorEnabled]),[['track',true],['track',false]]);
+    assert.equal(canonical.unifiedEngine,true);
+    assert.equal((await engine.stopMonitorSession(3)).ok,true);
+    assert.equal(canonical.unifiedEngine,false);
+    assert.equal(canonical.stateBase64,'dGVzdA==');
+  } finally {
+    await engine.stopMonitorSession(3);
+  }
+});

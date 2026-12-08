@@ -84,7 +84,10 @@ class MidiLiveService {
   private listeners = new Set<(s: LiveServiceSnapshot) => void>();
   private started = false;
   private preferredSinkId = '';
-  private activeMonitorKeys = new Map<number, string>(); // trackId -> signature
+  private activeMonitorKeys = new Map<number, string>(); // confirmed topology
+  private activeMonitorControls = new Map<number, string>(); // confirmed control values
+  private pendingMonitorTracks = new Map<number, { track: TrackState; armed: boolean }>();
+  private monitorSyncInFlight = new Map<number, Promise<boolean>>();
 
   private nativeDuplexMuted = false;
   private audioSessionKey = '';
@@ -130,6 +133,7 @@ class MidiLiveService {
     if (key !== this.audioSessionKey) {
       this.audioSessionKey = key;
       this.activeMonitorKeys.clear(); // a new owner/session must rehydrate effect chains
+      this.activeMonitorControls.clear();
     }
     this.nativeFormat = nativeFormat;
     this.setNativeDuplexMuted(nativeOutput);
@@ -140,8 +144,10 @@ class MidiLiveService {
     const changed = this.nativeDuplexMuted !== next;
     this.nativeDuplexMuted = next;
     this.state.nativeDuplexActive = next;
-    this.workletNode?.port.postMessage({ type: 'mute', muted: this.nativeDuplexMuted });
-    if (changed) this.emit();
+    if (changed) {
+      this.workletNode?.port.postMessage({ type: 'mute', muted: this.nativeDuplexMuted });
+      this.emit();
+    }
   }
 
   public async setSelectedTrack(trackId: number | null): Promise<void> {
@@ -588,7 +594,10 @@ class MidiLiveService {
    * U05: Cleanly delete a track's MIDI route and release its persistent VSTi worker.
    */
   public async deleteTrackRoute(trackId: number): Promise<void> {
+    this.pendingMonitorTracks.delete(trackId);
+    await this.monitorSyncInFlight.get(trackId)?.catch(() => {});
     this.activeMonitorKeys.delete(trackId);
+    this.activeMonitorControls.delete(trackId);
     await fetch('/api/live/midi/route/delete', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
@@ -621,7 +630,31 @@ class MidiLiveService {
    * S10/U03/BUG-012: Synchronize an audio/vocal track's FULL ordered persistent VST3 FX insert chain
    * so physical ASIO (JMCI) or WebAudio mic input routes through ALL enabled inserts -> Master -> headphones.
    */
-  public async syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
+  // One in-flight chain reconciliation per track; collapse UI bursts to latest state.
+  public syncAudioMonitorTrack(track: TrackState, isArmed: boolean): Promise<boolean> {
+    const id = track.id;
+    this.pendingMonitorTracks.set(id, { track, armed: isArmed });
+    const current = this.monitorSyncInFlight.get(id);
+    if (current) return current;
+    const run = Promise.resolve().then(async () => {
+      let ok = true;
+      try {
+        for (;;) {
+          const next = this.pendingMonitorTracks.get(id);
+          if (!next) return ok;
+          this.pendingMonitorTracks.delete(id);
+          ok = await this.syncAudioMonitorTrackNow(next.track, next.armed);
+        }
+      } finally {
+        this.monitorSyncInFlight.delete(id);
+      }
+    });
+    this.monitorSyncInFlight.set(id, run);
+    return run;
+  }
+
+  private async syncAudioMonitorTrackNow(track: TrackState, isArmed: boolean): Promise<boolean> {
+    const sessionKey = this.audioSessionKey;
     const monMode = track.mix.monitorMode ?? (track.mix.inputMonitorEnabled ? 'on' : 'off');
     const activeInserts = (track.mix.vstInserts ?? []).filter(
       (v) => !v.isInstrument && v.enabled && v.pluginPath
@@ -629,18 +662,23 @@ class MidiLiveService {
     const hasAudibleFx = activeInserts.some((v) => !v.bypassed);
     const shouldMonitorViaHost =
       !track.isInstrumentTrack &&
-      hasAudibleFx &&
-      (monMode === 'on' || (monMode === 'auto' && isArmed));
+      activeInserts.length > 0 &&
+      (Boolean(this.nativeFormat) || (hasAudibleFx &&
+      (monMode === 'on' || (monMode === 'auto' && isArmed))));
 
     const prevSig = this.activeMonitorKeys.get(track.id);
     if (!shouldMonitorViaHost) {
       if (prevSig) {
-        this.activeMonitorKeys.delete(track.id);
-        await fetch('/api/live/monitor/stop', {
+        const response = await fetch('/api/live/monitor/stop', {
           method: 'POST',
           headers: { ...H, 'Content-Type': 'application/json' },
           body: JSON.stringify({ trackId: track.id }),
-        }).catch(() => {});
+        }).catch(() => null);
+        if (!response?.ok || !(await response.json().catch(() => null))?.ok) return false;
+        if (sessionKey === this.audioSessionKey) {
+          this.activeMonitorKeys.delete(track.id);
+          this.activeMonitorControls.delete(track.id);
+        }
       }
       return true;
     }
@@ -659,7 +697,12 @@ class MidiLiveService {
     const sig =
       insertsPayload.map((it) => `${it.instanceId || ''}:${it.pluginPath}#${it.classIndex}`).join('|') +
       `@${effSr}/${effBlock}`;
+    const mixControls = {monitorMode:monMode, armed:isArmed, gain:faderToGain(track.mix.volume),
+      pan:effPan, muted:track.mix.muted, solo:track.mix.solo};
+    const controlSig = JSON.stringify([mixControls, insertsPayload.map(it =>
+      [it.instanceId, it.bypassed, it.dryWet, Object.entries(it.params).sort(([a],[b])=>a.localeCompare(b))])]);
     try {
+      if (prevSig === sig && this.activeMonitorControls.get(track.id) === controlSig) return true;
       if (prevSig !== sig) {
         const first = insertsPayload[0];
         const r = await fetch('/api/live/monitor/start', {
@@ -683,17 +726,17 @@ class MidiLiveService {
             solo: track.mix.solo,
           }),
         });
-        if (!r.ok) {
-          const d = await r.json().catch(() => null);
+        const d = await r.json().catch(() => null);
+        if (!r.ok || !d?.ok) {
           this.state.lastError = d?.message || `Error iniciando monitor VST3 en ${track.name} (${r.status})`;
           this.emit();
           return false;
         }
-        this.activeMonitorKeys.set(track.id, sig);
+        if (sessionKey === this.audioSessionKey) this.activeMonitorKeys.set(track.id, sig);
       } else {
         // Update mix + per-insert params/bypass/dryWet live without restarting the stream chain
         for (const it of insertsPayload) {
-          await fetch('/api/live/monitor/params', {
+          const r = await fetch('/api/live/monitor/params', {
             method: 'POST',
             headers: { ...H, 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -710,10 +753,15 @@ class MidiLiveService {
               solo: track.mix.solo,
             }),
           });
+          const ack = await r.json().catch(() => null);
+          if (!r.ok || !ack?.ok) throw new Error(ack?.message || `Error actualizando VST3 en ${track.name}`);
         }
       }
+      if (sessionKey === this.audioSessionKey) this.activeMonitorControls.set(track.id, controlSig);
       return true;
     } catch (e) {
+      // A rejected chain must rehydrate instead of caching a successful-looking state.
+      if (sessionKey === this.audioSessionKey) this.activeMonitorControls.delete(track.id);
       this.state.lastError = e instanceof Error ? e.message : `Error sincronizando monitor vocal en ${track.name}`;
       this.emit();
       return false;
