@@ -130,7 +130,7 @@ public static class AtlasGuiProbe {
 
 $root=Split-Path -Parent $PSScriptRoot
 . (Join-Path $root 'Snapshot.ps1')
-$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_4.1.7_Setup.exe'
+$setup=Join-Path $root '.ci-output\JMC_Studio_ATLAS_4.1.8_Setup.exe'
 $evidence=Join-Path $root 'ci-evidence'
 $reg='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JMCStudioAtlas'
 $base=Join-Path $env:LOCALAPPDATA 'JMCStudioAtlas'
@@ -211,7 +211,7 @@ Remove-AtlasInstall
 if(Test-Path -LiteralPath $target){throw 'Interactive target unexpectedly exists'}
 Run-InnoInteractive 'inno-clean' $target
 $marker=Get-Content -LiteralPath (Join-Path $target '.atlas-installed.json') -Raw|ConvertFrom-Json
-if($marker.version -ne '4.1.7' -or $marker.installerVersion -ne '4.1.7'){throw 'Wrong interactive version'}
+if($marker.version -ne '4.1.8' -or $marker.installerVersion -ne '4.1.8'){throw 'Wrong interactive version'}
 if((Get-ItemProperty -LiteralPath $reg).InstallLocation -ine $target){throw 'Inno custom path not preserved'}
 if(!(Test-Path (Join-Path $target 'runtime\electron\electron.exe'))){throw 'Installed Electron missing'}
 New-Item -ItemType Directory -Force -Path (Join-Path $base 'Profile')|Out-Null

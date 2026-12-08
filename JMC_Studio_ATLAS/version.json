@@ -1,12 +1,12 @@
 {
-  "version": "4.1.7",
-  "codename": "PRECISION & STABILITY",
+  "version": "4.1.8",
+  "codename": "NATIVE MASTER",
   "releaseDate": "2026-12-08",
   "highlights": [
-    "Visibilidad MIDI en Audio, selección de fuentes WAV/MP4",
-    "Enrutamiento MIDI y captura del estado de VST3; rechazo de PCM incompleto o inesperadamente silencioso",
-    "Retiro de recursos de sesión sin cerrar ASIO",
-    "Procesos de exportación cancelables con prioridad de fondo y límites de hilos",
-    "CANVAS V, modo paralelo experimental e Inno Setup con rollback"
+    "Captura digital del máster nativo para sesiones MIDI/VSTi con el dispositivo activo",
+    "Un WAV maestro compartido por WAV y MP4; verificación de longitud y señal de instrumento",
+    "Escritor asíncrono y cancelación con finalización de recursos; exclusión de click y entradas físicas",
+    "Preparación del primer fotograma antes del transporte; contexto musical en host alternativo",
+    "Preserva CANVAS V, modo paralelo y gestión ASIO de 4.1.7"
   ]
 }

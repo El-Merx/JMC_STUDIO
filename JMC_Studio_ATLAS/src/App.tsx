@@ -3389,6 +3389,8 @@ export default function App() {
       // Same master/track snapshot as the monitor; no separate MIDI gain or normalization.
       await studioAudioEngine.ensureContextAsync();
       studioAudioEngine.updateMasterSettings(await snapshotMasterRack(master));
+      const exportSig=String(metronomeRef.current.timeSignature||'4/4').split('/').map(Number);
+      studioAudioEngine.setExportTransportContext({tempo:metronomeRef.current.bpm||120,sigNum:exportSig[0]||4,sigDen:exportSig[1]||4});
       snapshot.forEach((track, idx) => {
         studioAudioEngine.updateTrackMix(
           track.id,
@@ -3472,6 +3474,7 @@ export default function App() {
         setExportNotice(null);
       } finally {
         studioAudioEngine.setNativeMasterExportCapture(null);
+        studioAudioEngine.setExportTransportContext(null);
         exportAbortRef.current = null;
         setStatus('stopped');
         statusRef.current = 'stopped';

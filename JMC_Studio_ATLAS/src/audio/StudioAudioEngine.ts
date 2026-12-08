@@ -6,6 +6,7 @@ import {countInPhase} from '../utils/avAlign';
 import { jmcResolveFx, jmcApplyNativeFx, jmcCreatePeak, jmcGateTarget, jmcCreatePeakGuard, jmcApplyPeakGuard, jmcReadFxAnalysis, type NativeFxSettings } from './nativeFx';
 import { renderMixOfflineAsync, type OfflineTrackSource } from './offlineMixRenderer';
 import { processVstChainViaHost, renderVstiTrackViaHost,decodeWavToStereoFloat32 } from './vstGraphBridge';
+import type {VstRenderTransport} from '../utils/vstHostClient';
 import type { SignalMeterSnapshot } from './lufsCorrelationMeter';
 import type {
   ChannelMixSettings,
@@ -87,6 +88,8 @@ export class StudioAudioEngine {
   private masterMeterSink:GainNode|null=null;
   private masterSignalStats:{frames:number;peak:number;overs:number;invalid:number}|null=null;
   private lastMasterExport:{peak:number;overs:number}|null=null;
+  private exportTransportContext:Omit<VstRenderTransport,'startSec'>|null=null;
+  public setExportTransportContext(context:Omit<VstRenderTransport,'startSec'>|null){this.exportTransportContext=context;}
   private nativeMasterExportCapture:((start:number,duration:number,signal:AbortSignal|undefined,progress:(n:number)=>void)=>Promise<Blob>)|null=null;
   public setNativeMasterExportCapture(capture:typeof this.nativeMasterExportCapture){this.nativeMasterExportCapture=capture;}
   public hasNativeMasterExportCapture(){return this.nativeMasterExportCapture!==null;}
@@ -1217,9 +1220,9 @@ export class StudioAudioEngine {
       onOutputBlock: opts?.onOutputBlock,
       skipOutputBuffer: opts?.skipOutputBuffer,
       onProgress: (f) => opts?.progress?.(Math.min(99, Math.round(f * 100))),
-      processVstChain: processVstChainViaHost,
+      processVstChain: (key,slots,l,r,rate,sig)=>processVstChainViaHost(key,slots,l,r,rate,sig,true,this.exportTransportContext?{...this.exportTransportContext,startSec:rangeStart}:undefined),
       renderVstiTrack: (t, frames, rate, sig) =>
-        renderVstiTrackViaHost(t, frames, rate, sig, rangeStart),
+        renderVstiTrackViaHost(t, frames, rate, sig, rangeStart,true,this.exportTransportContext?{...this.exportTransportContext,startSec:rangeStart}:undefined),
     });
 
     this.lastSignalMeters = rendered.meters;

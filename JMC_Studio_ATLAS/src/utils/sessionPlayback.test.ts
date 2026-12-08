@@ -234,3 +234,18 @@ test('4.1.7: session audio projection retains MIDI/VSTi and PCM-only guides outs
  const tracks=masterSessionChannels([...raw,synth,pcm] as TrackState[],1);
  assert.deepEqual(tracks.map(t=>t.id),[0,8,9]);
 });
+
+import {readNativeMasterHeader,nativeMasterToPcm16} from './nativeMasterWav';
+test('4.1.8 native master preserves WAV rate, channels and exact frame count; converts PCM16 in chunks',async()=>{
+ const frames=40001,sr=44100,l=new Float32Array(frames),r=new Float32Array(frames);l.fill(.25);r.fill(-.5);
+ const bytes=encodeStereoFloat32Wav(l,r,sr);
+ const wav=new Blob([bytes.slice().buffer],{type:'audio/wav'});
+ assert.deepEqual(await readNativeMasterHeader(wav,frames/sr),{sr,frames});
+ const pcm=await nativeMasterToPcm16(wav,frames/sr);
+ const v=new DataView(await pcm.arrayBuffer());
+ assert.equal(v.getUint16(20,true),1);assert.equal(v.getUint16(22,true),2);assert.equal(v.getUint32(24,true),sr);
+ assert.equal(v.getUint32(40,true),frames*4);assert.equal(pcm.size,44+frames*4);
+ assert.equal(v.getInt16(44,true),8192);assert.equal(v.getInt16(46,true),-16384);
+ await assert.rejects(readNativeMasterHeader(wav.slice(0,-4),frames/sr));
+ const abort=new AbortController();abort.abort();await assert.rejects(nativeMasterToPcm16(wav,frames/sr,abort.signal));
+});

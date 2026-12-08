@@ -3,7 +3,7 @@
 ; registration, verified manifests, transaction rollback and user data.
 ; Inno must never write into or register a second uninstaller for that tree.
 #ifndef AtlasVersion
-  #define AtlasVersion "4.1.7"
+  #define AtlasVersion "4.1.8"
 #endif
 #ifndef AtlasCore
   #error Specify /DAtlasCore=absolute-path-to-verified-deployment-executable

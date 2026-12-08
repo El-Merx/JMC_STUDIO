@@ -1,9 +1,9 @@
-name: ATLAS 4.1.7 Precision and Stability Windows x64
+name: ATLAS 4.1.8 Native Master Windows x64
 on:
   workflow_dispatch:
     inputs:
       package_installer:
-        description: Qualify 4.1.7 installer after verification (publication only on explicit release commit)
+        description: Qualify 4.1.8 installer after verification (publication only on explicit release commit)
         type: boolean
         default: false
   push:
@@ -94,7 +94,7 @@ jobs:
           go-version: '1.23.2'
           cache: false
       - name: Inno Setup 6 wizard deployment contract
-        if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' }}
+        if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export' }}
         shell: pwsh
         run: |
           ./release/test-inno-contract.ps1 2>&1 | Tee-Object -FilePath ci-evidence/inno-contract.log
@@ -220,7 +220,7 @@ jobs:
           node --test --test-name-pattern='^Master capture:' tests/phase3-unified-engine.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: T-04 on Windows — all three runs must meet the original thresholds
-        if: ${{ ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-417-release]')))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-416-qualification]') || contains(github.event.head_commit.message, '[atlas-416-release]'))))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.5-functional-recovery' || (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5') && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]')))) }}
+        if: ${{ ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-418-release]')))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-417-release]')))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-416-qualification]') || contains(github.event.head_commit.message, '[atlas-416-release]'))))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.5-functional-recovery' || (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5') && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]')))) }}
         working-directory: JMC_Studio_ATLAS
         shell: pwsh
         env:
@@ -237,7 +237,7 @@ jobs:
         id: package
         shell: pwsh
         env:
-          PACKAGE_ENABLED: ${{ (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.8-master-export' && (((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-417-release]')))) || ((github.head_ref || github.ref_name) != 'engineering/atlas-4.1.7-precision-stability' && (((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-416-qualification]') || contains(github.event.head_commit.message, '[atlas-416-release]'))))) || ((github.head_ref || github.ref_name) != 'engineering/atlas-4.1.6-hybrid-native-core' && (((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.5-functional-recovery') || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]'))))) ) ) ) ) ) }}
+          PACKAGE_ENABLED: ${{ ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-418-release]')))) || ((github.head_ref || github.ref_name) != 'engineering/atlas-4.1.8-master-export' && (((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-417-release]')))) || ((github.head_ref || github.ref_name) != 'engineering/atlas-4.1.7-precision-stability' && (((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-416-qualification]') || contains(github.event.head_commit.message, '[atlas-416-release]'))))) || ((github.head_ref || github.ref_name) != 'engineering/atlas-4.1.6-hybrid-native-core' && (((github.head_ref || github.ref_name) != 'engineering/atlas-canvas-v5' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.5-functional-recovery') || (needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]'))))) ) ) ) ) ) ) }}
         run: '"enabled=$env:PACKAGE_ENABLED" >> $env:GITHUB_OUTPUT'
       - name: Assemble and verify payload; compile final Inno installer
         if: steps.package.outputs.enabled == 'true'
@@ -249,7 +249,7 @@ jobs:
           python release/build-payload.py --commit $env:GITHUB_SHA 2>&1 | Tee-Object -FilePath ci-evidence/payload.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:GOOS='windows';$env:GOARCH='amd64';$env:CGO_ENABLED='0'
-          $core=if($v -in @('4.1.6','4.1.7')){'atlas-deploy.exe'}else{"JMC_Studio_ATLAS_${v}_Setup.exe"}
+          $core=if($v -in @('4.1.6','4.1.7','4.1.8')){'atlas-deploy.exe'}else{"JMC_Studio_ATLAS_${v}_Setup.exe"}
           Push-Location constructor_setup
           go build -trimpath -buildvcs=false -ldflags='-s -w -H=windowsgui' -o "../.ci-output/$core" .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -257,7 +257,7 @@ jobs:
           $corePath=Join-Path $pwd ".ci-output/$core"
           & $corePath --verify-only 2>&1 | Tee-Object -FilePath ci-evidence/setup-verify.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if($v -in @('4.1.6','4.1.7')){
+          if($v -in @('4.1.6','4.1.7','4.1.8')){
             ./release/build-inno-setup.ps1 -Core $corePath -OutputDir .ci-output -Version $v 2>&1 | Tee-Object -FilePath ci-evidence/inno-build.log
             if(!$?){throw 'Final Inno compilation failed'}
           }
@@ -274,7 +274,7 @@ jobs:
           github-token: ${{ github.token }}
           path: .ci-output/approved-412
       - name: Download exact approved 4.1.5 for upgrade and rollback
-        if: ${{ steps.package.outputs.enabled == 'true' && ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability') }}
+        if: ${{ steps.package.outputs.enabled == 'true' && ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export') }}
         uses: actions/download-artifact@v4
         with:
           name: atlas-4.1.5-setup-47970784569
@@ -282,19 +282,27 @@ jobs:
           github-token: ${{ github.token }}
           path: .ci-output/approved-415
       - name: Download exact field-tested ATLAS 4.1.6 for upgrade and rollback
-        if: ${{ steps.package.outputs.enabled == 'true' && (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' }}
+        if: ${{ steps.package.outputs.enabled == 'true' && ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' || (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export') }}
         uses: actions/download-artifact@v4
         with:
           name: atlas-4.1.6-setup-48004510368
           run-id: 48004510368
           github-token: ${{ github.token }}
           path: .ci-output/approved-416
+      - name: Download exact field-tested ATLAS 4.1.7 for upgrade and rollback
+        if: ${{ steps.package.outputs.enabled == 'true' && (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: atlas-4.1.7-setup-48075480277
+          run-id: 48075480277
+          github-token: ${{ github.token }}
+          path: .ci-output/approved-417
       - name: Deployment smoke on clean CI runner and update/rollback fixture
         if: steps.package.outputs.enabled == 'true'
         shell: pwsh
         run: |
           $v=(Get-Content JMC_Studio_ATLAS/version.json -Raw|ConvertFrom-Json).version
-          ./release/smoke-deploy.ps1 -Version $v -UseInno:($v -in @('4.1.6','4.1.7')) 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
+          ./release/smoke-deploy.ps1 -Version $v -UseInno:($v -in @('4.1.6','4.1.7','4.1.8')) 2>&1 | Tee-Object -FilePath ci-evidence/deployment.log
           if (!$?) { throw 'Deployment smoke failed' }
       - name: Real Electron UI E2E against installed Setup.exe (A08)
         if: steps.package.outputs.enabled == 'true'
@@ -312,7 +320,7 @@ jobs:
         run: |
           $ps = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
           $v=(Get-Content JMC_Studio_ATLAS/version.json -Raw|ConvertFrom-Json).version
-          $script=if($v -in @('4.1.6','4.1.7')){'./release/test-interactive-inno.ps1'}else{'./release/test-interactive-setup.ps1'}
+          $script=if($v -in @('4.1.6','4.1.7','4.1.8')){'./release/test-interactive-inno.ps1'}else{'./release/test-interactive-setup.ps1'}
           & $ps -NoProfile -STA -ExecutionPolicy Bypass -File $script 2>&1 | Tee-Object -FilePath ci-evidence/interactive-setup.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Collect deployment logs into one workspace root
@@ -335,7 +343,7 @@ jobs:
           path: ci-evidence/
           if-no-files-found: warn
       - name: Upload Windows x64 ATLAS 4.1.5 Unified Installer
-        if: ${{ steps.package.outputs.enabled == 'true' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.6-hybrid-native-core' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.7-precision-stability' }}
+        if: ${{ steps.package.outputs.enabled == 'true' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.6-hybrid-native-core' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.7-precision-stability' && (github.head_ref || github.ref_name) != 'engineering/atlas-4.1.8-master-export' }}
         uses: actions/upload-artifact@v4
         with:
           name: atlas-4.1.5-setup-${{ github.run_id }}
@@ -362,6 +370,17 @@ jobs:
           name: atlas-4.1.7-setup-${{ github.run_id }}
           path: |
             .ci-output/JMC_Studio_ATLAS_4.1.7_Setup.exe
+            ci-evidence/setup-hash.txt
+            SBOM.cdx.json
+          if-no-files-found: error
+
+      - name: Publish single ATLAS 4.1.8 candidate only after all qualification gates
+        if: ${{ success() && steps.package.outputs.enabled == 'true' && (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export' && github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-418-release]') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: atlas-4.1.8-setup-${{ github.run_id }}
+          path: |
+            .ci-output/JMC_Studio_ATLAS_4.1.8_Setup.exe
             ci-evidence/setup-hash.txt
             SBOM.cdx.json
           if-no-files-found: error

@@ -403,3 +403,63 @@ test('4.1.7: recorded signal and real reference VSTi both reach decoded MP4 audi
   fs.rmSync(dir,{recursive:true,force:true});
  }
 });
+
+test('4.1.8: captured live C++ master with recorded PCM and native VSTi survives MP4 AAC mux',{timeout:180000},async()=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'atlas-418-native-mp4-'));
+ const bridge=createUnifiedEngineBridge(),api=nativeRenderApi(path.join(dir,'jobs'));
+ const server=http.createServer(async(req,res)=>{
+   try{await api.handle(req,res,new URL(req.url,'http://localhost'));}
+   catch(e){if(!res.headersSent){res.writeHead(e.statusCode||500,{'Content-Type':'application/json'});res.end(JSON.stringify({message:e.message}));}else res.destroy(e);}
+ });
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const base='http://127.0.0.1:'+server.address().port;
+ const call=async(url,method='GET',body)=>{
+   const r=await fetch(base+url,{method,body,...(typeof body==='string'?{headers:{'Content-Type':'application/json'}}:{})});
+   if(!r.ok)throw Error(await r.text());return r;
+ };
+ const ok=async p=>{const r=await p;assert.equal(r.ok,true,r.error);return r;};
+ const run=args=>{const r=spawnSync(process.env.JMC_FFMPEG||'ffmpeg',['-v','error','-y',...args],{encoding:'utf8',timeout:30000});assert.equal(r.status,0,r.stderr);};
+ let job=null,capturing=false;
+ try{
+   const plugin=findRefVst3('PolySynth');assert.ok(plugin);
+   const sr=48000,frames=sr*2,L=new Float32Array(frames),R=new Float32Array(frames);
+   for(let i=0;i<sr*.7;i++)L[i]=R[i]=Math.sin(i*2*Math.PI*440/sr)*.25;
+   const take=path.join(dir,'take.wav'),master=path.join(dir,'master.wav'),source=path.join(dir,'source.mp4'),out=path.join(dir,'final.mp4'),decoded=path.join(dir,'decoded.f32');
+   writeTestWav(take,L,R,sr);
+   await bridge.start();await ok(bridge.openDevice({backend:'synthetic',sampleRate:sr,blockSize:512,inputChannels:2}));
+   await ok(bridge.configureTrack({trackId:0,kind:'audio',gain:1,monitorEnabled:false}));
+   await ok(bridge.loadAudioClip({trackId:0,clipId:'take',wavPath:take,startSample:0,clearExisting:true}));
+   await ok(bridge.configureTrack({trackId:8,kind:'instrument',gain:1,monitorEnabled:false}));
+   await ok(bridge.loadPlugin({trackId:8,isInstrument:true,path:plugin,classIndex:0}));
+   await ok(bridge.setClipMidi({trackId:8,notes:[{startSample:sr,endSample:Math.round(sr*1.6),channel:0,pitch:72,velocity:.8}]}));
+   await ok(bridge.setTempo(160,3,4));
+   await ok(bridge.sendCommand({cmd:'master_capture_start',outPath:master,startSec:0,endSec:2,expected:'8'}));
+   capturing=true;
+   let cap;for(let i=0;i<160;i++){cap=await ok(bridge.sendCommand({cmd:'master_capture_status'}));if(cap.done)break;await new Promise(r=>setTimeout(r,50));}
+   assert.equal(cap.done,true);assert.equal(cap.frames,frames);
+   await ok(bridge.sendCommand({cmd:'master_capture_finish'}));capturing=false;
+   assert.equal(readWavPeakRms(master).frames,frames);
+   run(['-f','lavfi','-i','testsrc2=size=320x240:rate=30','-t','2','-c:v','libx264','-threads','1',source]);
+   job=(await (await call('/api/native-render','POST',JSON.stringify({width:320,height:240,fps:30,count:60,videoRate:1500000,audioRate:192000,encoder:'cpu'}))).json()).id;
+   const route='/api/native-render/'+job;
+   await call(route+'/source/0?w=320&h=240&count=60&offset=0','PUT',fs.readFileSync(source));
+   await call(route+'/audio','PUT',fs.readFileSync(master));
+   await call(route+'/velocity','POST',JSON.stringify({background:'#090a0c',radius:0,logo:false,tiles:[{id:0,x:0,y:0,width:320,height:240,fit:'cover',zoom:1,mirrored:false}]}));
+   let status;for(let i=0;i<240;i++){status=await (await call(route+'/velocity')).json();if(status.state!=='running')break;await new Promise(r=>setTimeout(r,250));}
+   assert.equal(status?.state,'done',JSON.stringify(status));
+   fs.writeFileSync(out,Buffer.from(await (await call(route+'/download')).arrayBuffer()));
+   run(['-i',out,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le',decoded]);
+   const b=fs.readFileSync(decoded);
+   const energy=(a,end)=>{let sum=0;const first=Math.floor(a*sr),last=Math.floor(end*sr);for(let i=first;i<last;i++)sum+=b.readFloatLE(i*4)**2;return Math.sqrt(sum/(last-first));};
+   assert.ok(b.length>=4*(frames-1024));
+   assert.ok(energy(.1,.5)>.025,'recorded source absent from captured MP4');
+   assert.ok(energy(1.15,1.45)>.004,'native instrument absent from captured MP4');
+   assert.ok(energy(.8,.95)<.008,'unexpected input between sources');
+ }finally{
+   if(capturing)await bridge.sendCommand({cmd:'master_capture_finish',cancel:true}).catch(()=>{});
+   await bridge.stop();
+   if(job)await call('/api/native-render/'+job,'DELETE').catch(()=>{});
+   await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));
+   fs.rmSync(dir,{recursive:true,force:true});
+ }
+});
