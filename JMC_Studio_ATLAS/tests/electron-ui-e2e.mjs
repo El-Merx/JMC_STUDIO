@@ -585,42 +585,50 @@ try {
 
   // ATLAS 4.1.5: Verify channel names (.signal-strip-name) are geometrically visible,
   // rejected jmc-channel-signal-fx-bar is absent, and expanding EQ/Rev keeps names visible.
-  const mixerNameAudit = await cdp.eval(`(() => {
-    const forbiddenBar = Boolean(document.querySelector('.jmc-channel-signal-fx-bar'));
-    const checkNames = () => {
-      const names = [...document.querySelectorAll('.signal-strip .signal-strip-name')];
-      return names.map((el) => {
-        const r = el.getBoundingClientRect();
-        const strip = el.closest('.signal-strip');
-        const sr = strip ? strip.getBoundingClientRect() : null;
-        return {
-          text: (el.textContent || '').trim(),
-          height: Math.round(r.height),
-          width: Math.round(r.width),
-          insideStrip: Boolean(sr && r.height >= 14 && r.width >= 20 && r.bottom <= sr.bottom + 2 && r.top >= sr.top - 2),
-        };
-      });
+  // React commits updates after the click event; never inspect and close the
+  // same disclosure within a single Runtime.evaluate turn.
+  const readMixerNames = `[...document.querySelectorAll('.signal-strip .signal-strip-name')].map((el) => {
+    const r = el.getBoundingClientRect();
+    const strip = el.closest('.signal-strip');
+    const sr = strip ? strip.getBoundingClientRect() : null;
+    return {
+      text: (el.textContent || '').trim(),
+      height: Math.round(r.height),
+      width: Math.round(r.width),
+      insideStrip: Boolean(sr && r.height >= 14 && r.width >= 20 && r.bottom <= sr.bottom + 2 && r.top >= sr.top - 2),
     };
-    const collapsed = checkNames();
-    const toggle = document.querySelector('[data-testid="mixer-strip-0"] .signal-eqrev-toggle');
-    if (toggle) toggle.click();
-    const expandedKnobs = document.querySelectorAll('[data-testid="mixer-strip-0"] .signal-rotary-knob').length;
-    const expanded = checkNames();
-    if (toggle) toggle.click();
-    return { forbiddenBar, collapsed, expanded, expandedKnobs };
-  })()`);
-  if (mixerNameAudit.forbiddenBar) {
+  })`;
+  const eqToggle = '[data-testid="mixer-strip-0"] .signal-eqrev-toggle';
+  const eqKnobs = '[data-testid="mixer-strip-0"] .signal-rotary-knob';
+  const toggleSelector = JSON.stringify(eqToggle);
+  const knobSelector = JSON.stringify(eqKnobs);
+  if (await cdp.eval(`Boolean(document.querySelector('.jmc-channel-signal-fx-bar'))`)) {
     throw new Error('Forbidden horizontal bar .jmc-channel-signal-fx-bar detected in mixer');
   }
-  if (mixerNameAudit.expandedKnobs !== 4) {
-    throw new Error('Expected 4 compact EQ/Reverb rotary knobs when expanded, got ' + mixerNameAudit.expandedKnobs);
+  await waitUntil(cdp, `document.querySelector(${toggleSelector})?.getAttribute('aria-expanded') === 'false' && document.querySelectorAll(${knobSelector}).length === 0`, 'EQ/Reverb initially collapsed');
+  const collapsed = await cdp.eval(readMixerNames);
+  await cdp.eval(`document.querySelector(${toggleSelector}).click(); true;`);
+  await waitUntil(cdp, `document.querySelector(${toggleSelector})?.getAttribute('aria-expanded') === 'true' && document.querySelectorAll(${knobSelector}).length === 4`, 'React committed four expanded EQ/Reverb knobs');
+  // Wait for layout after the DOM commit, not a fixed arbitrary delay.
+  const expanded = await cdp.eval(`(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return ${readMixerNames};
+  })()`);
+  const knobLabels = await cdp.eval(`[...document.querySelectorAll(${knobSelector})].map(k => k.getAttribute('aria-label') || '')`);
+  for (const label of ['Agudos', 'Medios', 'Graves', 'Reverb']) {
+    if (!knobLabels.some(name => name.startsWith(label + ' '))) {
+      throw new Error('Missing compact EQ/Reverb control: ' + label);
+    }
   }
-  if (!mixerNameAudit.collapsed.length || mixerNameAudit.collapsed.some((n) => !n.text || !n.insideStrip)) {
-    throw new Error('Channel names clipped or hidden (collapsed): ' + JSON.stringify(mixerNameAudit.collapsed));
+  if (!collapsed.length || collapsed.some(n => !n.text || !n.insideStrip)) {
+    throw new Error('Channel names clipped or hidden (collapsed): ' + JSON.stringify(collapsed));
   }
-  if (!mixerNameAudit.expanded.length || mixerNameAudit.expanded.some((n) => !n.text || !n.insideStrip)) {
-    throw new Error('Channel names clipped or hidden (EQ/Rev expanded): ' + JSON.stringify(mixerNameAudit.expanded));
+  if (!expanded.length || expanded.some(n => !n.text || !n.insideStrip)) {
+    throw new Error('Channel names clipped or hidden (EQ/Rev expanded): ' + JSON.stringify(expanded));
   }
+  await cdp.eval(`document.querySelector(${toggleSelector}).click(); true;`);
+  await waitUntil(cdp, `document.querySelector(${toggleSelector})?.getAttribute('aria-expanded') === 'false' && document.querySelectorAll(${knobSelector}).length === 0`, 'EQ/Reverb collapsed again');
+  recordStep('mixer_eq_reverb_disclosure_and_names', { collapsed, expanded, knobLabels });
 
   // S11: On entering Mezcla, right dock & Inspector MUST start CLOSED by default
   const initialMixInspector = await cdp.eval(`({
