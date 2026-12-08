@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -25,75 +27,75 @@ inline bool loadWavFileToStereoFloat(const std::string& filePath,
                                      double targetSampleRate,
                                      LoadedWavClip& out,
                                      std::string& errOut) {
-    FILE* f = std::fopen(filePath.c_str(), "rb");
+    // File I/O stays on the control thread. Never allocate a whole raw WAV
+    // alongside its decoded PCM. Validate all chunk bounds before allocation.
+    std::ifstream f(std::filesystem::u8path(filePath), std::ios::binary);
     if (!f) {
         errOut = "No se pudo abrir archivo WAV: " + filePath;
         return false;
     }
-
+    f.seekg(0, std::ios::end);
+    const auto fileBytes = static_cast<std::streamoff>(f.tellg());
+    f.seekg(0);
     uint8_t riff[12];
-    if (std::fread(riff, 1, 12, f) != 12 || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
-        std::fclose(f);
+    if (fileBytes < 12 || !f.read(reinterpret_cast<char*>(riff), sizeof(riff)) ||
+        std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
         errOut = "Cabecera RIFF/WAVE invalida: " + filePath;
         return false;
     }
-
-    uint16_t audioFormat = 0;
-    uint16_t channels = 0;
-    uint32_t sampleRate = 0;
-    uint16_t bitsPerSample = 0;
-    bool foundFmt = false;
-    bool foundData = false;
-    std::vector<uint8_t> rawData;
-
-    while (!std::feof(f)) {
+    uint16_t audioFormat = 0, channels = 0, bitsPerSample = 0, declaredAlign = 0;
+    uint32_t sampleRate = 0, dataBytes = 0;
+    bool foundFmt = false, foundData = false;
+    std::streamoff dataOffset = 0;
+    while (f && static_cast<std::streamoff>(f.tellg()) <= fileBytes - 8) {
         uint8_t hdr[8];
-        if (std::fread(hdr, 1, 8, f) != 8) break;
+        if (!f.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) break;
         uint32_t chunkSize = 0;
         std::memcpy(&chunkSize, hdr + 4, 4);
-
-        if (std::memcmp(hdr, "fmt ", 4) == 0 && chunkSize >= 16) {
-            std::vector<uint8_t> fmt(chunkSize);
-            if (std::fread(fmt.data(), 1, chunkSize, f) != chunkSize) break;
-            std::memcpy(&audioFormat, fmt.data() + 0, 2);
-            std::memcpy(&channels, fmt.data() + 2, 2);
-            std::memcpy(&sampleRate, fmt.data() + 4, 4);
-            std::memcpy(&bitsPerSample, fmt.data() + 14, 2);
-            if (audioFormat == 0xFFFE && chunkSize >= 40) {
-                // WAVE_FORMAT_EXTENSIBLE: check first 2 bytes of SubFormat GUID (1=PCM, 3=IEEE_FLOAT)
-                uint16_t subTag = 0;
-                std::memcpy(&subTag, fmt.data() + 24, 2);
-                audioFormat = subTag;
-            }
-            foundFmt = true;
-            if (chunkSize & 1) std::fseek(f, 1, SEEK_CUR);
-        } else if (std::memcmp(hdr, "data", 4) == 0) {
-            rawData.resize(chunkSize);
-            const size_t got = std::fread(rawData.data(), 1, chunkSize, f);
-            rawData.resize(got);
-            foundData = true;
-            break;
-        } else {
-            std::fseek(f, static_cast<long>(chunkSize + (chunkSize & 1)), SEEK_CUR);
+        const auto payload = static_cast<std::streamoff>(f.tellg());
+        const auto end = payload + static_cast<std::streamoff>(chunkSize);
+        if (payload < 0 || end > fileBytes) {
+            errOut = "Chunk WAV truncado: " + filePath;
+            return false;
         }
+        if (std::memcmp(hdr, "fmt ", 4) == 0 && chunkSize >= 16) {
+            uint8_t fmt[40]{};
+            const auto readBytes = std::min<uint32_t>(chunkSize, sizeof(fmt));
+            if (!f.read(reinterpret_cast<char*>(fmt), readBytes)) break;
+            std::memcpy(&audioFormat, fmt, 2);
+            std::memcpy(&channels, fmt + 2, 2);
+            std::memcpy(&sampleRate, fmt + 4, 4);
+            std::memcpy(&declaredAlign, fmt + 12, 2);
+            std::memcpy(&bitsPerSample, fmt + 14, 2);
+            if (audioFormat == 0xFFFE && chunkSize >= 40) std::memcpy(&audioFormat, fmt + 24, 2);
+            foundFmt = true;
+        } else if (std::memcmp(hdr, "data", 4) == 0 && !foundData) {
+            dataOffset = payload;
+            dataBytes = chunkSize;
+            foundData = true;
+        }
+        if (foundFmt && foundData) break;
+        f.seekg(end + (chunkSize & 1u));
     }
-    std::fclose(f);
-
-    if (!foundFmt || !foundData || channels == 0 || sampleRate == 0 || bitsPerSample == 0) {
+    const bool supported = (audioFormat == 3 && bitsPerSample == 32) ||
+        (audioFormat == 1 && (bitsPerSample == 16 || bitsPerSample == 24 || bitsPerSample == 32));
+    if (!foundFmt || !foundData || !supported || channels == 0 || channels > 64 ||
+        sampleRate < 8000 || sampleRate > 384000) {
         errOut = "Formato WAV incompleto o no soportado: " + filePath;
         return false;
     }
-
     const size_t bytesPerSample = bitsPerSample / 8;
     const size_t blockAlign = bytesPerSample * channels;
-    if (blockAlign == 0) {
-        errOut = "BlockAlign invalido en WAV.";
+    if (declaredAlign != blockAlign || dataBytes % blockAlign != 0 || dataBytes == 0) {
+        errOut = "BlockAlign o longitud de PCM invalida en WAV.";
         return false;
     }
-
-    const size_t srcFrames = rawData.size() / blockAlign;
-    std::vector<float> srcL(srcFrames, 0.0f);
-    std::vector<float> srcR(srcFrames, 0.0f);
+    const size_t srcFrames = dataBytes / blockAlign;
+    std::vector<float> srcL(srcFrames), srcR(srcFrames);
+    f.clear();
+    f.seekg(dataOffset);
+    constexpr size_t kBatchFrames = 4096;
+    std::vector<uint8_t> rawData(kBatchFrames * blockAlign);
 
     auto decodeSample = [&](const uint8_t* p) -> float {
         if (audioFormat == 3 && bitsPerSample == 32) {
@@ -120,12 +122,19 @@ inline bool loadWavFileToStereoFloat(const std::string& filePath,
         return 0.0f;
     };
 
-    for (size_t i = 0; i < srcFrames; ++i) {
-        const uint8_t* frame = rawData.data() + i * blockAlign;
-        const float l = decodeSample(frame);
-        const float r = (channels >= 2) ? decodeSample(frame + bytesPerSample) : l;
-        srcL[i] = l;
-        srcR[i] = r;
+    for (size_t pos = 0; pos < srcFrames;) {
+        const size_t n = std::min(kBatchFrames, srcFrames - pos);
+        if (!f.read(reinterpret_cast<char*>(rawData.data()), static_cast<std::streamsize>(n * blockAlign))) {
+            errOut = "Lectura PCM incompleta: " + filePath;
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const auto* frame = rawData.data() + i * blockAlign;
+            const float l = decodeSample(frame);
+            srcL[pos + i] = l;
+            srcR[pos + i] = channels >= 2 ? decodeSample(frame + bytesPerSample) : l;
+        }
+        pos += n;
     }
 
     out.sourceSampleRate = sampleRate;

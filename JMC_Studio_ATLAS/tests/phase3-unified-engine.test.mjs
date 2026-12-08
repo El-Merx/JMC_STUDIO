@@ -455,3 +455,31 @@ test('Capture ring: native contiguous copy preserves PCM, overrun count, wrap an
   const out = execFileSync(bin, ['--capture-ring-only'], { encoding: 'utf8', timeout: 30000 });
   assert.match(out, /CAPTURE_RING_PASS/);
 });
+
+test('4.1.6: native WAV loader reads across block boundaries and rejects truncated PCM', async () => {
+  const bridge=createUnifiedEngineBridge();
+  const dir=await fsp.mkdtemp(path.join(os.tmpdir(),'atlas-wav-blocks-'));
+  const frames=10000, wav=Buffer.alloc(44+frames*8);
+  wav.write('RIFF',0);wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);
+  wav.writeUInt32LE(16,16);wav.writeUInt16LE(3,20);wav.writeUInt16LE(2,22);
+  wav.writeUInt32LE(48000,24);wav.writeUInt32LE(384000,28);wav.writeUInt16LE(8,32);wav.writeUInt16LE(32,34);
+  wav.write('data',36);wav.writeUInt32LE(frames*8,40);
+  for(let i=0;i<frames;i++){wav.writeFloatLE(i<4096?.125:i<8192?.25:.375,44+i*8);wav.writeFloatLE(-.125,48+i*8);}
+  const good=path.join(dir,'source.wav'),bad=path.join(dir,'truncated.wav'),output=path.join(dir,'mix.wav');
+  await fsp.writeFile(good,wav);await fsp.writeFile(bad,wav.subarray(0,wav.length-8));
+  const ok=async p=>{const r=await p;assert.equal(r.ok,true,r.error);return r;};
+  try{
+    await bridge.start();
+    await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:256,inputChannels:2}));
+    await ok(bridge.configureTrack({trackId:1,kind:'audio',gain:1,pan:0,monitorEnabled:false}));
+    await ok(bridge.loadAudioClip({trackId:1,clipId:'fixture',wavPath:good,startSample:0,clearExisting:true}));
+    const rejected=await bridge.loadAudioClip({trackId:1,clipId:'bad',wavPath:bad,startSample:0,clearExisting:true});
+    assert.equal(rejected.ok,false);
+    await ok(bridge.renderOfflineWav({outPath:output,startSec:0,endSec:frames/48000}));
+    const result=readMonoFloat32Wav(output).samples;
+    assert.equal(result.length,frames);
+    assert.ok(Math.abs(result[100])>0.05);
+    assert.ok(Math.abs(result[4200]/result[100]-2)<.01);
+    assert.ok(Math.abs(result[8300]/result[100]-3)<.01);
+  }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
+});
