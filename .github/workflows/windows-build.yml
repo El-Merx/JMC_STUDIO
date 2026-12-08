@@ -93,6 +93,12 @@ jobs:
         with:
           go-version: '1.23.2'
           cache: false
+      - name: Inno Setup 6 wizard deployment contract
+        if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' }}
+        shell: pwsh
+        run: |
+          ./release/test-inno-contract.ps1 2>&1 | Tee-Object -FilePath ci-evidence/inno-contract.log
+          if (!$?) { throw 'Inno Setup contract failed' }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11.9'
