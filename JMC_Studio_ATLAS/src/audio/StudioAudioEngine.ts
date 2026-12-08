@@ -1059,15 +1059,23 @@ export class StudioAudioEngine {
     if (
       (master?.buses?.length ?? 0) > 0 ||
       (master?.dspChain?.some((s) => s.enabled) ?? false) ||
-      (master?.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false)
+      (master?.vstInserts?.some((v) => v.enabled && !v.bypassed) ?? false)
     ) {
       return true;
     }
     return tracks.some(
       (t) =>
         (t.mix.dspChain?.some((s) => s.enabled) ?? false) ||
-        (t.mix.vstInserts?.some((v) => v.enabled && !v.bypassed && !v.missingOnSystem) ?? false) ||
-        Boolean(t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed && t.midiClip?.notes?.length) ||
+        (t.mix.vstInserts?.some((v) => v.enabled && !v.bypassed) ?? false) ||
+        Boolean(
+          t.midiClip?.notes?.length &&
+            ((t.mix.vstiInstrument?.enabled && !t.mix.vstiInstrument.bypassed) ||
+              t.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed))
+        ) ||
+        (t.mix.reverbSend ?? 0) > 0 ||
+        Boolean(t.mix.compEnabled) ||
+        Boolean(t.mix.gateEnabled) ||
+        Boolean(t.mix.eqLow || t.mix.eqMid || t.mix.eqHigh) ||
         (t.mix.auxSends?.some((a) => a.enabled) ?? false) ||
         Boolean(t.mix.busId && t.mix.busId !== 'master') ||
         (t.clipRegions?.length ?? 0) > 0 ||
@@ -1145,7 +1153,7 @@ export class StudioAudioEngine {
 
   /**
    * Unified offline/live mix renderer executing SIGNAL DSP (20 FX), SIGNAL HOST (real out-of-process VST3 FX + VSTi MIDI),
-   * SIGNAL ROUTING (Buses/Groups/Pre-Post Aux/Sidechain/PDC), legacy 3-band EQ, ClipRegions, Automation,
+   * SIGNAL ROUTING (Buses/Groups/Pre-Post Aux/Sidechain/PDC), legacy 3-band EQ + Reverb/Comp/Delay, ClipRegions, Automation,
    * and BS.1770-4 LUFS / 4x True Peak / Correlation metering.
    */
   public async renderOfflineSignalMix(
@@ -1189,7 +1197,7 @@ export class StudioAudioEngine {
     for (const { track, buffer, plan } of planned) {
       const hasVstiMidi = Boolean(
         track.midiClip?.notes?.length &&
-          (track.mix.vstiInstrument ||
+          ((track.mix.vstiInstrument?.enabled && !track.mix.vstiInstrument.bypassed) ||
             track.mix.vstInserts?.some((v) => v.isInstrument && v.enabled && !v.bypassed))
       );
       const hasAudio = Boolean(buffer && (plan?.shouldPlay || (track.clipRegions?.length ?? 0) > 0));
@@ -1206,6 +1214,10 @@ export class StudioAudioEngine {
           )
         : undefined;
 
+      const hasLegacyNativeFx =
+        (track.mix.reverbSend ?? 0) > 0 ||
+        Boolean(track.mix.compEnabled);
+
       offlineSources.push({
         id: track.id,
         name: track.name,
@@ -1213,16 +1225,27 @@ export class StudioAudioEngine {
         solo: track.mix.solo,
         volume: faderToGain(track.mix.volume),
         pan: track.mix.pan,
+        startSec: track.startSec ?? 0,
         outputBusId: track.mix.busId || 'master',
         auxSends: track.mix.auxSends ?? [],
         dspSlots: track.mix.dspChain ?? [],
         vstSlots: track.mix.vstInserts ?? [],
+        inserts: track.mix.inserts,
         sidechainSourceTrackId: track.mix.sidechainSourceTrackId ?? null,
         readBlock: reader,
         legacyEq:
           track.mix.eqLow || track.mix.eqMid || track.mix.eqHigh
             ? { lowDb: track.mix.eqLow, midDb: track.mix.eqMid, highDb: track.mix.eqHigh }
             : undefined,
+        legacyNativeFx: hasLegacyNativeFx
+          ? {
+              reverbMix: track.mix.reverbSend,
+              reverbRoom: this.lastMasterSettings?.reverbRoom ?? 'hall',
+              compressor: track.mix.compEnabled
+                ? { enabled: true, thresholdDb: -18, ratio: 3.5, attackMs: 10, releaseMs: 120, makeupGainDb: 2 }
+                : undefined,
+            }
+          : undefined,
         automationLanes: track.automationLanes,
         midiClip: track.midiClip,
         vstiInstrument: track.mix.vstiInstrument ?? null,
@@ -1239,6 +1262,7 @@ export class StudioAudioEngine {
     const rendered = await renderMixOfflineAsync({
       sampleRate: sr,
       totalFrames,
+      timelineStartSec: rangeStart,
       tracks: offlineSources,
       buses,
       masterDsp,
@@ -1312,40 +1336,12 @@ export class StudioAudioEngine {
   }
 
   /**
-   * Creates a fresh MediaStreamAudioDestinationNode connected to `masterGain` plus
-   * an inaudible -100 dB continuous audio carrier so Chromium's MediaRecorder muxer
-   * ALWAYS receives fresh, continuous audio packets on every export (even during silence).
+   * Single master mix reference for WAV and MP4 exports: always routes through the unified
+   * renderOfflineSignalMix graph so WAV and MP4 share the exact same master PCM.
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
-    if (this.usesSignalGraph(tracks, this.lastMasterSettings)) {
-      return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
-    }
-    const ctx=await this.ensureContextAsync();if(ctx.state!=='running'||!ctx.audioWorklet||!this.masterGain)throw Error('Captura maestra PCM no disponible.');
-    if(!this.masterCaptureReady)this.masterCaptureReady=ctx.audioWorklet.addModule(new URL('./master-capture-worklet.js',import.meta.url)).catch(e=>{this.masterCaptureReady=null;throw e;});
-    await this.masterCaptureReady;signal?.throwIfAborted();
-    const prepared:import('../types/studio').TrackState[]=[];
-    for(const t of tracks){signal?.throwIfAborted();if(!t.videoUrl&&!t.blob&&!t.audioBuffer){prepared.push(t);continue;}const b=t.audioBuffer??(t.blob?await this.decodeAudioBlob(t.blob):null);if(!b)throw Error('No se pudo preparar el audio de '+t.name);prepared.push({...t,audioBuffer:b});}
-    const planned=sessionPlaybackPlan(prepared,rangeStart);
-    signal?.throwIfAborted();this.stopMetronome();this.stopAllTrackBuffers();
-    const sr=ctx.sampleRate,length=Math.max(1,Math.round(duration*sr));if(length*8>512*1024*1024)throw Error('Mezcla PCM supera 512 MiB. Exporta por fragmentos.');
-    const result=ctx.createBuffer(2,length,sr),left=result.getChannelData(0),right=result.getChannelData(1);
-    planned.forEach(({track,audible})=>this.updateTrackMix(track.id,track.mix,audible));
-    const start=Math.ceil((ctx.currentTime+.25)*sr),end=start+length,anchor=start/sr;
-    const tap=new AudioWorkletNode(ctx,'atlas-master-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2],channelCount:2,channelCountMode:'explicit',processorOptions:{start,end}});
-    const sink=ctx.createGain();sink.gain.value=0;let timer=0,watch=0,received=0;
-    try{return await new Promise<AudioBuffer>((resolve,reject)=>{
-      const abort=()=>finish(Error('Exportación cancelada.'));signal?.addEventListener('abort',abort,{once:true});
-      // remove abort listener also on rejection or completion
-      let settled=false;const finish=(err?:Error)=>{if(settled)return;settled=true;signal?.removeEventListener('abort',abort);if(err)reject(err);else resolve(result);};
-      tap.onprocessorerror=()=>finish(Error('Falló el procesador PCM maestro.'));
-      tap.port.onmessage=({data})=>{if(settled)return;if(data.error){finish(Error(data.error));return;}if(data.done){this.lastMasterExport={peak:data.peak,overs:data.overs};finish(received===length?undefined:Error('Mezcla PCM incompleta. No se descargó un archivo defectuoso.'));return;}if(data.offset!==received||!Number.isInteger(data.count)||data.count<=0||data.count>8192||received+data.count>length){finish(Error('Bloques PCM maestros fuera de orden.'));return;}left.set(data.a.subarray(0,data.count),received);right.set(data.b.subarray(0,data.count),received);received+=data.count;tap.port.postMessage({type:'recycle',a:data.a,b:data.b},[data.a.buffer,data.b.buffer]);};
-      this.masterGain!.connect(tap);tap.connect(sink);sink.connect(ctx.destination);
-      if(ctx.currentTime>=anchor-.04){finish(Error('No hubo margen para programar la mezcla PCM. Reintenta.'));return;}
-      try{planned.forEach(({track,buffer,plan})=>{if(buffer&&plan?.shouldPlay)this.startTrackBuffer(track.id,buffer,anchor+plan.delayBeforePlaySec,plan.mediaTimeSec);});}catch(e){finish(e instanceof Error?e:Error(String(e)));return;}
-      let previous=ctx.currentTime,advanced=performance.now();timer=window.setInterval(()=>{progress(Math.min(99,Math.max(0,Math.round((ctx.currentTime-anchor)/duration*100))));if(ctx.currentTime>previous){previous=ctx.currentTime;advanced=performance.now();}if(performance.now()-advanced>10000)finish(Error('Reloj de audio detenido.'));if(signal?.aborted)finish(Error('Exportación cancelada.'));},200);
-      watch=window.setTimeout(()=>finish(Error('No se recibió la mezcla PCM completa.')),Math.ceil(duration*1000)+20000);
-    });}finally{window.clearInterval(timer);window.clearTimeout(watch);tap.port.onmessage=null;tap.port.close();try{this.masterGain.disconnect(tap);}catch{}tap.disconnect();sink.disconnect();this.stopAllTrackBuffers();}
+    return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
   }
 
   public createExportSession(): { stream: MediaStream; dispose: () => void } {

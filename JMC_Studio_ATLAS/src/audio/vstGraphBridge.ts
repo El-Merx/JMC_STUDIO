@@ -11,10 +11,13 @@ import type { MidiTrackClip, VstPluginSlot } from '../types/studio';
 import type { OfflineTrackSource, VstChainProcessResult } from './offlineMixRenderer';
 import {
   createVst3Instance,
+  deleteVst3Instance,
+  getVst3Instance,
   listVst3Instances,
   renderVst3Audio,
   renderVst3Midi,
   updateVst3Instance,
+  type VstRenderMidiControl,
 } from '../utils/vstHostClient';
 
 export function encodeStereoFloat32Wav(left: Float32Array, right: Float32Array, sampleRate: number): Uint8Array {
@@ -165,21 +168,54 @@ export async function ensureVstSlotInstance(
   return created.instance.instanceId;
 }
 
+async function withVstRenderInstance<T>(
+  slot: VstPluginSlot,
+  sampleRate: number,
+  run: (instanceId: string) => Promise<T>
+): Promise<T> {
+  if (slot.instanceId) {
+    try {
+      const existing = await getVst3Instance(slot.instanceId);
+      if (existing.ok && existing.instance) {
+        return await run(existing.instance.instanceId);
+      }
+    } catch {
+      // Fall through to temporary isolated instance
+    }
+  }
+  const created = await createVst3Instance({
+    pluginPath: slot.pluginPath,
+    classIndex: parseClassIndex(slot),
+    sampleRate,
+    params: slot.parameters,
+    stateBase64: slot.stateChunkBase64 ?? null,
+    bypassed: slot.bypassed,
+    dryWet: slot.dryWet ?? 100,
+  });
+  try {
+    return await run(created.instance.instanceId);
+  } finally {
+    await deleteVst3Instance(created.instance.instanceId).catch(() => {});
+  }
+}
+
 /**
- * Expand MIDI clip notes applying Sustain Pedal (CC64 >= 64) extension and normalizing velocity to 0..1.
+ * Expand MIDI clip notes applying per-channel Sustain Pedal (CC64 >= 64) extension and normalizing velocity to 0..1.
  */
 export function expandMidiClipForVsti(
   clip: MidiTrackClip,
   rangeStartSec = 0,
   durationSec?: number
-): { startSec: number; durationSec: number; pitch: number; velocity: number }[] {
+): { startSec: number; durationSec: number; pitch: number; velocity: number; channel: number }[] {
   const cc64 = (clip.controls ?? [])
     .filter((c) => c.type === 'cc' && c.controller === 64)
     .sort((a, b) => a.timeSec - b.timeSec);
 
-  const findSustainRelease = (noteEndSec: number): number => {
+  const findSustainRelease = (noteEndSec: number, channel: number): number => {
     let down = false;
     for (const ev of cc64) {
+      const evCh = Math.max(0, Math.min(15, Math.round(ev.channel ?? 0)));
+      if (evCh !== channel) continue;
       if (ev.timeSec <= noteEndSec) {
         down = ev.value >= 64;
       } else if (down && ev.value < 64) {
@@ -189,10 +225,11 @@ export function expandMidiClipForVsti(
     return noteEndSec;
   };
 
-  const out: { startSec: number; durationSec: number; pitch: number; velocity: number }[] = [];
+  const out: { startSec: number; durationSec: number; pitch: number; velocity: number; channel: number }[] = [];
   for (const n of clip.notes ?? []) {
     const rawEnd = n.startSec + Math.max(0.01, n.durationSec);
-    const sustainedEnd = findSustainRelease(rawEnd);
+    const channel = Math.max(0, Math.min(15, Math.round(n.channel ?? 0)));
+    const sustainedEnd = findSustainRelease(rawEnd, channel);
     const relStart = n.startSec - rangeStartSec;
     const relEnd = sustainedEnd - rangeStartSec;
     if (relEnd <= 0) continue;
@@ -207,9 +244,38 @@ export function expandMidiClipForVsti(
       durationSec: dur,
       pitch: Math.max(0, Math.min(127, Math.round(n.pitch))),
       velocity: vel,
+      channel,
     });
   }
   return out.sort((a, b) => a.startSec - b.startSec);
+}
+
+/** Seed the selected range with the last controller value on each MIDI channel. */
+function renderMidiControls(clip: MidiTrackClip, rangeStartSec: number, durationSec: number): VstRenderMidiControl[] {
+  const prior = new Map<string, VstRenderMidiControl>();
+  const within: VstRenderMidiControl[] = [];
+  const controls = [...(clip.controls ?? [])].sort((a, b) => a.timeSec - b.timeSec);
+  for (const event of controls) {
+    const timeSec = event.timeSec - rangeStartSec;
+    if (!Number.isFinite(timeSec) || timeSec >= durationSec || !Number.isFinite(event.value)) continue;
+    let controller: number;
+    let value = event.value / 127;
+    if (event.type === 'pitch_bend') {
+      controller = 129;
+      value = (event.value + 8192) / 16383;
+    } else if (event.type === 'channel_pressure') {
+      controller = 128;
+    } else if (event.type === 'cc' && Number.isInteger(event.controller) && event.controller !== 64) {
+      controller = event.controller!;
+    } else {
+      continue;
+    }
+    const channel = Math.max(0, Math.min(15, Math.round(event.channel ?? 0)));
+    const control = { timeSec: Math.max(0, timeSec), channel, controller, value: Math.max(0, Math.min(1, value)) };
+    if (timeSec < 0) prior.set(`${channel}:${controller}`, control);
+    else within.push(control);
+  }
+  return [...prior.values(), ...within];
 }
 
 /**
@@ -222,7 +288,8 @@ export async function processVstChainViaHost(
   left: Float32Array,
   right: Float32Array,
   sampleRate: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isolate = true
 ): Promise<VstChainProcessResult> {
   let curL = left;
   let curR = right;
@@ -230,13 +297,18 @@ export async function processVstChainViaHost(
 
   for (const slot of slots) {
     signal?.throwIfAborted();
-    if (!slot.enabled || slot.bypassed || slot.missingOnSystem || slot.isInstrument) continue;
-    const instanceId = await ensureVstSlotInstance(slot, sampleRate, scopeKey);
+    if (!slot.enabled || slot.bypassed || slot.isInstrument) continue;
+    if (slot.missingOnSystem) {
+      if (isolate) throw new Error(`Efecto VST3 no disponible para exportar: ${slot.pluginName}.`);
+      continue;
+    }
     const dryL = curL;
     const dryR = curR;
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);
     // compensate = false: preserve exact plugin delay so offlineMixRenderer aligns parallel paths once
-    const rendered = await renderVst3Audio(instanceId, wavBytes, sampleRate, false, signal);
+    const rendered = isolate
+      ? await withVstRenderInstance(slot, sampleRate, (id) => renderVst3Audio(id, wavBytes, sampleRate, false, signal, true))
+      : await renderVst3Audio(await ensureVstSlotInstance(slot, sampleRate, scopeKey), wavBytes, sampleRate, false, signal);
     if (rendered.bypassed) continue;
 
     const decoded = decodeWavToStereoFloat32(rendered.wav);
@@ -276,23 +348,32 @@ export async function renderVstiTrackViaHost(
   totalFrames: number,
   sampleRate: number,
   signal?: AbortSignal,
-  rangeStartSec = 0
+  rangeStartSec = 0,
+  isolate = true
 ): Promise<{ left: Float32Array; right: Float32Array } | null> {
   if (!track.midiClip?.notes?.length) return null;
   const vsti =
     track.vstiInstrument ??
-    track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed && !v.missingOnSystem) ??
+    track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed) ??
     null;
-  if (!vsti || !vsti.enabled || vsti.bypassed || vsti.missingOnSystem) return null;
+  if (!vsti || !vsti.enabled || vsti.bypassed) return null;
+  if (vsti.missingOnSystem) {
+    if (!isolate) return null;
+    throw new Error(`Instrumento VST3 no disponible para exportar: ${vsti.pluginName}.`);
+  }
 
   const durationSec = Math.max(0.05, totalFrames / sampleRate);
-  const notes = expandMidiClipForVsti(track.midiClip, rangeStartSec, durationSec);
+  const localStartSec = rangeStartSec - (track.startSec ?? 0);
+  const notes = expandMidiClipForVsti(track.midiClip, localStartSec, durationSec);
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
 
-  const instanceId = await ensureVstSlotInstance(vsti, sampleRate, track.id);
-  const rendered = await renderVst3Midi(instanceId, notes, durationSec, sampleRate, signal);
+  const rendered = isolate
+    ? await withVstRenderInstance(vsti, sampleRate, (id) =>
+        renderVst3Midi(id, notes, durationSec, sampleRate, signal, true, renderMidiControls(track.midiClip!, localStartSec, durationSec))
+      )
+    : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal);
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);

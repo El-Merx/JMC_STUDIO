@@ -32,8 +32,19 @@ export interface OfflineTrackSource extends TrackRouteInput {
   right?: Float32Array;
   /** Blockwise source reader for O(blockSize) streaming on long sessions. */
   readBlock?: (startFrame: number, frameCount: number, outL: Float32Array, outR: Float32Array) => void;
+  /** Optional timeline start offset in seconds (used for MIDI clip alignment). */
+  startSec?: number;
+  /** Optional explicit mixed DSP + VST3 insert order. */
+  inserts?: readonly ChannelInsertItem[];
   /** Optional legacy 3-band EQ preserved when rendering through SIGNAL graph. */
   legacyEq?: { lowDb: number; midDb: number; highDb: number };
+  /** Optional legacy native channel FX (reverb, compressor, delay) preserved in master export. */
+  legacyNativeFx?: {
+    reverbMix?: number;
+    reverbRoom?: 'small_room' | 'hall' | 'plate';
+    compressor?: { enabled: boolean; thresholdDb: number; ratio: number; attackMs: number; releaseMs: number; makeupGainDb: number };
+    delay?: { enabled: boolean; timeMs: number; feedback: number; mix: number };
+  };
   /** Optional automation lanes (volume/pan) evaluated per block. */
   automationLanes?: readonly AutomationLane[];
   /** Optional MIDI clip & VSTi slot for virtual instrument synthesis. */
@@ -45,6 +56,7 @@ export interface OfflineMixOptions {
   sampleRate: number;
   totalFrames: number;
   blockSize?: number;
+  timelineStartSec?: number;
   tracks: readonly OfflineTrackSource[];
   buses?: readonly MixBusConfig[];
   masterVolume?: number;
@@ -135,12 +147,73 @@ function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
       },
     });
   }
+  const fx = t.legacyNativeFx;
+  if (fx?.compressor?.enabled) {
+    slots.push({
+      id: `__legacy_comp_${t.id}`,
+      type: 'compressor',
+      enabled: true,
+      dryWet: 100,
+      params: {
+        thresholdDb: fx.compressor.thresholdDb,
+        ratio: fx.compressor.ratio,
+        attackMs: fx.compressor.attackMs,
+        releaseMs: fx.compressor.releaseMs,
+        makeupDb: fx.compressor.makeupGainDb,
+      },
+    });
+  }
+  if (fx?.delay?.enabled && (fx.delay.mix ?? 0) > 0) {
+    slots.push({
+      id: `__legacy_delay_${t.id}`,
+      type: 'delay',
+      enabled: true,
+      dryWet: Math.max(0, Math.min(100, fx.delay.mix)),
+      params: {
+        timeMs: fx.delay.timeMs,
+        feedback: Math.max(0, Math.min(0.95, fx.delay.feedback / 100)),
+      },
+    });
+  }
   for (const s of t.dspSlots) slots.push(s);
+  if (fx?.reverbMix && fx.reverbMix > 0) {
+    const roomSize = fx.reverbRoom === 'hall' ? 0.84 : fx.reverbRoom === 'plate' ? 0.72 : 0.45;
+    const damping = fx.reverbRoom === 'hall' ? 0.35 : fx.reverbRoom === 'plate' ? 0.25 : 0.55;
+    slots.push({
+      id: `__legacy_rev_${t.id}`,
+      type: 'reverb',
+      enabled: true,
+      dryWet: Math.max(0, Math.min(100, fx.reverbMix)),
+      params: {
+        roomSize,
+        damping,
+        preDelayMs: fx.reverbRoom === 'hall' ? 22 : fx.reverbRoom === 'plate' ? 10 : 6,
+      },
+    });
+  }
   return slots;
 }
 
+function trackFaderAt(t: OfflineTrackSource, blockTimeSec: number): { trackVol: number; trackPan: number } {
+  let trackVol = t.volume;
+  let trackPan = t.pan;
+  if (t.automationLanes?.length) {
+    for (const lane of t.automationLanes) {
+      if (!lane.enabled || !lane.points.length) continue;
+      if (lane.target === 'volume') {
+        const v = evaluateAutomation(lane, blockTimeSec);
+        if (v !== null) trackVol = v > 2 ? v / 80 : v;
+      } else if (lane.target === 'pan') {
+        const v = evaluateAutomation(lane, blockTimeSec);
+        if (v !== null) trackPan = Math.max(-1, Math.min(1, v));
+      }
+    }
+  }
+  return { trackVol, trackPan };
+}
+
 function activeFxVstSlots(slots: readonly VstPluginSlot[] | undefined): VstPluginSlot[] {
-  return (slots ?? []).filter((v) => v.enabled && !v.bypassed && !v.missingOnSystem && !v.isInstrument && (v.dryWet ?? 100) > 0);
+  return (slots ?? []).filter((v) => v.enabled && !v.bypassed && !v.isInstrument && (v.dryWet ?? 100) > 0);
 }
 
 /**
@@ -452,6 +525,11 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     if (trackHasVsti && opts.renderVstiTrack) {
       const synth = await opts.renderVstiTrack(t, totalFrames, fs, opts.signal);
       if (synth) {
+        if (!workL && !workR && t.readBlock) {
+          workL = new Float32Array(totalFrames);
+          workR = new Float32Array(totalFrames);
+          readTrackSource(t, 0, totalFrames, workL, workR);
+        }
         if (!workL || !workR) {
           workL = synth.left;
           workR = synth.right;
@@ -471,29 +549,81 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       }
     }
 
-    // 1b. Execute per-track VST3 FX chain in strict order
+    // 1b. Execute per-track VST3 FX chain (or mixed DSP+VST3 insert order) in strict order
     const fxSlots = activeFxVstSlots(t.vstSlots);
     let updatedVstSlots = t.vstSlots;
+    const orderedTrack = t.inserts?.length ? t.inserts : undefined;
     if (fxSlots.length > 0 && opts.processVstChain) {
       if (!workL || !workR) {
         workL = new Float32Array(totalFrames);
         workR = new Float32Array(totalFrames);
         if (t.readBlock) t.readBlock(0, totalFrames, workL, workR);
       }
-      const processed = await opts.processVstChain(
-        `track:${t.id}`,
-        fxSlots,
-        workL,
-        workR,
-        fs,
-        opts.signal
-      );
-      workL = processed.left;
-      workR = processed.right;
+      let chainLatency = 0;
+      if (orderedTrack) {
+        const rack = new SignalDspRack(fs);
+        const sidechain = opts.tracks.find((source) => source.id === t.sidechainSourceTrackId);
+        const effectiveDsp = buildEffectiveTrackDsp(t);
+        const legacyBefore = effectiveDsp.filter((slot) => !t.dspSlots.includes(slot) && slot.id !== `__legacy_rev_${t.id}`);
+        const legacyAfter = effectiveDsp.filter((slot) => slot.id === `__legacy_rev_${t.id}`);
+        const nativeSlots = [...legacyBefore, ...t.dspSlots, ...legacyAfter];
+        const nativeLatency = SignalDspRack.totalLatencySamples(nativeSlots);
+        if (nativeLatency) {
+          const paddedL = new Float32Array(workL.length + nativeLatency);
+          const paddedR = new Float32Array(workR.length + nativeLatency);
+          paddedL.set(workL);
+          paddedR.set(workR);
+          workL = paddedL;
+          workR = paddedR;
+        }
+        const runDsp = (slotsToRun: SignalDspSlot[]) => {
+          const scL = sidechain ? new Float32Array(blockSize) : null;
+          const scR = sidechain ? new Float32Array(blockSize) : null;
+          const scMono = sidechain ? new Float32Array(blockSize) : null;
+          for (let pos = 0; pos < workL!.length; pos += blockSize) {
+            const n = Math.min(blockSize, workL!.length - pos);
+            let sc: Float32Array | undefined;
+            if (sidechain && scL && scR && scMono) {
+              readTrackSource(sidechain, pos, n, scL, scR);
+              for (let i = 0; i < n; i++) scMono[i] = 0.5 * (scL[i] + scR[i]);
+              sc = scMono.subarray(0, n);
+            }
+            rack.processBlock(workL!.subarray(pos, pos + n), workR!.subarray(pos, pos + n), slotsToRun, sc);
+          }
+        };
+        const vstById = new Map(fxSlots.map((slot) => [slot.instanceId, slot]));
+        if (legacyBefore.length) runDsp(legacyBefore);
+        for (const insert of orderedTrack) {
+          if (insert.kind === 'dsp') {
+            if (insert.dsp.enabled) runDsp([insert.dsp]);
+          } else {
+            const slot = vstById.get(insert.vst.instanceId);
+            if (!slot) continue;
+            const processed = await opts.processVstChain(`track:${t.id}`, [slot], workL, workR, fs, opts.signal);
+            workL = processed.left;
+            workR = processed.right;
+            chainLatency += processed.appliedLatencySamples;
+          }
+        }
+        if (legacyAfter.length) runDsp(legacyAfter);
+        chainLatency += nativeLatency;
+      } else {
+        const processed = await opts.processVstChain(
+          `track:${t.id}`,
+          fxSlots,
+          workL,
+          workR,
+          fs,
+          opts.signal
+        );
+        workL = processed.left;
+        workR = processed.right;
+        chainLatency = processed.appliedLatencySamples;
+      }
       // Record exact applied latency (0 if host already compensated, >0 if uncompensated for DAG PDC)
       updatedVstSlots = fxSlots.map((slot, idx) => ({
         ...slot,
-        latencySamples: idx === 0 ? processed.appliedLatencySamples : 0,
+        latencySamples: idx === 0 ? chainLatency : 0,
       }));
     }
 
@@ -503,6 +633,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       right: workR ?? t.right,
       readBlock: workL ? undefined : t.readBlock,
       vstSlots: updatedVstSlots,
+      ...(orderedTrack && fxSlots.length > 0 ? { dspSlots: [], legacyEq: undefined, legacyNativeFx: undefined } : {}),
     });
   }
 
@@ -577,7 +708,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         busAccumL.get(key)!.fill(0, 0, n);
         busAccumR.get(key)!.fill(0, 0, n);
       }
-      const blockTimeSec = pos / fs;
+      const blockTimeSec = (opts.timelineStartSec ?? 0) + pos / fs;
 
       for (const t of activeTracks) {
         readTrackSource(t, pos, n, blkL, blkR);
@@ -596,20 +727,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         if (effDsp.length > 0) {
           trackRacks.get(t.id)!.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
         }
-        let trackVol = t.volume;
-        let trackPan = t.pan;
-        if (t.automationLanes?.length) {
-          for (const lane of t.automationLanes) {
-            if (!lane.enabled || !lane.points.length) continue;
-            if (lane.target === 'volume') {
-              const v = evaluateAutomation(lane, blockTimeSec);
-              if (v !== null) trackVol = v > 2 ? v / 80 : v;
-            } else if (lane.target === 'pan') {
-              const v = evaluateAutomation(lane, blockTimeSec);
-              if (v !== null) trackPan = Math.max(-1, Math.min(1, v));
-            }
-          }
-        }
+        const { trackVol, trackPan } = trackFaderAt(t, blockTimeSec);
         const [panL, panR] = equalPowerPanGains(trackPan);
         const gainL = trackVol * panL;
         const gainR = trackVol * panR;
@@ -749,9 +867,10 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         }
       }
       if (effDsp.length > 0) rack.processBlock(blkL.subarray(0, n), blkR.subarray(0, n), effDsp, sc);
-      const [panL, panR] = equalPowerPanGains(t.pan);
-      const gainL = t.volume * panL;
-      const gainR = t.volume * panR;
+      const { trackVol, trackPan } = trackFaderAt(t, (opts.timelineStartSec ?? 0) + pos / fs);
+      const [panL, panR] = equalPowerPanGains(trackPan);
+      const gainL = trackVol * panL;
+      const gainR = trackVol * panR;
 
       (t.auxSends ?? []).forEach((send, idx) => {
         if (!send.enabled || !busMap.has(send.busId) || send.level <= 0) return;
@@ -761,7 +880,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         const accL = nodeBufL.get(send.busId)!;
         const accR = nodeBufR.get(send.busId)!;
         const sendNorm = send.level > 1 ? send.level / 100 : send.level;
-        const lvl = sendNorm * (send.preFader ? 1 : t.volume);
+        const lvl = sendNorm * (send.preFader ? 1 : trackVol);
         for (let i = 0; i < n; i++) { accL[pos + i] += dlyL[i] * lvl; accR[pos + i] += dlyR[i] * lvl; }
       });
 
