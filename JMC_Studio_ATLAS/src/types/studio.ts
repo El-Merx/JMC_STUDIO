@@ -251,6 +251,7 @@ export interface ExportVisualSettings {
 export interface ExportConfig {
   renderEngine?: 'auto'|'nvenc'|'qsv'|'amf'|'cpu'|'precise';
   includeMixWav?:boolean;
+  gpuCompose?:boolean;
   audioFormat?: ExportAudioFormat;
   realtimePluginRender?: boolean;
   scope?: import('../utils/avRange').ExportScope;

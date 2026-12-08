@@ -151,7 +151,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem native/bin/*.exe | Format-Table Name,Length | Out-File ../ci-evidence/native-cpp-binaries.txt
           # Verify PE x64 headers & --version of MSVC x64 unified binaries
-          foreach($bin in @('native/bin/jmc-audio-engine.exe','native/bin/jmc-vst3-scanner.exe','native/bin/jmc-vst3-unified-test.exe')) {
+          foreach($bin in @('native/bin/jmc-audio-engine.exe','native/bin/jmc-vst3-scanner.exe','native/bin/jmc-vst3-unified-test.exe','native/bin/jmc-video-compositor.exe')) {
             if (!(Test-Path $bin)) { throw "Missing MSVC x64 binary: $bin" }
             $bytes = [System.IO.File]::ReadAllBytes($bin)
             $peOff = [BitConverter]::ToInt32($bytes, 0x3C)

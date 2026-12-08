@@ -21,7 +21,7 @@ export function decodeDimensions(w:number,h:number,tileW:number,tileH:number,zoo
 type Source={id:number;trackId:number;first:number;end:number;width:number;height:number;next:number;batch:Uint8Array|null;batchStart:number;batchCount:number};
 async function nextFrame(s:Source,i:number,base:string,fps:number,signal?:AbortSignal){const local=i-s.first;if(local!==s.next)throw Error('Reloj de fuente fuera de orden.');const size=s.width*s.height*4;if(!s.batch||local>=s.batchStart+s.batchCount){const n=Math.min(4,s.end-i,Math.floor(cap/size));const r=await request(`${base}/frames/${s.id}?start=${local}&count=${n}`,{},signal);const b=new Uint8Array(await r.arrayBuffer());if(b.byteLength!==n*size)throw Error('Lote de fuente incompleto.');s.batch=b;s.batchStart=local;s.batchCount=n;}const off=(local-s.batchStart)*size;s.next++;return new VideoFrame(s.batch.subarray(off,off+size),{format:'RGBA',codedWidth:s.width,codedHeight:s.height,timestamp:frameClock(i,fps)});}
 export type VelocityTile={id:number;x:number;y:number;width:number;height:number;fit:'cover'|'contain';zoom:number;mirrored:boolean;visualFx?:ReturnType<typeof effectiveVisualFx>};
-export type VelocityPlan={background:string;radius:number;logo:boolean;tiles:VelocityTile[]};
+export type VelocityPlan={background:string;radius:number;logo:boolean;gpuCompose?:boolean;tiles:VelocityTile[]};
 /** Explicit parity matrix: checks whether active Visual FX are 100% expressible in FFmpeg tileVisualFxFilters without Canvas. */
 export function isVelocityCompatibleFx(value:unknown):boolean{
  if(!hasVisualFx(value))return true;
@@ -57,7 +57,7 @@ export function velocityPlan(tiles:ReturnType<typeof compositionTiles>,visual:Ex
  return {background,radius,logo:!!visual.showLogo,tiles:result};
 }
 type NativeResult={frames:number;fps:number;duration:number;videoDuration:number;audioDuration:number;videoRate:number;audioRate:number;encoder:string};
-type VelocityStatus={state:'running'|'done'|'failed';result?:NativeResult&{route:string;wallSeconds:number;processFps:number};message?:string};
+type VelocityStatus={state:'running'|'done'|'failed';result?:NativeResult&{route:string;wallSeconds:number;processFps:number;gpuFallback?:string};message?:string};
 async function waitVelocity(base:string,plan:VelocityPlan,signal?:AbortSignal):Promise<VelocityStatus>{
  await request(base+'/velocity',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(plan)},signal);
  for(;;){
@@ -90,13 +90,13 @@ export async function exportNativeVideo(o:ExportOptions,route:'auto'|'canvas'='a
  const direct=route==='auto'&&['nvenc','qsv','amf','cpu'].includes(selected.encoder)?velocityPlan(tiles,config.visual,width,height,scope,fps,count,true):null;
  if(direct){
   timing('video',0,count);
-  const status=await waitVelocity(base,direct,signal);
+  const status=await waitVelocity(base,{...direct,gpuCompose:Boolean(config.gpuCompose)},signal);
   if(status.state==='done'&&status.result){
    const r=status.result;timing('video',count,count);timing('finalize',0,1);
    const blob=await (await request(base+'/download',{},signal)).blob();
    if(!blob.size)throw Error('VELOCITY devolvió un video vacío.');
    onProgress(100);
-   return {blob,extension:'mp4',warnings:[...(selected.compatibility?['NVENC: FFmpeg de compatibilidad activo.']:[]),'Ruta VELOCITY: composición FFmpeg sin transferencia de fotogramas RGBA.',`Native Render: ${r.encoder.toUpperCase()}, ${r.frames} fotogramas a ${r.fps} FPS verificados por FFprobe; video ${r.videoDuration.toFixed(3)} s, audio ${r.audioDuration.toFixed(3)} s.`,`${r.processFps.toFixed(2)} FPS de proceso VELOCITY; ${r.wallSeconds.toFixed(2)} s de composición/codificación.`,...(selected.attempts.length?['Fallback de codificador informativo; consultar logs/render.']:[])],actualVideoBitsPerSecond:r.videoRate,actualAudioBitsPerSecond:r.audioRate};
+   return {blob,extension:'mp4',warnings:[...(selected.compatibility?['NVENC: FFmpeg de compatibilidad activo.']:[]),r.route==='d3d11'?'Ruta D3D11 experimental: texturas reutilizadas, transferencia RGBA.':'Ruta VELOCITY: composición FFmpeg sin transferencia de fotogramas RGBA.',...(r.gpuFallback?[r.gpuFallback]:[]),`Native Render: ${r.encoder.toUpperCase()}, ${r.frames} fotogramas a ${r.fps} FPS verificados por FFprobe; video ${r.videoDuration.toFixed(3)} s, audio ${r.audioDuration.toFixed(3)} s.`,`${r.processFps.toFixed(2)} FPS de proceso ${r.route}; ${r.wallSeconds.toFixed(2)} s de composición/codificación.`,...(selected.attempts.length?['Fallback de codificador informativo; consultar logs/render.']:[])],actualVideoBitsPerSecond:r.videoRate,actualAudioBitsPerSecond:r.audioRate};
   }
   if(status.state!=='failed')throw Error('Resultado VELOCITY incompleto.');
   velocityFallback='VELOCITY no completó el render; se utilizó Canvas. Consultar logs/render.';

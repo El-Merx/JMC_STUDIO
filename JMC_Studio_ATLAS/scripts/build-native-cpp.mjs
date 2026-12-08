@@ -17,7 +17,8 @@ if (ifMissing && !crossWin && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc
   && fs.existsSync(path.join(nativeDir, 'vst3', 'test-bundles', 'JMC_Latency_Test_Plugin.vst3'))
   && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-signal-engine')))
   && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-vst3-scanner')))
-  && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-audio-engine')))) {
+  && fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-audio-engine')))
+  && (!isWin || fs.existsSync(path.join(nativeDir, 'bin', exe('jmc-video-compositor'))))) {
   process.exit(0);
 }
 
@@ -59,6 +60,7 @@ for (const comp of ['vst3', 'signal', 'engine']) {
   const buildArgs = ['--build', build, '--config', 'Release', '-j', jobs];
   if (comp === 'engine') {
     buildArgs.push('--target', 'jmc-vst3-scanner', 'jmc-vst3-unified-test', 'jmc-audio-engine');
+    if(isWin&&!crossWin)buildArgs.push('jmc-video-compositor');
   }
   run('cmake', buildArgs);
 }

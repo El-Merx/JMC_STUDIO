@@ -345,7 +345,8 @@ export function velocityDecodeArgs(s, mask) {
 }
 
 /** Isolated encode+mux stage for NVENC compatibility mode (reads raw yuv420p from pipe:0 + local WAV). */
-export function velocityEncodePipeArgs(s, out) {
+export function velocityEncodePipeArgs(s, out, pixelFormat='yuv420p') {
+  if(!['rgba','yuv420p'].includes(pixelFormat))throw Error('Formato de entrada inválido.');
   validateVelocity(s);
   const duration = s.count / s.fps;
   return [
@@ -357,7 +358,7 @@ export function velocityEncodePipeArgs(s, out) {
     '-f',
     'rawvideo',
     '-pixel_format',
-    'yuv420p',
+    pixelFormat,
     '-video_size',
     `${s.width}x${s.height}`,
     '-framerate',

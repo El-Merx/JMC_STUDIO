@@ -15,7 +15,7 @@ const int=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
 function requireValue(test,message){if(!test)throw Object.assign(Error(message),{statusCode:400});}
 export function validateRender(p){requireValue(p&&int(p.width,240,MAX_VELOCITY_DIM)&&int(p.height,240,MAX_VELOCITY_DIM)&&p.width%2===0&&p.height%2===0&&[24,30,60].includes(p.fps)&&int(p.count,1,p.fps*MAX_VELOCITY_SECONDS)&&int(p.videoRate,100000,120000000)&&int(p.audioRate,64000,512000)&&['auto','nvenc','qsv','amf','cpu'].includes(p.encoder),'Configuración de render no válida.');return {width:p.width,height:p.height,fps:p.fps,count:p.count,videoRate:p.videoRate,audioRate:p.audioRate,encoder:p.encoder};}
 export function validateSource(p,config){requireValue(p&&int(p.width,2,MAX_VELOCITY_DIM)&&int(p.height,2,MAX_VELOCITY_DIM)&&p.width*p.height*4<=MAX_BATCH&&int(p.count,1,config.count)&&typeof p.offset==='number'&&Number.isFinite(p.offset)&&Math.abs(p.offset)<=MAX_VELOCITY_SECONDS,'Fuente de video inválida.');return {width:p.width,height:p.height,count:p.count,offset:p.offset};}
-export function decoderArgs(file,p,fps){return [...prefix,'-threads','2','-protocol_whitelist','file,pipe','-format_whitelist','matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,flv,ogg','-i',file,'-map','0:v:0','-an','-sn','-dn','-filter_threads','1','-vf',`setpts=PTS-STARTPTS-(${p.offset.toFixed(9)})/TB,fps=fps=${fps}:start_time=0:round=up,tpad=stop_mode=clone:stop=-1,scale=${p.width}:${p.height}:flags=bicubic,format=rgba`,'-frames:v',String(p.count),'-c:v','rawvideo','-threads','1','-f','rawvideo','pipe:1'];}
+export function decoderArgs(file,p,fps,threads=2){return [...prefix,'-threads',String(threads),'-protocol_whitelist','file,pipe','-format_whitelist','matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,flv,ogg','-i',file,'-map','0:v:0','-an','-sn','-dn','-filter_threads','1','-vf',`setpts=PTS-STARTPTS-(${p.offset.toFixed(9)})/TB,fps=fps=${fps}:start_time=0:round=up,tpad=stop_mode=clone:stop=-1,scale=${p.width}:${p.height}:flags=bicubic,format=rgba`,'-frames:v',String(p.count),'-c:v','rawvideo','-threads','1','-f','rawvideo','pipe:1'];}
 const encoders={nvenc:'h264_nvenc',qsv:'h264_qsv',amf:'h264_amf',cpu:'libx264'};
 function codecArgs(kind,p){return ['-c:v',encoders[kind],...(kind==='nvenc'?['-preset','p4','-rc','vbr']:kind==='qsv'?['-preset','veryfast']:kind==='amf'?[]:['-preset','veryfast','-threads','4']),'-b:v',String(p.videoRate),'-maxrate',String(p.videoRate*2),'-bufsize',String(p.videoRate*2),'-g',String(p.fps*2),'-pix_fmt',(kind==='qsv'||kind==='amf')?'nv12':'yuv420p'];}
 export function encoderArgs(p,kind,out){return [...prefix,'-f','rawvideo','-pixel_format','rgba','-video_size',`${p.width}x${p.height}`,'-framerate',String(p.fps),'-i','pipe:0','-an','-filter_threads','2',...codecArgs(kind,p),'-frames:v',String(p.count),'-movflags','+faststart',out];}
@@ -59,7 +59,33 @@ async function runIsolatedVelocityPipe(job,s,output,mask){
  const piped=pipeline(dec.c.stdout,enc.c.stdin).catch(err=>{try{dec.c.kill('SIGKILL');}catch{}try{enc.c.kill('SIGKILL');}catch{}throw err;});
  await Promise.all([piped,dec.done,enc.done]);
 }
-export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;let busyRequest=false;const jobs=new Map();
+async function runD3D11Velocity(job,s,body,output,warp=false){
+ if(process.platform!=='win32'||s.logo||s.tiles.some(t=>t.visualFx)||s.overlays?.length)throw Error('Diseño no compatible con Direct3D 11.');
+ const entries=body.tiles.map((t,i)=>({tile:s.tiles[i],source:job.sources.get(String(t.id))}));
+ const bytes=entries.reduce((n,{source})=>n+source.width*source.height*4,0);
+ if(bytes+2*s.width*s.height*4>128*1024*1024)throw Error('Presupuesto de texturas excedido.');
+ const exe=fileURLToPath(new URL('../native/bin/jmc-video-compositor.exe',import.meta.url));
+ const flags=warp?['--warp']:[];
+ await execute(exe,[...flags,'--probe'],{timeout:10000,job});
+ const args=[...flags,'--compose','--canvas',[s.width,s.height,s.count,s.background.slice(1),s.radius??0].join(',')];
+ for(const {tile:t,source:q} of entries)args.push('--tile',[t.x,t.y,t.width,t.height,q.width,q.height,t.fit==='cover'?1:0,t.zoom,t.mirrored?1:0].join(','));
+ const all=[];let piped,watchdog;
+ const start=(...a)=>{const p=child(job,...a);all.push(p);return p;};
+ const abort=()=>{for(const p of all){try{p.c.kill('SIGKILL');}catch{}p.c.stdin?.destroy();p.c.stdout?.destroy();}};
+ try{
+  const comp=start(exe,args,['pipe','pipe','pipe']);
+  const enc=start(job.encoderExe||job.bin.ff,velocityEncodePipeArgs(s,output,'rgba'),['pipe','ignore','pipe']);
+  const dec=entries.map(({source:q})=>{const p=start(job.bin.ff,decoderArgs(q.file,q,s.fps,1),['ignore','pipe','pipe']);return {reader:new ExactReader(p.c.stdout),bytes:q.width*q.height*4};});
+  const failures=all.map(p=>p.done.catch(e=>{abort();throw e;}));for(const f of failures)f.catch(()=>{});
+  piped=pipeline(comp.c.stdout,enc.c.stdin).catch(e=>{abort();throw e;});piped.catch(()=>{});
+  watchdog=setTimeout(abort,1800000);
+  for(let i=0;i<s.count;i++){if(job.cancelled)throw Error('Render cancelado.');const frame=await Promise.all(dec.map(d=>d.reader.take(d.bytes)));for(const b of frame)await writeFrames(comp.c.stdin,b);}
+  comp.c.stdin.end();
+  for(const d of dec){const end=await d.reader.it.next();if(!end.done||d.reader.rest.length)throw Error('Fuente D3D11 excede número de fotogramas.');}
+  await Promise.all([...failures,piped]);
+ }catch(e){abort();await Promise.race([Promise.allSettled([...all.map(p=>p.done),...(piped?[piped]:[])]),new Promise(r=>setTimeout(r,3000).unref())]);await rm(output,{force:true}).catch(()=>{});throw e;}finally{clearTimeout(watchdog);}
+}
+export function nativeRenderApi(root,{unifiedEngine=null,d3d11TestWarp=false}={}){let current=null;let busyRequest=false;const jobs=new Map();
  async function remove(j){if(j.removing)return j.removing;j.cancelled=true;j.removing=(async()=>{const waits=[...j.pending];for(const c of j.children){waits.push(new Promise(r=>c.once('close',r)));try{c.kill('SIGKILL');}catch{}c.stdin?.destroy();c.stdout?.destroy();}await Promise.race([Promise.allSettled(waits),new Promise(r=>setTimeout(r,3000).unref())]);if(j.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150}).catch(()=>{});jobs.delete(j.id);if(current===j)current=null;})();return j.removing;}
  function expire(){const j=current;if(j&&Date.now()-j.touched>10*60*1000)void remove(j);}
  const timer=setInterval(expire,60000);timer.unref();void cleanAtlasJobs(root).catch(()=>{});
@@ -139,8 +165,9 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
     if(mask)await writeFile(mask,roundedMask(s));
     const output=path.join(j.dir,'velocity.mp4'),start=performance.now();
     let isolated=Boolean(j.encoderExe&&j.encoderExe!==j.bin.ff);
-    let encoderFallback;
-    try {
+    let encoderFallback,gpuFallback,gpuUsed=false;
+    if(body.gpuCompose===true){try{await runD3D11Velocity(j,s,body,output,d3d11TestWarp);verifyOutput(await inspect(j.bin,output,j),j.p);gpuUsed=true;}catch(e){if(j.cancelled)throw e;gpuFallback='Direct3D 11 no disponible para este diseño; se utilizó VELOCITY. '+String(e.message||e).slice(0,220);await rm(output,{force:true}).catch(()=>{});}}
+    if(!gpuUsed)try {
      if(isolated)await runIsolatedVelocityPipe(j,s,output,mask);
      else await execute(j.bin.ff,velocityArgs(s,output,mask),{timeout:1800000,job:j});
     } catch (error) {
@@ -154,7 +181,7 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
     const seconds=(performance.now()-start)/1000;
     const result=verifyOutput(await inspect(j.bin,output,j),j.p);
     if(j.cancelled)return;
-    j.output=output;j.result={...result,encoder:j.kind,route:isolated?'velocity-isolated':'velocity',wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds),...(encoderFallback?{encoderFallback}:{})};
+    j.output=output;j.result={...result,encoder:j.kind,route:gpuUsed?'d3d11':isolated?'velocity-isolated':'velocity',...(gpuFallback?{gpuFallback}:{}),wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds),...(encoderFallback?{encoderFallback}:{})};
     j.finalized=true;j.velocity={state:'done',result:j.result};
    }catch(e){if(!j.cancelled)j.velocity={state:'failed',message:String(e.message||e)};}})();
    j.pending.add(task);task.finally(()=>j.pending.delete(task)).catch(()=>{});

@@ -112,3 +112,13 @@ set_target_properties(jmc-audio-engine PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY_RELEASE ${JMC_OUT}
   RUNTIME_OUTPUT_DIRECTORY_DEBUG ${JMC_OUT}
 )
+
+# Isolated D3D11 compositor, no graphics dependencies on the audio executable.
+if(WIN32 AND MSVC)
+  add_executable(jmc-video-compositor video_compositor_main.cpp)
+  target_link_libraries(jmc-video-compositor PRIVATE d3d11 d3dcompiler)
+  set_target_properties(jmc-video-compositor PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${JMC_OUT}
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${JMC_OUT}
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${JMC_OUT})
+endif()

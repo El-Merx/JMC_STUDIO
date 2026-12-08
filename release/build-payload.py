@@ -60,13 +60,14 @@ def main() -> None:
     for exe in (
         'jmc-native-core.exe',
         'jmc-audio-engine.exe',
+        'jmc-video-compositor.exe',
         'jmc-vst3-scanner.exe',
         'jmc-vst3-unified-test.exe',
         'jmc-signal-engine.exe',
         'jmc-vst3-host.exe',
     ):
         src_exe = APP / 'native/bin' / exe
-        if exe in ('jmc-native-core.exe', 'jmc-audio-engine.exe', 'jmc-vst3-scanner.exe') and not src_exe.is_file():
+        if exe in ('jmc-native-core.exe', 'jmc-audio-engine.exe', 'jmc-vst3-scanner.exe', 'jmc-video-compositor.exe') and not src_exe.is_file():
             raise SystemExit(f'Missing required native binary: {src_exe}')
         if src_exe.is_file():
             shutil.copy2(src_exe, dest / 'native/bin' / exe)

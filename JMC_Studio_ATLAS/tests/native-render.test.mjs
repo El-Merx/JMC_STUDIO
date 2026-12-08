@@ -34,7 +34,7 @@ test('VELOCITY resolves server-owned source IDs, ignoring client paths and offse
  assert.equal(velocitySpec({...job,kind:'amf'},body).encoder,'amf');assert.throws(()=>velocitySpec({...job,kind:'invalid'},body));assert.throws(()=>velocitySpec({...job,sources:new Map([['0',{file:'x',offset:0,count:1,read:0}]])},body));
 });
 test('VELOCITY API: direct CPU MP4, malformed request rejection, download and cleanup',{skip:!available,timeout:120000},async()=>{
- const root=await mkdtemp(path.join(tmpdir(),'atlas-velocity-api-')),api=nativeRenderApi(path.join(root,'jobs'));
+ const root=await mkdtemp(path.join(tmpdir(),'atlas-velocity-api-')),api=nativeRenderApi(path.join(root,'jobs'),{d3d11TestWarp:process.platform==='win32'});
  const server=http.createServer((req,res)=>api.handle(req,res,new URL(req.url,'http://localhost')).catch(e=>{res.writeHead(e.statusCode||500,{'Content-Type':'application/json'});res.end(JSON.stringify({message:e.message}));}));
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const url='http://127.0.0.1:'+server.address().port+'/api/native-render';let id;
  const call=async(s='',method='GET',body)=>{const r=await fetch(url+s,{method,body});if(!r.ok)throw Error(await r.text());return r;};
@@ -52,6 +52,12 @@ test('VELOCITY API: direct CPU MP4, malformed request rejection, download and cl
   assert.equal(state?.state,'done',JSON.stringify(state));assert.equal(state.result.route,'velocity');assert.equal(state.result.frames,30);
   assert.ok((await (await call(base+'/download')).arrayBuffer()).byteLength>1000);
   await assert.rejects(call(base+'/frames/0?start=0&count=1'));await call(base,'DELETE');id=null;assert.equal(api.active(),false);
+  id=(await (await call('','POST',JSON.stringify(config))).json()).id;const gpu='/'+id;
+  await call(gpu+'/source/0?w=320&h=240&count=30&offset=0.5','PUT',await readFile(source));await call(gpu+'/audio','PUT',await readFile(wav));
+  await call(gpu+'/velocity','POST',JSON.stringify({...spec,logo:false,gpuCompose:true}));
+  for(let i=0;i<120;i++){state=await (await call(gpu+'/velocity')).json();if(state.state!=='running')break;await new Promise(r=>setTimeout(r,250));}
+  assert.equal(state?.state,'done',JSON.stringify(state));assert.equal(state.result.route,process.platform==='win32'?'d3d11':'velocity',JSON.stringify(state));assert.equal(state.result.frames,30);
+  assert.ok((await (await call(gpu+'/download')).arrayBuffer()).byteLength>1000);await call(gpu,'DELETE');id=null;assert.equal(api.active(),false);
  }finally{if(id)await call('/'+id,'DELETE').catch(()=>{});await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
 });
 
@@ -85,3 +91,5 @@ test('4.1.6: preview proxy preserves original duration, removes audio and bounds
   assert.deepEqual(await readdir(path.join(root,'jobs')),[],'failed decode must also clean up');
  }finally{await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
 });
+
+test('4.1.6 D3D11 WARP: persistent tiles, mirror, background and truncated input',()=>{if(process.platform!=='win32')return;const exe=path.resolve('native/bin/jmc-video-compositor.exe');const args=['--warp','--compose','--canvas','10,4,2,112233,0','--tile','0,0,4,4,2,2,1,1,1','--tile','6,0,4,4,2,2,1,1,0'];const l=Buffer.from([255,0,0,255,0,0,255,255,255,0,0,255,0,0,255,255]),r=Buffer.from(Array.from({length:4},()=>[0,255,0,255]).flat());const input=Buffer.concat([l,r,l,r]);const result=spawnSync(exe,args,{input,timeout:30000,maxBuffer:1024*1024});assert.equal(result.status,0,String(result.stderr));assert.equal(result.stdout.length,320);assert.deepEqual([...result.stdout.subarray(0,4)],[0,0,255,255]);assert.deepEqual([...result.stdout.subarray(12,16)],[255,0,0,255]);assert.deepEqual([...result.stdout.subarray(16,20)],[17,34,51,255]);assert.deepEqual([...result.stdout.subarray(24,28)],[0,255,0,255]);assert.deepEqual(result.stdout.subarray(0,160),result.stdout.subarray(160));assert.notEqual(spawnSync(exe,args,{input:input.subarray(0,3),timeout:30000}).status,0);});

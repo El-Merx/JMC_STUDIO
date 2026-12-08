@@ -111,6 +111,7 @@ export function ExportModal({
   const [fps, setFps] = useState<ExportFps>(30);
   const [format, setFormat] = useState<ExportFormat>(defaultFormat);
   const [renderEngine,setRenderEngine]=useState<NonNullable<ExportConfig['renderEngine']>>('auto');
+  const [gpuCompose,setGpuCompose]=useState(false);
   const [nativeReady,setNativeReady]=useState<boolean|null>(null);
   useEffect(()=>{if(!open)return;const controller=new AbortController();setNativeReady(null);void nativeAvailability(controller.signal).then(v=>{if(!controller.signal.aborted)setNativeReady(v.available);});return ()=>controller.abort();},[open]);
 
@@ -604,13 +605,14 @@ export function ExportModal({
             ) : (
               <div className="flex flex-wrap items-center gap-2">
                 <label className="p4-mix-compare"><input type="checkbox" checked={includeMixWav} onChange={e=>setIncludeMixWav(e.target.checked)}/> Conservar WAV de la misma mezcla del video (para comparar audio)</label>
+                  <label className="flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" checked={gpuCompose} onChange={e=>setGpuCompose(e.target.checked)} disabled={format!=='mp4'||renderEngine==='precise'||isExporting}/> Direct3D 11 experimental (composición compatible, fallback automático)</label>
                 {mixWavReady&&<button type="button" onClick={onDownloadMixWav} className="px-3 py-2 rounded border border-[#4a5361]">Descargar WAV exacto del video</button>}
                 <button
                   type="button"
                   disabled={visualTracks.length === 0 || !canExportInThisBrowser || (format==='mp4'&&renderEngine!=='precise'&&nativeReady!==true)}
                   onClick={() =>
                     onStartExport({
-                      scope,includeMixWav,renderEngine,
+                      scope,includeMixWav,renderEngine,gpuCompose:gpuCompose&&format==='mp4'&&renderEngine!=='precise',
                       resolution,
                       quality,
                       fps,
