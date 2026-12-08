@@ -1689,7 +1689,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     ev.kind == RtMidiEvent::Kind::NoteOff ||
                     (ev.kind == RtMidiEvent::Kind::ControlChange &&
                      (ev.data1 == 123 || ev.data1 == 120 || (ev.data1 == 64 && ev.value <= 0.01f)));
-                if ((!masterCapture && monOn || isReleaseEvent) && t->instrument && t->instrument->isLoaded()) {
+                if (!masterCapture && (monOn || isReleaseEvent) && t->instrument && t->instrument->isLoaded()) {
                     t->instrument->enqueueMidiEvent(ev);
                     if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2212,6 +2212,7 @@ bool AudioGraphEngine::beginMasterCapture(const std::string& outPath,double star
         std::lock_guard<std::mutex> lk(graphMtx_);
         for(auto& t:tracks_){t->pdcDelay.reset();t->exportInstrumentPeak.store(0.0f);}
         masterCaptureExpected_=std::move(expected);
+        transportAnchorSample_.store(deviceSamplePos_.load(std::memory_order_relaxed),std::memory_order_release);
         // Run from project zero so notes and controller state before a selected range are preserved.
         const auto latency=std::max<int32_t>(0,maxGraphLatencySamples_.load());
         masterCaptureStart_=static_cast<int64_t>(std::llround(startSec*sr))+latency;

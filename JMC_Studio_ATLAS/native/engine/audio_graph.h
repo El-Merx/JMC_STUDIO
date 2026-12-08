@@ -421,6 +421,7 @@ public:
 
     bool beginMasterCapture(const std::string& outPath, double startSec, double endSec, std::vector<int32_t> expected, std::string& err);
     int64_t masterCaptureFrames() const noexcept { return masterCaptureFrames_.load(std::memory_order_acquire); }
+    bool masterCaptureInProgress() const noexcept {return masterCaptureActive_.load(std::memory_order_acquire);}
     bool masterCaptureDone() const noexcept { return masterCaptureDone_.load(std::memory_order_acquire); }
     bool finishMasterCapture(bool cancel, std::string& err);
 

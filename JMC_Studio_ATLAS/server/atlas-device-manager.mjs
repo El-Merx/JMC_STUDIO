@@ -22,7 +22,6 @@ import path from 'node:path';
 import { signalEnginePath, signalDevices } from './signal-core.mjs';
 import { createUnifiedEngineBridge } from './unified-engine-bridge.mjs';
 
-let masterCaptureBusy=false;
 const MAGIC_JMCP = 0x50434d4a; // "JMCP" LE
 const MAGIC_JMCK = 0x4b434d4a; // "JMCK" LE
 const MAGIC_JMCI = 0x49434d4a; // "JMCI" LE
@@ -64,6 +63,7 @@ export function createAtlasDeviceManager(opts = {}) {
     process.env.JMC_USER_BASE ||
     path.join(process.env.LOCALAPPDATA || os.homedir(), 'JMCStudioAtlas');
   let stagedClipDirectory;
+  let masterCaptureBusy=false,masterCaptureCancel=null,masterCaptureProgress=0;
   const stagedClips = new Map();
   const configFile = path.join(configDir, 'device-config.json');
 
@@ -1465,6 +1465,11 @@ export function createAtlasDeviceManager(opts = {}) {
   async function handle(req, res, url, extraSources = {}) {
     try {
       const p = url.pathname;
+      if(p==='/api/audio/unified/master-capture'&&req.method==='GET')return sendJson(res,200,{ok:true,busy:masterCaptureBusy,frames:masterCaptureProgress});
+      if(p==='/api/audio/unified/master-capture'&&req.method==='DELETE'){
+        masterCaptureCancel?.();return sendJson(res,200,{ok:true});
+      }
+      if(masterCaptureBusy && req.method==='POST' && p!=='/api/audio/unified/master-capture')return sendJson(res,409,{ok:false,error:'Captura maestra en curso.'});
       if (p === '/api/audio/device/status' && req.method === 'GET') {
         if (deviceSession.owner === 'legacy' && proc && proc.exitCode === null) sendCommand({ cmd: 'status' });
         return sendJson(res, 200, getStatus());
@@ -1547,11 +1552,11 @@ export function createAtlasDeviceManager(opts = {}) {
         const expected=Array.isArray(body.expected)?body.expected:[];
         if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start||end>3600||expected.length>128||expected.some(x=>!Number.isInteger(x)||x<0||x>2147483647))
           return sendJson(res,400,{ok:false,error:'Rango o pistas de captura inválidos.'});
-        if(masterCaptureBusy||!deviceSession.driverOpened||!unifiedBridge.isRunning())
+        if(masterCaptureBusy||deviceSession.owner!=='unified'||!deviceSession.driverOpened||!unifiedBridge.isRunning())
           return sendJson(res,409,{ok:false,error:'Dispositivo nativo no disponible o captura ocupada.'});
-        masterCaptureBusy=true;
+        masterCaptureBusy=true;masterCaptureProgress=0;
         let dir=null,started=false,aborted=false;
-        const cancel=()=>{if(!res.writableEnded)aborted=true;};
+        const cancel=()=>{if(!res.writableEnded)aborted=true;};masterCaptureCancel=cancel;
         res.once('close',cancel);
         try{
           dir=await mkdtemp(path.join(os.tmpdir(),'jmc-master-'));
@@ -1564,10 +1569,16 @@ export function createAtlasDeviceManager(opts = {}) {
             if(Date.now()>deadline)throw Error('Tiempo de espera agotado en captura nativa.');
             const state=await unifiedBridge.sendCommand({cmd:'master_capture_status'});
             if(!state?.ok)throw Error(state?.error||'Captura sin respuesta.');
+            masterCaptureProgress=Number(state.frames)||0;
             if(state.done)break;
             await new Promise(resolve=>setTimeout(resolve,200));
           }
-          if(aborted||res.destroyed)return;
+          if(aborted||res.destroyed){
+            const finished=await unifiedBridge.sendCommand({cmd:'master_capture_finish',cancel:true},{timeoutMs:15000});
+            if(!finished?.ok)throw Error(finished?.error||'No se pudo cancelar la captura.');
+            started=false;
+            if(!res.destroyed)sendJson(res,409,{ok:false,error:'Captura cancelada.'});return;
+          }
           const done=await unifiedBridge.sendCommand({cmd:'master_capture_finish',cancel:false},{timeoutMs:15000});
           started=false;
           if(!done?.ok)throw Error(done?.error||'No se pudo finalizar captura.');
@@ -1575,11 +1586,12 @@ export function createAtlasDeviceManager(opts = {}) {
           res.writeHead(200,{'Content-Type':'audio/wav','Content-Length':size,'Cache-Control':'no-store'});
           await pipeline(fs.createReadStream(file),res);
         }catch(e){
+          if(started){const finished=await unifiedBridge.sendCommand({cmd:'master_capture_finish',cancel:true},{timeoutMs:15000}).catch(()=>null);if(finished?.ok)started=false;}
           if(!res.destroyed&&!res.headersSent)return sendJson(res,422,{ok:false,error:String(e.message||e)});
         }finally{
           if(started)await unifiedBridge.sendCommand({cmd:'master_capture_finish',cancel:true},{timeoutMs:15000}).catch(()=>{});
           if(dir)await rm(dir,{recursive:true,force:true}).catch(()=>{});
-          masterCaptureBusy=false;res.removeListener('close',cancel);
+          masterCaptureBusy=false;masterCaptureCancel=null;res.removeListener('close',cancel);
         }
         return;
       }

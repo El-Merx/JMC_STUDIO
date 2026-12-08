@@ -549,3 +549,33 @@ test('4.1.6: frozen PCM bypasses inserts without replacing DRY and returns to no
   assert.ok(Math.abs(restored[1064]-original[1064])<1e-6,'original source and insert restored');
  }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
 });
+
+test('Master capture: live native VSTi + recorded clip, excludes physical input and click, exact range and cancellation', {timeout:30000}, async()=>{
+ const bridge=createUnifiedEngineBridge(),dir=await fsp.mkdtemp(path.join(os.tmpdir(),'atlas-native-master-'));
+ const ok=async p=>{const r=await p;assert.equal(r.ok,true,r.error);return r;};
+ const out=path.join(dir,'master.wav');
+ try{
+  await bridge.start();await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:512,inputChannels:2}));
+  await ok(bridge.configureTrack({trackId:1,kind:'audio',monitorEnabled:false,gain:1}));
+  await ok(bridge.setClipImpulse({trackId:1,startSample:0,lengthSamples:48000,impulseAt:12000,amplitude:.5}));
+  await ok(bridge.configureTrack({trackId:2,kind:'instrument',monitorEnabled:false,gain:1}));
+  await ok(bridge.loadPlugin({trackId:2,isInstrument:true,path:SYNTH_BUNDLE,classIndex:0}));
+  await ok(bridge.setClipMidi({trackId:2,notes:[{startSample:28800,endSample:43200,channel:0,pitch:60,velocity:.9}]}));
+  await ok(bridge.configureTrack({trackId:3,kind:'audio',inputEnabled:true,chL:0,chR:0,monitorEnabled:true,gain:1}));
+  await ok(bridge.setSyntheticSignal({channel:0,freqHz:1000,amplitude:.6}));
+  await ok(bridge.setMetronome(true,.6));await ok(bridge.setTempo(160,3,4));
+  await ok(bridge.sendCommand({cmd:'master_capture_start',outPath:out,startSec:.1,endSec:1,expected:'2'}));
+  const denied=await bridge.transportSeek(1000);assert.equal(denied.ok,false);
+  let status;for(let i=0;i<100;i++){status=await ok(bridge.sendCommand({cmd:'master_capture_status'}));if(status.done)break;await wait(50);}
+  assert.equal(status.done,true);assert.equal(status.frames,43200);
+  await ok(bridge.sendCommand({cmd:'master_capture_finish'}));
+  const pcm=readMonoFloat32Wav(out).samples;
+  assert.equal(pcm.length,43200);assert.ok(Math.abs(pcm[7200])>.1,'recorded clip lost');
+  const peak=(a,b)=>pcm.subarray(a,b).reduce((m,x)=>Math.max(m,Math.abs(x)),0);
+  assert.ok(peak(26000,36000)>.005,'instrument lost');
+  assert.ok(peak(500,4000)<1e-6,'physical input or click leaked');
+  await ok(bridge.sendCommand({cmd:'master_capture_start',outPath:path.join(dir,'cancel.wav'),startSec:0,endSec:3,expected:'2'}));
+  await wait(120);await ok(bridge.sendCommand({cmd:'master_capture_finish',cancel:true}));
+  await ok(bridge.transportPlay());await wait(50);await ok(bridge.transportStop());
+ }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
+});

@@ -1816,6 +1816,7 @@ export default function App() {
   const movedRegionRef=useRef(new WeakMap<HTMLVideoElement,number>());
   const syncMovedVideo=useCallback((track:TrackState,time:number)=>{if(!hasMovedClips(track)||!track.videoUrl||track.audioOnly)return;const el=videoElementsRef.current.get(track.id);if(!el||el.seeking||el.readyState<2)return;const local=clipSourceTime(track,time),p=visualPlan(time,track),at=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);try{if(local===null||p.delayBeforePlaySec>.01){if(!el.paused)el.pause();movedRegionRef.current.delete(el);if(p.shouldPlay&&Math.abs(el.currentTime-at)>.04)el.currentTime=at;return;}const projectLocal=time-(track.startSec??0)-track.mix.syncOffsetMs/1000,region=track.clipRegions?.findIndex(r=>projectLocal>=regionStart(r)&&projectLocal<regionStart(r)+r.end-r.start)??-1,changed=movedRegionRef.current.get(el)!==region,drift=at-el.currentTime; movedRegionRef.current.set(el,region);if((changed&&Math.abs(drift)>.025)||Math.abs(drift)>.12){el.playbackRate=1;el.currentTime=at;}else{const rate=Math.abs(drift)<.02?1:1+Math.max(-.04,Math.min(.04,drift*.5));if(Math.abs(el.playbackRate-rate)>.005)el.playbackRate=rate;}if(el.paused&&!el.seeking)void el.play().catch(()=>{});}catch{}},[]);
   const stopAll = useCallback(() => {
+    if(statusRef.current==='exporting'){exportAbortRef.current?.abort();return;}
     playGenerationRef.current++;
     rehearsalAbortRef.current?.abort();
     setRehearsalBeat(null);
@@ -3384,17 +3385,36 @@ export default function App() {
           await sessionCommands.current.drain();
           await unifiedEngineClient.transportStop();
           await midiLiveService.stopRealtimeMidiPlayback();
-          for(const t of snapshot)if((t.videoUrl||t.blob)&&!t.audioBuffer&&!t.isInstrumentTrack)throw Error('Audio no preparado para captura nativa: '+t.name);
+          for(const t of snapshot)if((t.videoUrl||t.blob)&&!t.audioBuffer&&!t.isInstrumentTrack){
+            const decoded=t.blob?await studioAudioEngine.decodeAudioBlob(t.blob):null;
+            if(!decoded)throw Error('Audio no preparado para captura nativa: '+t.name);
+            t.audioBuffer=decoded;
+          }
           await syncSessionToUnifiedEngine(snapshot,null);
+          const sig=String(metronomeRef.current.timeSignature||'4/4').split('/').map(Number);
+          await unifiedEngineClient.setTempo(metronomeRef.current.bpm||120,sig[0]||4,sig[1]||4);
           const staged=await midiLiveService.startRealtimeMidiPlayback(snapshot,0);
           if(staged.failedTracks.length)throw Error('No se pudo preparar MIDI: '+staged.failedTracks.join(', '));
           controller.signal.throwIfAborted();
           studioAudioEngine.setNativeMasterExportCapture(async(start,duration,signal,progress)=>{
             signal?.throwIfAborted();progress(0);
             const expected=snapshot.filter((t,i)=>hasInstrument(t)&&computeEffectiveAudible(i,snapshot)&&t.midiClip?.notes?.some(n=>n.startSec+(t.startSec??0)<start+duration&&n.startSec+n.durationSec+(t.startSec??0)>start)).map(t=>t.id);
-            const resp=await fetch('/api/audio/unified/master-capture',{method:'POST',headers:{'x-jmc-studio':'1','Content-Type':'application/json'},body:JSON.stringify({startSec:start,endSec:start+duration,expected}),signal});
-            if(!resp.ok){const failure=await resp.json().catch(()=>null);throw Error(failure?.error||'Error capturando el máster nativo.');}
-            const decoded=decodeWavToStereoFloat32(await resp.arrayBuffer());
+            const url='/api/audio/unified/master-capture',headers={'x-jmc-studio':'1','Content-Type':'application/json'};
+            const sr=getUnifiedSampleRate();
+            const pending=fetch(url,{method:'POST',headers,body:JSON.stringify({startSec:start,endSec:start+duration,expected})});
+            const abort=()=>{void fetch(url,{method:'DELETE',headers}).catch(()=>{});};
+            signal?.addEventListener('abort',abort,{once:true});
+            const tick=window.setInterval(()=>{void fetch(url,{headers}).then(r=>r.json()).then(s=>{
+              if(signal?.aborted)abort();else if(s.busy)progress(Math.min(98,Math.floor(100*(Number(s.frames)||0)/Math.max(1,duration*sr))));
+            }).catch(()=>{});},500);
+            let decoded:ReturnType<typeof decodeWavToStereoFloat32>;
+            try{
+              if(signal?.aborted)abort();
+              const resp=await pending;
+              if(!resp.ok){const failure=await resp.json().catch(()=>null);throw Error(failure?.error||'Error capturando el máster nativo.');}
+              decoded=decodeWavToStereoFloat32(await resp.arrayBuffer());
+              signal?.throwIfAborted();
+            }finally{window.clearInterval(tick);signal?.removeEventListener('abort',abort);}
             if(decoded.left.length!==Math.round(duration*decoded.sampleRate)||decoded.right.length!==decoded.left.length)throw Error('Longitud de captura nativa incorrecta.');
             const ctx=await studioAudioEngine.ensureContextAsync(),buffer=ctx.createBuffer(2,decoded.left.length,decoded.sampleRate);
             buffer.getChannelData(0).set(decoded.left);buffer.getChannelData(1).set(decoded.right);
@@ -3441,7 +3461,7 @@ export default function App() {
         statusRef.current = 'stopped';
       }
     },
-    [activeTracks, aspectRatio, currentProjectName, hasAnyTakes, stopAll, template, totalDurationSec, master,syncSessionToUnifiedEngine]
+    [activeTracks, aspectRatio, currentProjectName, hasAnyTakes, stopAll, template, totalDurationSec, master,syncSessionToUnifiedEngine,getUnifiedSampleRate]
   );
 
   const handleCancelExport = useCallback(() => {
@@ -3552,7 +3572,7 @@ export default function App() {
 
   const handleLoadProject = useCallback(
     async (id: string, recovery?:SavedProjectRecord):Promise<boolean> => {
-      if(playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current||freezeRenderAbort.current||!sessionCommands.current.begin())return false;
+      if(statusRef.current==='exporting'||statusRef.current==='recording'||statusRef.current==='counting_in'||playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current||freezeRenderAbort.current||!sessionCommands.current.begin())return false;
       const pendingUrls:string[]=[];let committed=false;
       setProjectsBusy(true);
       setProjectsStatusMsg(null);
@@ -3687,7 +3707,7 @@ export default function App() {
   );
 
   const handleNewEmptyProject = useCallback(async () => {
-    if(playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current||freezeRenderAbort.current||!sessionCommands.current.begin())return false;
+    if(statusRef.current==='exporting'||statusRef.current==='recording'||statusRef.current==='counting_in'||playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current||freezeRenderAbort.current||!sessionCommands.current.begin())return false;
     setProjectsBusy(true);
     try{
     stopAll();await retireOpenSession();clearInspectedMidi();setLastExportFile(null);

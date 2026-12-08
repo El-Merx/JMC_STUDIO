@@ -802,6 +802,7 @@ class MidiLiveService {
     tracks: TrackState[],
     startSec: number
   ): Promise<{ started: number; missingVstiTracks: string[]; failedTracks: string[] }> {
+    await this.midiStopPending;
     await this.ensureAudioOutput();
     const playable: TrackState[] = [];
     const missingVstiTracks: string[] = [];
@@ -870,12 +871,17 @@ class MidiLiveService {
     return { started: 0, missingVstiTracks, failedTracks };
   }
 
-  public stopRealtimeMidiPlayback() {
-    return fetch('/api/live/midi/playback/stop', {
+  private midiStopPending:Promise<void>|null=null;
+  public stopRealtimeMidiPlayback():Promise<void> {
+    if(this.midiStopPending)return this.midiStopPending;
+    const stop=fetch('/api/live/midi/playback/stop', {
       method: 'POST',
       headers: { ...H, 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
-    }).catch(() => {});
+    }).then(()=>{}).catch(()=>{});
+    this.midiStopPending=stop;
+    void stop.finally(()=>{if(this.midiStopPending===stop)this.midiStopPending=null;});
+    return stop;
   }
 
   public triggerTestNote(pitch = 60, velocity = 100) {

@@ -4,7 +4,7 @@ import { MasterWavWriter } from './masterWavWriter';
 
 /** One master graph execution, with sequential PCM sinks for the muxer and optional WAV. */
 export async function captureMasterWavBlocks(audioEngine:StudioAudioEngine,tracks:TrackState[],duration:number,signal:AbortSignal|undefined,progress:(n:number)=>void,rangeStartSec=0,options:{float32:boolean;pcm16:boolean}={float32:false,pcm16:true}){
-  if(audioEngine.hasNativeMasterExportCapture()){
+  if(audioEngine.hasNativeMasterExportCapture?.()){
     const buffer=await audioEngine.captureMasterPcm(tracks,rangeStartSec,duration,signal,n=>progress(Math.min(99,n)));
     const float=options.float32?new MasterWavWriter(buffer.sampleRate,buffer.length,true):null;
     const pcm=options.pcm16?new MasterWavWriter(buffer.sampleRate,buffer.length,false):null;

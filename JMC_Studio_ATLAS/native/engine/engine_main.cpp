@@ -484,6 +484,10 @@ int main(int argc, char** argv) {
             emitJsonLine(os.str());
         };
 
+        if (graph.masterCaptureInProgress() && cmd != "master_capture_status" && cmd != "master_capture_finish" && cmd != "status" && cmd != "quit") {
+            ack(false, "\"error\":\"Captura maestra activa; comando de modificación bloqueado.\"");
+            continue;
+        }
         if (cmd == "quit") {
             ack(true);
             break;

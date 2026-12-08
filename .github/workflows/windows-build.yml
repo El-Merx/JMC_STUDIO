@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node --test --test-name-pattern='^(PDC dynamic:|Capture ring:)' tests/phase3-unified-engine.test.mjs 2>&1 | tee ../ci-evidence-linux/pdc-capture.log
+          node --test --test-name-pattern='^(PDC dynamic:|Capture ring:|Master capture:)' tests/phase3-unified-engine.test.mjs 2>&1 | tee ../ci-evidence-linux/pdc-capture.log
       - name: T-04 on Linux — all three runs must meet the original thresholds
         working-directory: JMC_Studio_ATLAS
         shell: bash
@@ -212,6 +212,13 @@ jobs:
             }
             exit $exitCode
           }
+      - name: Live native master capture regression
+        if: ${{ (github.head_ref || github.ref_name) == 'engineering/atlas-4.1.8-master-export' }}
+        working-directory: JMC_Studio_ATLAS
+        shell: pwsh
+        run: |
+          node --test --test-name-pattern='^Master capture:' tests/phase3-unified-engine.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: T-04 on Windows — all three runs must meet the original thresholds
         if: ${{ ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.7-precision-stability' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[atlas-417-release]')))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.6-hybrid-native-core' && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-416-qualification]') || contains(github.event.head_commit.message, '[atlas-416-release]'))))) || ((github.head_ref || github.ref_name) == 'engineering/atlas-4.1.5-functional-recovery' || (github.head_ref || github.ref_name) == 'engineering/atlas-canvas-v5') && needs.canvas-t04.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.package_installer) || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[atlas-415-package]') || contains(github.event.head_commit.message, '[canvas-package]')))) }}
         working-directory: JMC_Studio_ATLAS
