@@ -307,7 +307,10 @@ export function openPluginStream({
       }
     };
 
-    child.stdout.on('data', (d) => { buf = Buffer.concat([buf, d]); pump(); });
+    child.stdout.on('data', (chunk) => {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      pump();
+    });
     child.on('error', (e) => {
       finishReady(false, e);
       fault({ error: 'spawn_failed', message: e.message });

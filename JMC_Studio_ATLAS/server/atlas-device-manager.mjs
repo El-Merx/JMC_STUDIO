@@ -680,6 +680,7 @@ export function createAtlasDeviceManager(opts = {}) {
             liveEngineRef.startRealtimeOutput({ sampleRate: nextCfg.sampleRate, blockSize: nextCfg.bufferSize });
           } catch { /* non-fatal */ }
         }
+        await liveEngineRef?.reconcileMidiRoutesForEngineMode?.().catch(() => {});
         return { ok: true, status: getStatus() };
       }
 
@@ -787,6 +788,7 @@ export function createAtlasDeviceManager(opts = {}) {
           }
 
           liveEngineRef?.setUnifiedEngineActive?.(true);
+          await liveEngineRef?.reconcileMidiRoutesForEngineMode?.().catch(() => {});
           transitionState('active', null);
           logEvent('configured_unified', {
             backend: activeInfo.backend,
