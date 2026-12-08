@@ -94,13 +94,23 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
     const mask=s.radius?path.join(j.dir,'velocity-mask.png'):null;
     if(mask)await writeFile(mask,roundedMask(s));
     const output=path.join(j.dir,'velocity.mp4'),start=performance.now();
-    const isolated=Boolean(j.encoderExe&&j.encoderExe!==j.bin.ff);
-    if(isolated)await runIsolatedVelocityPipe(j,s,output,mask);
-    else await execute(j.bin.ff,velocityArgs(s,output,mask),{timeout:1800000,job:j});
+    let isolated=Boolean(j.encoderExe&&j.encoderExe!==j.bin.ff);
+    let encoderFallback;
+    try {
+     if(isolated)await runIsolatedVelocityPipe(j,s,output,mask);
+     else await execute(j.bin.ff,velocityArgs(s,output,mask),{timeout:1800000,job:j});
+    } catch (error) {
+     if(j.cancelled||s.encoder==='cpu')throw error;
+     encoderFallback=encoderFailure(s.encoder,error.message);
+     j.kind='cpu';
+     j.encoderExe=j.bin.ff;
+     isolated=false;
+     await execute(j.bin.ff,velocityArgs({...s,encoder:'cpu'},output,mask),{timeout:1800000,job:j});
+    }
     const seconds=(performance.now()-start)/1000;
     const result=verifyOutput(await inspect(j.bin,output,j),j.p);
     if(j.cancelled)return;
-    j.output=output;j.result={...result,encoder:j.kind,route:isolated?'velocity-isolated':'velocity',wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds)};
+    j.output=output;j.result={...result,encoder:j.kind,route:isolated?'velocity-isolated':'velocity',wallSeconds:seconds,processFps:j.p.count/Math.max(.001,seconds),...(encoderFallback?{encoderFallback}:{})};
     j.finalized=true;j.velocity={state:'done',result:j.result};
    }catch(e){if(!j.cancelled)j.velocity={state:'failed',message:String(e.message||e)};}})();
    j.pending.add(task);task.finally(()=>j.pending.delete(task)).catch(()=>{});

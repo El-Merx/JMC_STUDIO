@@ -1,5 +1,6 @@
 /** Shared VELOCITY II graph for production, experiments and isolated 8.1.2->8.0.1 NVENC piping. */
 import { deflateSync } from 'node:zlib';
+import { availableParallelism } from 'node:os';
 
 const finite = (n, l, h) => Number.isFinite(n) && n >= l && n <= h;
 const integer = (n, l, h) => Number.isInteger(n) && finite(n, l, h);
@@ -172,6 +173,10 @@ export function tileVisualFxFilters(fx, tileHeight = 720) {
   return out;
 }
 
+export function ffmpegThreadBudget(cores = availableParallelism()) {
+  return Math.max(1, Math.min(8, cores - (cores >= 6 ? 2 : 1)));
+}
+
 const codecs = { nvenc: 'h264_nvenc', qsv: 'h264_qsv', amf: 'h264_amf', cpu: 'libx264' };
 
 export function velocityCodecArgs(s) {
@@ -184,7 +189,7 @@ export function velocityCodecArgs(s) {
         ? ['-preset', 'veryfast']
         : s.encoder === 'amf'
           ? []
-          : ['-preset', 'veryfast', '-threads', '4']),
+          : ['-preset', 'veryfast', '-threads', String(Math.min(4, ffmpegThreadBudget()))]),
     '-b:v',
     String(s.videoRate),
     '-maxrate',
@@ -203,13 +208,23 @@ function buildCompositeGraph(s, mask, includeAudio) {
   const { width, height, fps, count, tiles } = s;
   const duration = count / fps;
   const bg = '0x' + s.background.slice(1);
-  const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-filter_complex_threads', '2'];
+  const threadBudget = ffmpegThreadBudget();
+  const args = [
+    '-hide_banner',
+    '-nostdin',
+    '-loglevel',
+    'error',
+    '-y',
+    '-filter_complex_threads',
+    String(Math.min(2, threadBudget)),
+  ];
+  const inputThreads = String(Math.max(1, Math.min(2, Math.floor(threadBudget / Math.max(1, tiles.length)))));
   const filters = [];
 
   for (const [i, t] of tiles.entries()) {
     args.push(
       '-threads',
-      '2',
+      inputThreads,
       '-protocol_whitelist',
       'file,pipe',
       '-format_whitelist',
