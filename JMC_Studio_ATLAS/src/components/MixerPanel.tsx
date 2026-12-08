@@ -121,6 +121,147 @@ function PanKnobVisual({ pan }: { pan: number }) {
   );
 }
 
+/** Compact interactive rotary knob for per-channel EQ (Agudos/Medios/Graves) and Reverb. */
+function CompactRotaryKnob({
+  label,
+  ariaLabel,
+  value,
+  min,
+  max,
+  step = 1,
+  defaultValue = 0,
+  bipolar = false,
+  formatValue,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  ariaLabel: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  defaultValue?: number;
+  bipolar?: boolean;
+  formatValue: (v: number) => string;
+  disabled?: boolean;
+  onChange: (next: number) => void;
+}) {
+  const clamped = Math.max(min, Math.min(max, Number.isFinite(value) ? value : defaultValue));
+  const norm = max > min ? (clamped - min) / (max - min) : 0;
+  const angle = -135 + norm * 270;
+  const r = 10;
+  const cx = 14;
+  const cy = 14;
+  const toXY = (deg: number) => {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
+  };
+  const startDeg = bipolar ? 0 : -135;
+  const startPt = toXY(startDeg);
+  const endPt = toXY(angle);
+  const deltaDeg = angle - startDeg;
+  const showArc = Math.abs(deltaDeg) >= 2;
+  const largeArc = Math.abs(deltaDeg) > 180 ? 1 : 0;
+  const sweep = deltaDeg >= 0 ? 1 : 0;
+  const arcPath = showArc
+    ? `M ${startPt.x.toFixed(1)} ${startPt.y.toFixed(1)} A ${r} ${r} 0 ${largeArc} ${sweep} ${endPt.x.toFixed(1)} ${endPt.y.toFixed(1)}`
+    : '';
+  const isActive = Math.abs(clamped - defaultValue) > 0.01;
+
+  const commit = (raw: number) => {
+    const stepped = Math.round(raw / step) * step;
+    const bounded = Math.max(min, Math.min(max, Number(stepped.toFixed(2))));
+    if (bounded !== clamped) onChange(bounded);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startVal = clamped;
+    const range = max - min;
+    const onMove = (ev: PointerEvent) => {
+      const dy = startY - ev.clientY;
+      commit(startVal + (dy / 90) * range);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  return (
+    <div className="signal-knob-cell">
+      <div
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={ariaLabel}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={clamped}
+        aria-valuetext={formatValue(clamped)}
+        title={`${label}: ${formatValue(clamped)} (doble clic para restablecer)`}
+        onPointerDown={handlePointerDown}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (!disabled) onChange(defaultValue);
+        }}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            commit(clamped + step);
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            commit(clamped - step);
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            onChange(defaultValue);
+          }
+        }}
+        className={`signal-rotary-knob ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-ns-resize'}`}
+      >
+        <svg width="24" height="24" viewBox="0 0 28 28" aria-hidden="true">
+          <path
+            d="M 6.9 21.1 A 10 10 0 1 1 21.1 21.1"
+            fill="none"
+            stroke="rgba(255,255,255,0.14)"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+          {arcPath && (
+            <path
+              d={arcPath}
+              fill="none"
+              stroke={isActive ? 'var(--accent, #52D9C7)' : 'rgba(255,255,255,0.28)'}
+              strokeWidth="2.2"
+              strokeLinecap="round"
+            />
+          )}
+          <circle cx="14" cy="14" r="6.8" fill="#161c2a" stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
+          <g transform={`rotate(${angle} 14 14)`}>
+            <line
+              x1="14"
+              y1="8.2"
+              x2="14"
+              y2="11.8"
+              stroke={isActive ? 'var(--accent, #52D9C7)' : '#A7B2C2'}
+              strokeWidth="1.8"
+              strokeLinecap="round"
+            />
+          </g>
+        </svg>
+      </div>
+      <span className="signal-knob-label">{label}</span>
+      <span className="signal-knob-val">{formatValue(clamped)}</span>
+    </div>
+  );
+}
+
 function SignalConsoleStrips({
   tracks,
   armedTrackId,
@@ -163,6 +304,7 @@ function SignalConsoleStrips({
   const menuPortalRef = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ left: 0, max: 0 });
   const [openMenu, setOpenMenu] = useState<{ trackId: number; left: number; top: number } | null>(null);
+  const [expandedEqTracks, setExpandedEqTracks] = useState<Record<number, boolean>>({});
   const [dragOverTrackId, setDragOverTrackId] = useState<number | null>(null);
   const [dragOverEmpty, setDragOverEmpty] = useState(false);
   const stepWidth = density === 'compact' ? 76 : 96;
@@ -519,22 +661,86 @@ function SignalConsoleStrips({
                   />
                 </div>
 
-                {/* 4. SENDS */}
-                <div className="signal-strip-send" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex items-center justify-between text-[8px] font-mono text-[#788596]">
-                    <span>SND</span>
-                    <span className="text-[#A7B2C2]">{track.mix.reverbSend}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={track.mix.reverbSend}
-                    aria-label={`Envío Reverb ${track.name}`}
-                    onChange={(e) => onUpdateTrackMix(track.id, { reverbSend: Number(e.target.value) })}
-                    className="studio-slider w-full"
-                  />
-                </div>
+                {/* 4. EQ / REVERB (collapsible compact rotary knobs per channel) */}
+                {(() => {
+                  const eqOpen = Boolean(expandedEqTracks[track.id]);
+                  const hasActiveEqRev =
+                    Math.abs(track.mix.eqHigh || 0) > 0.05 ||
+                    Math.abs(track.mix.eqMid || 0) > 0.05 ||
+                    Math.abs(track.mix.eqLow || 0) > 0.05 ||
+                    (track.mix.reverbSend || 0) > 0;
+                  return (
+                    <div className="signal-strip-eqrev" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        aria-expanded={eqOpen}
+                        aria-label={`EQ / Reverb ${track.name}`}
+                        onClick={() =>
+                          setExpandedEqTracks((prev) => ({ ...prev, [track.id]: !prev[track.id] }))
+                        }
+                        className={`signal-eqrev-toggle ${hasActiveEqRev ? 'is-active' : ''}`}
+                      >
+                        <span>EQ / Rev</span>
+                        <span>{eqOpen ? '▾' : '▸'}</span>
+                      </button>
+                      {eqOpen && (
+                        <div className="signal-eqrev-grid">
+                          <CompactRotaryKnob
+                            label="Agudos"
+                            ariaLabel={`Agudos ${track.name}`}
+                            value={track.mix.eqHigh}
+                            min={-12}
+                            max={12}
+                            step={0.5}
+                            defaultValue={0}
+                            bipolar
+                            disabled={locked}
+                            formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(0)}`}
+                            onChange={(v) => onUpdateTrackMix(track.id, { eqHigh: v })}
+                          />
+                          <CompactRotaryKnob
+                            label="Medios"
+                            ariaLabel={`Medios ${track.name}`}
+                            value={track.mix.eqMid}
+                            min={-12}
+                            max={12}
+                            step={0.5}
+                            defaultValue={0}
+                            bipolar
+                            disabled={locked}
+                            formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(0)}`}
+                            onChange={(v) => onUpdateTrackMix(track.id, { eqMid: v })}
+                          />
+                          <CompactRotaryKnob
+                            label="Graves"
+                            ariaLabel={`Graves ${track.name}`}
+                            value={track.mix.eqLow}
+                            min={-12}
+                            max={12}
+                            step={0.5}
+                            defaultValue={0}
+                            bipolar
+                            disabled={locked}
+                            formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(0)}`}
+                            onChange={(v) => onUpdateTrackMix(track.id, { eqLow: v })}
+                          />
+                          <CompactRotaryKnob
+                            label="Reverb"
+                            ariaLabel={`Reverb ${track.name}`}
+                            value={track.mix.reverbSend}
+                            min={0}
+                            max={100}
+                            step={1}
+                            defaultValue={0}
+                            disabled={locked}
+                            formatValue={(v) => `${Math.round(v)}%`}
+                            onChange={(v) => onUpdateTrackMix(track.id, { reverbSend: v })}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* 5. PAN */}
                 <div className="signal-strip-pan" onClick={(e) => e.stopPropagation()}>
