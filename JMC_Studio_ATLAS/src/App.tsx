@@ -32,7 +32,8 @@ import { MidiPianoRollModal } from './components/MidiPianoRollModal';
 import { AtlasBrowserDock, type DragPluginPayload } from './components/AtlasBrowserDock';
 import { createDefaultDspSlot } from './audio/signalDspRack';
 import type { SignalDspProcessorType } from './types/studio';
-import { createVst3Instance, getVst3RackState, openVst3NativeGui, VstHostRequestError } from './utils/vstHostClient';
+import { createVst3Instance, deleteVst3Instance, getVst3RackState, openVst3NativeGui, VstHostRequestError } from './utils/vstHostClient';
+import {SessionCommandBarrier,retireProjectTracks} from './utils/sessionTransition';
 import { AtlasBottomDock, type BottomDockTab } from './components/AtlasBottomDock';
 import { AtlasStatusBar } from './components/AtlasStatusBar';
 import { SystemWorkspace, type SystemSectionId } from './components/SystemWorkspace';
@@ -394,6 +395,8 @@ export default function App() {
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [currentProjectName, setCurrentProjectName] = useState<string>('Nueva sesión');
   const [projectsBusy, setProjectsBusy] = useState<boolean>(false);
+  const sessionCommands=useRef(new SessionCommandBarrier());
+  const [sessionRevision,setSessionRevision]=useState(0);
   const [projectsStatusMsg, setProjectsStatusMsg] = useState<string | null>(null);
 
   // Export state
@@ -995,13 +998,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if(sessionCommands.current.transitioning)return;
     let cancelled = false;
     const routeTasks = activeTracks.map((t) =>
       t.isInstrumentTrack || t.midiClip || t.mix.vstiInstrument
         ? midiLiveService.syncTrackToEngine(t, t.id === armedTrackId)
         : midiLiveService.syncAudioMonitorTrack(t, t.id === armedTrackId)
     );
-    void Promise.allSettled(routeTasks).then((results) => {
+    void sessionCommands.current.track(Promise.allSettled(routeTasks)).then((results) => {
       if (cancelled) return;
       const failed = results.flatMap((r, i) =>
         r.status !== 'fulfilled' || !r.value ? [activeTracks[i].name] : []
@@ -1016,7 +1020,7 @@ export default function App() {
       activeTracks.find((t) => t.id === armedTrackId && isMidiOrVsti(t)) ??
       activeTracks.find((t) => isMidiOrVsti(t) && (t.mix.monitorMode === 'on' || t.mix.inputMonitorEnabled)) ??
       activeTracks.find((t) => isMidiOrVsti(t));
-    void midiLiveService.setSelectedTrack(selectedMidiTrack?.id ?? null);
+    void sessionCommands.current.track(midiLiveService.setSelectedTrack(selectedMidiTrack?.id ?? null));
 
     // BUG-018: Single source of truth for physical input routing (readRoute -> track.inputRoute -> hardware.settings.channelMode)
     // Strict mono channel isolation by default: selecting Input 1 mono NEVER reads or sums Input 2.
@@ -1104,11 +1108,11 @@ export default function App() {
       });
     });
 
-    void syncNativeMonitorChannels(nativeSlots);
+    void sessionCommands.current.track(Promise.resolve(syncNativeMonitorChannels(nativeSlots)));
 
     if (studioAudioEngine.isNativeUnifiedEngineActive()) {
       for (const t of activeTracks) {
-        void unifiedEngineClient
+        void sessionCommands.current.track(unifiedEngineClient
           .configureTrack({
             trackId: t.id,
             outputBusId: t.mix.busId === 'master' ? '' : t.mix.busId ?? '',
@@ -1116,7 +1120,7 @@ export default function App() {
             solo: Boolean(t.mix.solo),
             gain: faderToGain(t.mix.volume),
             pan: t.mix.pan,
-          })
+          }))
           .catch(() => {});
       }
     }
@@ -1124,10 +1128,10 @@ export default function App() {
     if (nativeDuplexActive) {
       // BUG-012: Native ASIO/WASAPI full-duplex owns monitoring; NEVER engage WebAudio ScriptProcessorNode
       studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
-      void syncNativeInputTaps(activeFxTaps);
+      void sessionCommands.current.track(Promise.resolve(syncNativeInputTaps(activeFxTaps)));
     } else {
       // WebAudio compatibility mode when no native ASIO/WASAPI duplex engine is open
-      void syncNativeInputTaps([]);
+      void sessionCommands.current.track(Promise.resolve(syncNativeInputTaps([])));
       const monitoredAudioTrack = monitoredAudioTracks[0] ?? null;
       if (!monitoredAudioTrack) {
         studioAudioEngine.configureLiveInputMonitor({ mode: 'off', gain: 0, trackId: null });
@@ -1160,7 +1164,7 @@ export default function App() {
       }
     }
     return () => { cancelled = true; };
-  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive, inputRouteVersion, audioSessionKey]);
+  }, [activeTracks, armedTrackId, hardware.settings.channelMode, nativeDuplexActive, inputRouteVersion, audioSessionKey,sessionRevision]);
 
   useEffect(() => {
     if (hardware.settings.audioOutputDeviceId) {
@@ -1169,8 +1173,9 @@ export default function App() {
   }, [hardware.settings.audioOutputDeviceId]);
 
   useEffect(() => {
+    if(sessionCommands.current.transitioning)return;
     let active = true;
-    void midiLiveService.syncMasterToEngine(master).catch(error => {
+    void sessionCommands.current.track(midiLiveService.syncMasterToEngine(master)).catch(error => {
       if (active) setBannerNotice(error instanceof Error ? error.message : 'No se pudo sincronizar la mezcla.');
     });
     void syncNativeMaster({
@@ -1178,7 +1183,7 @@ export default function App() {
       muted: master.volume <= 0,
     });
     return () => { active = false; };
-  }, [master, audioSessionKey]);
+  }, [master, audioSessionKey,sessionRevision]);
 
   const confirmedTrackDspSigRef = useRef<Map<number, string>>(new Map());
   const trackDspSeqRef = useRef<Map<number, number>>(new Map());
@@ -1188,7 +1193,7 @@ export default function App() {
   }, [nativeDuplexActive, audioSessionKey]);
 
   useEffect(() => {
-    if (!nativeDuplexActive) return;
+    if (!nativeDuplexActive||sessionCommands.current.transitioning) return;
     let cancelled = false;
     const room = master.reverbRoom ?? 'hall';
 
@@ -1260,14 +1265,14 @@ export default function App() {
       const nextSeq = (trackDspSeqRef.current.get(track.id) ?? 0) + 1;
       trackDspSeqRef.current.set(track.id, nextSeq);
 
-      void (async () => {
+      void sessionCommands.current.track((async () => {
         const maxAttempts = 3;
         let lastErr = '';
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          if (cancelled || trackDspSeqRef.current.get(track.id) !== nextSeq) return;
+          if (cancelled || sessionCommands.current.transitioning || trackDspSeqRef.current.get(track.id) !== nextSeq) return;
           try {
             const ack = await unifiedEngineClient.configureTrackDspRack(track.id, inserts);
-            if (cancelled || trackDspSeqRef.current.get(track.id) !== nextSeq) return;
+            if (cancelled || sessionCommands.current.transitioning || trackDspSeqRef.current.get(track.id) !== nextSeq) return;
             if (ack && ack.ok !== false) {
               confirmedTrackDspSigRef.current.set(track.id, sig);
               return;
@@ -1284,11 +1289,11 @@ export default function App() {
           console.error(`[ATLAS DSP] Error sincronizando rack DSP pista ${track.id}:`, lastErr);
           setBannerNotice(`No se pudo aplicar DSP nativo en ${track.name}: ${lastErr}`);
         }
-      })();
+      })());
     }
 
     return () => { cancelled = true; };
-  }, [activeTracks, master.reverbRoom, nativeDuplexActive, audioSessionKey]);
+  }, [activeTracks, master.reverbRoom, nativeDuplexActive, audioSessionKey,sessionRevision]);
 
   useEffect(() => {
     const [numStr, denStr] = String(metronome.timeSignature || '4/4').split('/');
@@ -2060,7 +2065,7 @@ export default function App() {
   }, []);
 
   const handlePlayPause = useCallback(async () => {
-    if (playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current || !hasAnyTakes || status === 'exporting' || status === 'recording' || status === 'counting_in') {
+    if (sessionCommands.current.transitioning || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current || !hasAnyTakes || status === 'exporting' || status === 'recording' || status === 'counting_in') {
       return;
     }
 
@@ -2680,7 +2685,7 @@ export default function App() {
       if(target>=8){
         setBannerNotice('Selecciona otra pista para grabar sobre la referencia.');return;
       }
-      if(preparingRecordingRef.current||stopRecordingInFlightRef.current||['recording','counting_in','exporting'].includes(statusRef.current))return;
+      if(sessionCommands.current.transitioning||preparingRecordingRef.current||stopRecordingInFlightRef.current||['recording','counting_in','exporting'].includes(statusRef.current))return;
       preparingRecordingRef.current=true;
       try {
       const start=recordingStart(activeTracksRef.current,currentTimeSec,totalDurationSec);
@@ -3341,7 +3346,7 @@ export default function App() {
 
   const handleStartExport = useCallback(
     async (config: ExportConfig | 'wav',wavScope:ExportScope='takes') => {
-      if(statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
+      if(sessionCommands.current.transitioning || statusRef.current==='exporting' || playPreparingRef.current || deletingTakeRef.current || preparingRecordingRef.current)return;
       if (!hasAnyTakes || totalDurationSec <= 0) {setExportError('No hay una toma válida con duración para exportar.');return;}
       if(config!=='wav'&&!activeTracks.some(t=>t.videoUrl&&!t.audioOnly)){setExportError('No hay video grabado. Usa Guardar mezcla WAV.');return;}
       const range=exportRange(activeTracks,totalDurationSec,config==='wav'?wavScope:config.scope);
@@ -3469,8 +3474,59 @@ export default function App() {
     ]
   );
 
+  const retireOpenSession=async()=>{
+    await sessionCommands.current.drain();
+    const old=activeTracksRef.current;
+    const status=await unifiedEngineClient.getTelemetry();
+    if(!status.ok)throw Error('No se pudo verificar el dispositivo de audio.');
+    const native=Boolean(status.running&&status.telemetry);
+    if(studioAudioEngine.isNativeUnifiedEngineActive()&&!native)
+      throw Error('El motor nativo no confirmó su estado. Revisa Dispositivos antes de cambiar de sesión.');
+    const readNativeIds=async()=>{
+      if(!native)return [];
+      const snap=await unifiedEngineClient.sendCommand('status');
+      if(!Array.isArray(snap.tracks))throw Error('El motor no devolvió su inventario de pistas.');
+      return snap.tracks.map((t:{trackId:number})=>t.trackId);
+    };
+    const pluginIds=new Set<string>();
+    const add=(slot?:VstPluginSlot|null)=>{if(slot?.instanceId)pluginIds.add(slot.instanceId);};
+    for(const t of old){
+      add(t.mix.vstiInstrument);
+      for(const v of t.mix.vstInserts??[])add(v);
+      for(const item of t.mix.inserts??[])if(item.kind==='vst3')add(item.vst);
+    }
+    for(const rack of [master,...(master.buses??[])]){
+      for(const v of rack.vstInserts??[])add(v);
+      for(const item of rack.inserts??[])if(item.kind==='vst3')add(item.vst);
+    }
+    await retireProjectTracks(old.map(t=>t.id),{
+      stopTransport:async()=>{
+        if(native){await unifiedEngineClient.transportStop();await unifiedEngineClient.transportSeek(0);}
+        await midiLiveService.setSelectedTrack(null);
+      },
+      readNativeTrackIds:readNativeIds,
+      retireRoute:id=>midiLiveService.deleteTrackRoute(id,true),
+      retireInstances:async()=>{
+        for(const id of pluginIds){
+          try{await deleteVst3Instance(id);}catch(e){if(!(e instanceof VstHostRequestError&&e.status===404))throw e;}
+        }
+      },
+      removeNativeTrack:id=>unifiedEngineClient.sendCommand('remove_track',{trackId:id}),
+      releaseMedia:async()=>{
+        for(const b of new Set(old.map(t=>t.audioBuffer)))await unifiedEngineClient.releaseStagedAudioBuffer(b);
+        for(const f of freezeCache.current.values())await unifiedEngineClient.releaseStagedAudioBuffer(f.pcm);
+        freezeCache.current.clear();setFrozenIds(new Set());
+      }
+    });
+    confirmedTrackDspSigRef.current.clear();trackDspSeqRef.current.clear();
+    studioAudioEngine.retainTrackGraphs(new Set());
+    setRecordAudioSource('physical');setArmedTrackId(0);setSelectedTrackId(0);
+    referenceBeatGridRef.current=null;
+  };
+
   const handleLoadProject = useCallback(
     async (id: string, recovery?:SavedProjectRecord):Promise<boolean> => {
+      if(playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current||freezeRenderAbort.current||!sessionCommands.current.begin())return false;
       const pendingUrls:string[]=[];let committed=false;
       setProjectsBusy(true);
       setProjectsStatusMsg(null);
@@ -3531,7 +3587,7 @@ export default function App() {
 
         for(const t of restoredTracks) if(t.audioBuffer&&t.clipRegions!==undefined)renderClipAudio(t.audioBuffer,t.clipRegions);
         const restored=migrateBacking(restoredTracks, createInitialTracks(), analyzeReferenceTempo);
-        studioAudioEngine.retainTrackGraphs(new Set());
+        await retireOpenSession();
         setTracks((prev) => {
           prev.forEach((t) => {
             if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
@@ -3578,10 +3634,10 @@ export default function App() {
         return false;
       } finally {
         if(!committed)pendingUrls.forEach(u=>URL.revokeObjectURL(u));
-        setProjectsBusy(false);
+        sessionCommands.current.end();setSessionRevision(v=>v+1);setProjectsBusy(false);
       }
     },
-    [stopAll]
+    [stopAll,master]
   );
 
   const handleDeleteProject = useCallback(
@@ -3604,8 +3660,12 @@ export default function App() {
     [currentProjectId, refreshSavedProjects]
   );
 
-  const handleNewEmptyProject = useCallback(() => {
-    stopAll();studioAudioEngine.retainTrackGraphs(new Set());clearInspectedMidi();setLastExportFile(null);
+  const handleNewEmptyProject = useCallback(async () => {
+    if(playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current||freezeRenderAbort.current||!sessionCommands.current.begin())return false;
+    setProjectsBusy(true);
+    try{
+    stopAll();await retireOpenSession();clearInspectedMidi();setLastExportFile(null);
+    setMaster({volume:80,reverbRoom:'small_room',compressorEnabled:true});
     setTracks((prev) => {
       prev.forEach((t) => {
         if (t.videoUrl) URL.revokeObjectURL(t.videoUrl);
@@ -3619,7 +3679,10 @@ export default function App() {
     setMarkers([]);
     setProjectsStatusMsg(null);
     setProjectsModalOpen(false);
-  }, [stopAll]);
+    return true;
+    }catch(e){setProjectsStatusMsg(e instanceof Error?e.message:String(e));return false;}
+    finally{sessionCommands.current.end();setSessionRevision(v=>v+1);setProjectsBusy(false);}
+  }, [stopAll,master]);
 
   const recoverySession=useMemo(()=>({name:currentProjectName,template,aspectRatio,durationMode,fixedDurationSec,metronome,master,exportVisual,loopRange,markers}),[currentProjectName,template,aspectRatio,durationMode,fixedDurationSec,metronome,master,exportVisual,loopRange,markers]);
   // Global Studio Keyboard Shortcuts (ignored inside inputs/selects or while modals are open)
@@ -4491,7 +4554,7 @@ export default function App() {
         onSaveProject={(name, asNew) => void handleSaveProject(name, asNew)}
         onLoadProject={(id) => {if(['recording','counting_in','exporting'].includes(statusRef.current))return;if(hasAnyTakes&&!window.confirm('¿Abrir otra sesión? Guarda primero los cambios actuales si deseas conservarlos.'))return;void handleLoadProject(id).then(ok=>{if(ok)switchWorkspace('record');});}}
         onDeleteProject={(id) => void handleDeleteProject(id)}
-        onNewEmptyProject={()=>{if(['recording','counting_in','exporting'].includes(statusRef.current))return;if(hasAnyTakes&&!window.confirm('¿Crear una sesión vacía? Guarda la sesión actual antes de continuar si deseas conservar los cambios.'))return;handleNewEmptyProject();switchWorkspace('record');}}
+        onNewEmptyProject={()=>{if(['recording','counting_in','exporting'].includes(statusRef.current))return;if(hasAnyTakes&&!window.confirm('¿Crear una sesión vacía? Guarda la sesión actual antes de continuar si deseas conservar los cambios.'))return;void handleNewEmptyProject().then(ok=>{if(ok)switchWorkspace('record');});}}
       />
 
       {/* Hardware & Pro Audio Settings Modal */}

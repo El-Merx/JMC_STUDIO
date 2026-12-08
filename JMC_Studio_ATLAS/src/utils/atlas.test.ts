@@ -39,3 +39,24 @@ test('4.1.6 audio priority: callback pressure throttles UI only; hysteresis, sta
  g.update('driver-b',false,null,5600);assert.equal(g.uiInterval(33,5600),33);
  assert.equal(deadlineLoad({sampleRate:0}),null);
 });
+
+import {SessionCommandBarrier,retireProjectTracks} from './sessionTransition';
+test('4.1.7 drains old writes before reusing native track IDs',async()=>{
+ const b=new SessionCommandBarrier(),events:string[]=[];let finish!:()=>void;
+ b.track(new Promise<void>(resolve=>{finish=()=>{events.push('old write');resolve();};}));
+ assert.equal(b.begin(),true);assert.equal(b.begin(),false);
+ const native=new Set([0,8,99]);
+ const work=(async()=>{await b.drain();await retireProjectTracks([0,8,9],{
+ stopTransport:async()=>{events.push('stop');},readNativeTrackIds:async()=>[...native],
+ retireRoute:async id=>{events.push('route '+id);},retireInstances:async()=>{events.push('instances');},
+ removeNativeTrack:async id=>{native.delete(id);events.push('native '+id);},releaseMedia:async()=>{events.push('media');}
+ });b.end();})();
+ await Promise.resolve();assert.deepEqual(events,[]);finish();await work;
+ assert.deepEqual(events,['old write','stop','route 0','route 8','route 9','route 99','instances','native 0','native 8','native 99','media']);
+ assert.equal(b.transitioning,false);
+});
+test('4.1.7 refuses to release media while native tracks remain',async()=>{
+ let released=false;
+ await assert.rejects(retireProjectTracks([8],{stopTransport:async()=>{},readNativeTrackIds:async()=>[8],retireRoute:async()=>{},retireInstances:async()=>{},removeNativeTrack:async()=>{},releaseMedia:async()=>{released=true;}}),/conserva pistas/);
+ assert.equal(released,false);
+});

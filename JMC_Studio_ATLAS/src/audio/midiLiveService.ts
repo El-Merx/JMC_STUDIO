@@ -593,21 +593,18 @@ class MidiLiveService {
   /**
    * U05: Cleanly delete a track's MIDI route and release its persistent VSTi worker.
    */
-  public async deleteTrackRoute(trackId: number): Promise<void> {
+  public async deleteTrackRoute(trackId: number, strict = false): Promise<void> {
     this.pendingMonitorTracks.delete(trackId);
     await this.monitorSyncInFlight.get(trackId)?.catch(() => {});
     this.activeMonitorKeys.delete(trackId);
     this.activeMonitorControls.delete(trackId);
-    await fetch('/api/live/midi/route/delete', {
-      method: 'POST',
-      headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trackId }),
-    }).catch(() => {});
-    await fetch('/api/live/monitor/stop', {
-      method: 'POST',
-      headers: { ...H, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trackId }),
-    }).catch(() => {});
+    for(const endpoint of ['/api/live/midi/route/delete','/api/live/monitor/stop']){
+      try{
+        const r=await fetch(endpoint,{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify({trackId})});
+        const ack=await r.json().catch(()=>null);
+        if(!r.ok||!ack?.ok)throw Error(ack?.message||'No se pudo liberar ruta '+trackId);
+      }catch(e){if(strict)throw e;}
+    }
   }
 
   /**
