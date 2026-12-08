@@ -193,3 +193,9 @@ test('live stream: blocks round-trip, latency reported, events + params applied;
   assert.ok(f.faulted);
   await assert.rejects(f.process(z.subarray(0, 256), z.subarray(0, 256)));
 });
+
+test('4.1.7: VSTi reports signal within the requested range, independently of tail',async()=>{
+ const out=path.join(tmp,'requested-range.wav');
+ const r=await renderThroughPlugin({pluginPath:SYNTH,outputWav:out,sampleRate:44100,durationSec:.5,midiNotes:[{startSec:.05,durationSec:.2,pitch:60,velocity:.8,channel:0}],outputBusMask:1});
+ assert.equal(r.ok,true,JSON.stringify(r));assert.ok(r.requestedRangePeak>1e-5);assert.ok(r.peak>=r.requestedRangePeak);
+});

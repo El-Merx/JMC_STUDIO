@@ -233,12 +233,13 @@ export async function renderVst3Midi(
   sampleRate = 48000,
   signal?: AbortSignal,
   snapshot = false,
-  midiControls?: VstRenderMidiControl[]
+  midiControls?: VstRenderMidiControl[],
+  outputBusMask = 1
 ): Promise<{ wav: ArrayBuffer; peak: number }> {
   const res = await fetch(`/api/vst3/instances/${encodeURIComponent(instanceId)}/render?snapshot=${snapshot ? '1' : '0'}`, {
     method: 'POST',
     headers: { ...H, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ midiNotes, midiControls, durationSec, sampleRate }),
+    body: JSON.stringify({ midiNotes, midiControls, durationSec, sampleRate, outputBusMask }),
     signal,
   });
   if (!res.ok) {

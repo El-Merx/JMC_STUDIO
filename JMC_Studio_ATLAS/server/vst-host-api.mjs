@@ -773,6 +773,7 @@ export function vstHostApi(opts = {}) {
             let inputWav = null;
             let midiNotes = null;
             let midiControls = null;
+            let outputBusMask = 1;
             let durationSec = Number(url.searchParams.get('duration')) || 2;
             let sampleRate = Number(url.searchParams.get('sr')) || 48000;
             const compensate = url.searchParams.get('compensate') !== '0';
@@ -781,7 +782,8 @@ export function vstHostApi(opts = {}) {
             if (contentType.includes('application/json')) {
               const body = JSON.parse((await readBody(req, 32 * 1024 * 1024)).toString('utf8'));
               if (Array.isArray(body.midiNotes)) midiNotes = body.midiNotes;
-              if (snapshot && Array.isArray(body.midiControls)) midiControls = body.midiControls;
+              if (Array.isArray(body.midiControls)) midiControls = body.midiControls;
+              if (Number.isInteger(body.outputBusMask) && body.outputBusMask >= 0 && body.outputBusMask <= 0xffffffff) outputBusMask = (body.outputBusMask >>> 0) || 1;
               if (Number.isFinite(Number(body.durationSec))) durationSec = Number(body.durationSec);
               if (Number.isFinite(Number(body.sampleRate))) sampleRate = Number(body.sampleRate);
               if (typeof body.audioBase64 === 'string' && body.audioBase64) {
@@ -842,6 +844,7 @@ export function vstHostApi(opts = {}) {
               sampleRate,
               midiNotes,
               midiControls,
+              outputBusMask,
               params,
               stateIn,
               stateOut: snapshot ? undefined : stateOutPath,
@@ -849,8 +852,9 @@ export function vstHostApi(opts = {}) {
             };
             let result = await renderThroughPlugin(renderOptions);
             let usedRealtime = false;
-            const unexpectedSilence = result.ok && Number(result.peak) <= 1e-8 &&
-              (Number(result.inputPeak) > 1e-4 || (inst.instrument && midiNotes?.length > 0));
+            const expectsMidiSignal = inst.instrument && midiNotes?.some(n=>Number(n.velocity)>0);
+            const silentMidi = r => Boolean(r.ok && expectsMidiSignal && Number(r.requestedRangePeak ?? r.peak) <= 1e-8);
+            const unexpectedSilence = silentMidi(result) || (result.ok && Number(result.peak) <= 1e-8 && Number(result.inputPeak) > 1e-4);
             if ((!result.ok || unexpectedSilence || Number(result.nonFiniteSamples) > 0) && snapshot && !res.destroyed) {
               // Some commercial plugins return success but no audio in kOffline.
               // Reinitialize from exactly the same captured state in kRealtime.
@@ -863,6 +867,9 @@ export function vstHostApi(opts = {}) {
               const retry = await renderThroughPlugin({ ...renderOptions, realtime: true, timeoutMs });
               result = retry;
               usedRealtime = true;
+            }
+            if (snapshot && silentMidi(result)) {
+              return sendJson(res, 422, {ok:false,error:'vsti_silent',message:`El instrumento ${inst.name} no produjo señal en el rango solicitado tras ${usedRealtime?'render offline y tiempo real':'render offline'}. Revisa canal MIDI, salidas y preset.`});
             }
             if (result.ok && Number(result.nonFiniteSamples) > 0) {
               return sendJson(res, 502, {ok:false,message:`El VST3 ${inst.name} produjo PCM no finito.`});

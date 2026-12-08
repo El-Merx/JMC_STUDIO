@@ -192,3 +192,36 @@ test('4.1.6 freeze eligibility and neutral pre-fader render do not modify origin
  assert.equal(freezeEligible({...t,mix:{...t.mix,sidechainSourceTrackId:4}}),false);
  assert.equal(freezeEligible({...t,mix:{...t.mix,vstInserts:t.mix.vstInserts!.map(v=>({...v,dryWet:50}))}}),false);
 }));
+
+import {audioEditorTracks} from './sessionPlayback';
+test('4.1.7 Audio view includes MIDI without PCM, without mutating the session',()=>withAudio(b=>{
+ const [a,empty]=createInitialTracks();
+ const midi={...a,id:8,name:'Drums',audioOnly:true,isInstrumentTrack:true,midiClip:{name:'Drums',ppq:480,notes:[],controls:[]}};
+ const recorded={...a,audioBuffer:b};
+ const all=[recorded,empty,midi];
+ assert.deepEqual(audioEditorTracks(all).map(t=>t.id),[recorded.id,8]);
+ assert.equal(sessionPlaybackPlan(all,0).length,3);assert.equal(all.length,3);
+}));
+
+import {prepareVstiRenderEvents} from '../audio/vstGraphBridge';
+import {activeVstiSlot} from '../audio/offlineMixRenderer';
+test('4.1.7 MIDI export honors output-channel, drum map and controller range seed without mutating clip',()=>{
+ const clip={name:'Drums',ppq:480,notes:[{id:'a',startSec:1,durationSec:.2,pitch:35,velocity:100,channel:9}],controls:[{id:'c',type:'cc' as const,timeSec:.1,controller:7,value:80,channel:9}]};
+ const before=JSON.stringify(clip);
+ const result=prepareVstiRenderEvents({midiClip:clip,midiOutputChannel:1,midiDrumMap:'ezdrummer'},.5,2);
+ assert.equal(result.notes.length,1);assert.equal(result.notes[0].channel,0);assert.equal(result.notes[0].pitch,36);assert.equal(result.notes[0].startSec,.5);
+ assert.equal(result.controls[0].channel,0);assert.equal(result.controls[0].timeSec,0);assert.equal(JSON.stringify(clip),before);
+ const original=prepareVstiRenderEvents({midiClip:clip,midiOutputChannel:0,midiDrumMap:'none'},0,2);
+ assert.equal(original.notes[0].channel,9);assert.equal(original.notes[0].pitch,35);
+});
+test('4.1.7 disabled primary instrument does not hide active alternative',()=>{
+ const slot={instanceId:'synth',pluginUid:'synth#0',pluginName:'Synth',pluginPath:'synth.vst3',isInstrument:true,enabled:true,bypassed:false,latencySamples:0,parameters:{}};
+ assert.equal(activeVstiSlot({vstiInstrument:{...slot,enabled:false},vstSlots:[slot]}),slot);
+ assert.equal(activeVstiSlot({vstiInstrument:{...slot,bypassed:true},vstSlots:[]}),null);
+});
+test('4.1.7 active MIDI synthesis must not silently return missing or incomplete PCM',async()=>{
+ const slot={instanceId:'synth',pluginUid:'synth#0',pluginName:'Synth',pluginPath:'synth.vst3',isInstrument:true,enabled:true,bypassed:false,latencySamples:0,parameters:{}};
+ const track={id:8,name:'MIDI',muted:false,solo:false,volume:1,pan:0,outputBusId:'master',auxSends:[],dspSlots:[],vstSlots:[],vstiInstrument:slot,midiClip:{name:'MIDI',ppq:480,notes:[{id:'n',startSec:0,durationSec:.01,pitch:60,velocity:100,channel:0}],controls:[]}};
+ await assert.rejects(()=>renderMixOfflineAsync({sampleRate:48000,totalFrames:1024,tracks:[track],renderVstiTrack:async()=>null}),/No se generó PCM/);
+ await assert.rejects(()=>renderMixOfflineAsync({sampleRate:48000,totalFrames:1024,tracks:[track],renderVstiTrack:async()=>({left:new Float32Array(1),right:new Float32Array(1)})}),/PCM VSTi incompleto/);
+});

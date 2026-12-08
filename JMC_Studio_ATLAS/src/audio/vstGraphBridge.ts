@@ -8,7 +8,7 @@
  *  - Real MIDI clip synthesis (including sustain CC64 extension and velocity normalization)
  */
 import type { MidiTrackClip, VstPluginSlot } from '../types/studio';
-import type { OfflineTrackSource, VstChainProcessResult } from './offlineMixRenderer';
+import {activeVstiSlot,type OfflineTrackSource,type VstChainProcessResult} from './offlineMixRenderer';
 import {
   createVst3Instance,
   deleteVst3Instance,
@@ -352,10 +352,7 @@ export async function renderVstiTrackViaHost(
   isolate = true
 ): Promise<{ left: Float32Array; right: Float32Array } | null> {
   if (!track.midiClip?.notes?.length) return null;
-  const vsti =
-    track.vstiInstrument ??
-    track.vstSlots.find((v) => v.isInstrument && v.enabled && !v.bypassed) ??
-    null;
+  const vsti = activeVstiSlot(track);
   if (!vsti || !vsti.enabled || vsti.bypassed) return null;
   if (vsti.missingOnSystem) {
     if (!isolate) return null;
@@ -364,21 +361,43 @@ export async function renderVstiTrackViaHost(
 
   const durationSec = Math.max(0.05, totalFrames / sampleRate);
   const localStartSec = rangeStartSec - (track.startSec ?? 0);
-  const notes = expandMidiClipForVsti(track.midiClip, localStartSec, durationSec);
+  const {notes,controls}=prepareVstiRenderEvents(track,localStartSec,durationSec);
   if (notes.length === 0) {
     return { left: new Float32Array(totalFrames), right: new Float32Array(totalFrames) };
   }
 
   const rendered = isolate
     ? await withVstRenderInstance(vsti, sampleRate, (id) =>
-        renderVst3Midi(id, notes, durationSec, sampleRate, signal, true, renderMidiControls(track.midiClip!, localStartSec, durationSec))
+        renderVst3Midi(id, notes, durationSec, sampleRate, signal, true, controls, track.vstiOutputBusMask ?? 1)
       )
-    : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal);
+    : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal, false, controls, track.vstiOutputBusMask ?? 1);
   const decoded = decodeWavToStereoFloat32(rendered.wav);
+  if(decoded.sampleRate!==sampleRate||decoded.left.length<totalFrames||decoded.right.length<totalFrames)
+    throw Error('PCM VSTi incompleto o frecuencia incorrecta en '+track.name+' ('+vsti.pluginName+').');
+  let peak=0;
+  for(let i=0;i<totalFrames;i++){
+    const l=decoded.left[i],r=decoded.right[i];
+    if(!Number.isFinite(l)||!Number.isFinite(r))throw Error('PCM VSTi no finito en '+track.name+'.');
+    peak=Math.max(peak,Math.abs(l),Math.abs(r));
+  }
+  if(isolate&&peak<=1e-8&&notes.some(n=>n.velocity>0))
+    throw Error('El instrumento '+vsti.pluginName+' de '+track.name+' no produjo señal dentro del rango exportado. Revisa su canal MIDI, salidas y preset.');
   const outL = new Float32Array(totalFrames);
   const outR = new Float32Array(totalFrames);
   const copyLen = Math.min(totalFrames, decoded.left.length);
   outL.set(decoded.left.subarray(0, copyLen));
   outR.set(decoded.right.subarray(0, copyLen));
   return { left: outL, right: outR };
+}
+
+/** Match the non-destructive playback routing in SIGNAL LIVE. 0 preserves the imported channel. */
+export function prepareVstiRenderEvents(track:Pick<OfflineTrackSource,'midiClip'|'midiOutputChannel'|'midiDrumMap'>,localStartSec:number,durationSec:number){
+ const clip=track.midiClip;
+ if(!clip)return {notes:[],controls:[]};
+ const output=Math.max(0,Math.min(16,Math.round(Number(track.midiOutputChannel)||0)));
+ const channel=(c:number)=>output>0?output-1:c;
+ const pitch=(p:number)=>track.midiDrumMap==='ezdrummer'?(p===35?36:p===40?38:p):p;
+ const notes=expandMidiClipForVsti(clip,localStartSec,durationSec).map(n=>({...n,channel:channel(n.channel),pitch:pitch(n.pitch)}));
+ const routed={...clip,controls:(clip.controls??[]).map(c=>({...c,channel:channel(c.channel)}))};
+ return {notes,controls:renderMidiControls(routed,localStartSec,durationSec)};
 }

@@ -92,3 +92,8 @@ export function createTimelinePcmReader(
     }
   };
 }
+
+/** View-only projection; MIDI does not require a decoded audio buffer. */
+export function audioEditorTracks(tracks:readonly TrackState[]):TrackState[]{
+ return tracks.filter(t=>Boolean(t.audioBuffer||t.isInstrumentTrack||t.midiClip||t.mix.vstiInstrument||t.mix.vstInserts?.some(v=>v.isInstrument)));
+}

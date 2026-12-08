@@ -193,6 +193,7 @@ static bool loadHosted(Hosted& h, std::string& err) {
         initialStatePtr = &initialState;
     }
     if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err, initialStatePtr)) return false;
+    if (!arg("output-bus-mask").empty()) h.setOutputBusMask(static_cast<uint32_t>(std::strtoul(arg("output-bus-mask").c_str(), nullptr, 10)));
     std::string params = arg("params");  // "id=plain,id=plain"
     size_t pos = 0;
     while (pos < params.size()) {
@@ -339,7 +340,7 @@ static int cmdRender() {
     const size_t outFrames = totalIn - skip;
     jmc::WavBuffer out;
     out.allocate(2, outFrames, in.sampleRate);
-    double peak = 0.0, sumSq = 0.0;
+    double peak = 0.0, requestedRangePeak = 0.0, sumSq = 0.0;
     size_t nonFinite = 0;
     for (size_t i = 0; i < outFrames; ++i) {
         float l = outL[i + skip], r = outR[i + skip];
@@ -348,6 +349,7 @@ static int cmdRender() {
         out.planar[0][i] = l;
         out.planar[1][i] = r;
         peak = std::max({peak, static_cast<double>(std::fabs(l)), static_cast<double>(std::fabs(r))});
+        if (i < in.frames) requestedRangePeak = std::max({requestedRangePeak, static_cast<double>(std::fabs(l)), static_cast<double>(std::fabs(r))});
         sumSq += static_cast<double>(l) * l + static_cast<double>(r) * r;
     }
     const std::string outPath = arg("out");
@@ -370,6 +372,7 @@ static int cmdRender() {
     o.set("outputFrames", JsonValue::makeInt(static_cast<int64_t>(outFrames)));
     o.set("sampleRate", JsonValue::makeInt(in.sampleRate));
     o.set("peak", JsonValue::makeNumber(peak));
+    o.set("requestedRangePeak", JsonValue::makeNumber(requestedRangePeak));
     o.set("rms", JsonValue::makeNumber(outFrames ? std::sqrt(sumSq / (2.0 * static_cast<double>(outFrames))) : 0.0));
     o.set("nonFiniteSamples", JsonValue::makeInt(static_cast<int64_t>(nonFinite)));
     return emit(std::move(o));

@@ -50,6 +50,9 @@ export interface OfflineTrackSource extends TrackRouteInput {
   automationLanes?: readonly AutomationLane[];
   /** Optional MIDI clip & VSTi slot for virtual instrument synthesis. */
   midiClip?: MidiTrackClip;
+  midiOutputChannel?: number;
+  midiDrumMap?: 'none'|'gm'|'ezdrummer'|'custom';
+  vstiOutputBusMask?: number;
   vstiInstrument?: VstPluginSlot | null;
 }
 
@@ -212,6 +215,12 @@ function trackFaderAt(t: OfflineTrackSource, blockTimeSec: number): { trackVol: 
     }
   }
   return { trackVol, trackPan };
+}
+
+export function activeVstiSlot(track:Pick<OfflineTrackSource,'vstiInstrument'|'vstSlots'>):VstPluginSlot|null {
+  const main=track.vstiInstrument;
+  if(main?.enabled&&!main.bypassed)return main;
+  return track.vstSlots.find(v=>v.isInstrument&&v.enabled&&!v.bypassed)??null;
 }
 
 function activeFxVstSlots(slots: readonly VstPluginSlot[] | undefined): VstPluginSlot[] {
@@ -482,7 +491,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       !t.muted &&
       (!anySolo || t.solo) &&
       Boolean(t.midiClip?.notes?.length) &&
-      Boolean(t.vstiInstrument || t.vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed))
+      Boolean(activeVstiSlot(t))
   );
 
   // Only use the synchronous fast path if no asynchronous sink needs backpressure.
@@ -513,10 +522,13 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     // 1a. Synthesize VSTi if track has MIDI notes and a VSTi instrument
     const trackHasVsti =
       Boolean(t.midiClip?.notes?.length) &&
-      Boolean(t.vstiInstrument || t.vstSlots.some((v) => v.isInstrument && v.enabled && !v.bypassed));
+      Boolean(activeVstiSlot(t));
     if (trackHasVsti && opts.renderVstiTrack) {
       const synth = await opts.renderVstiTrack(t, totalFrames, fs, opts.signal);
+      if (!synth) throw new Error('No se generó PCM del instrumento VSTi de '+t.name+'.');
       if (synth) {
+        if (synth.left.length !== totalFrames || synth.right.length !== totalFrames)
+          throw new Error('PCM VSTi incompleto en '+t.name+'.');
         if (!workL && !workR && t.readBlock) {
           workL = new Float32Array(totalFrames);
           workR = new Float32Array(totalFrames);

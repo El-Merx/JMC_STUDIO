@@ -110,11 +110,12 @@ export function pluginInfo(pluginPath, { classIndex = 0, sampleRate = 48000, tim
  */
 export async function renderThroughPlugin({
   pluginPath, classIndex = 0, inputWav, outputWav, durationSec, sampleRate = 48000, block = 512,
-  midiNotes, midiControls, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000, realtime = false,
+  midiNotes, midiControls, outputBusMask, params, stateIn, stateOut, compensate = true, tailSec, format = 'float32', timeoutMs = 120000, realtime = false,
 }) {
   const args = ['render', '--plugin', pluginPath, '--class', String(classIndex), '--out', outputWav,
     '--sr', String(sampleRate), '--block', String(block), '--format', format, '--timeout-ms', String(Math.max(1000, timeoutMs - 2000))];
   if (realtime) args.push('--mode', 'realtime');
+  if (outputBusMask != null) args.push('--output-bus-mask', String((Number(outputBusMask) >>> 0) || 1));
   if (inputWav) args.push('--in', inputWav);
   else args.push('--duration', String(durationSec ?? 2));
   if (compensate) args.push('--compensate', '1');
