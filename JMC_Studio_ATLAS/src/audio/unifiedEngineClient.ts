@@ -155,6 +155,38 @@ export function encodeAudioBufferToFloat32Wav(buffer: AudioBuffer): ArrayBuffer 
   return ab;
 }
 
+/**
+ * Encode exact mono/stereo float WAV into immutable bounded chunks.
+ * Avoid a second contiguous PCM allocation during native staging.
+ * Yield between groups so the renderer can service UI/input.
+ * Blob storage is browser-managed, not guaranteed disk-backed.
+ */
+export async function encodeAudioBufferToFloat32WavBlob(buffer:AudioBuffer):Promise<Blob>{
+  const channels=Math.min(2,Math.max(1,buffer.numberOfChannels));
+  const frames=buffer.length,rate=Math.round(buffer.sampleRate||48000),dataBytes=frames*channels*4;
+  if(!Number.isSafeInteger(frames)||frames<1||!Number.isInteger(rate)||rate<8000||rate>384000||dataBytes+44>256*1024*1024)
+    throw Error('El clip WAV supera el límite nativo de 256 MiB o su formato es inválido.');
+  const h=new DataView(new ArrayBuffer(44));
+  const str=(offset:number,value:string)=>{for(let i=0;i<value.length;i++)h.setUint8(offset+i,value.charCodeAt(i));};
+  str(0,'RIFF');h.setUint32(4,36+dataBytes,true);str(8,'WAVE');str(12,'fmt ');
+  h.setUint32(16,16,true);h.setUint16(20,3,true);h.setUint16(22,channels,true);
+  h.setUint32(24,rate,true);h.setUint32(28,rate*channels*4,true);h.setUint16(32,channels*4,true);h.setUint16(34,32,true);
+  str(36,'data');h.setUint32(40,dataBytes,true);
+  const parts:BlobPart[]=[h.buffer],block=16384,l=buffer.getChannelData(0),r=channels===2?buffer.getChannelData(1):null;
+  const bytes=new ArrayBuffer(block*channels*4),v=new DataView(bytes);
+  for(let pos=0;pos<frames;pos+=block){
+    const n=Math.min(block,frames-pos);
+    for(let i=0;i<n;i++){
+      const offset=i*channels*4;
+      v.setFloat32(offset,l[pos+i],true);
+      if(r)v.setFloat32(offset+4,r[pos+i],true);
+    }
+    parts.push(new Blob([new Uint8Array(bytes,0,n*channels*4)]));
+    if((Math.floor(pos/block)&15)===15)await new Promise<void>(resolve=>setTimeout(resolve,0));
+  }
+  return new Blob(parts,{type:'audio/wav'});
+}
+
 const uploadedWavPathCache = new WeakMap<AudioBuffer, Promise<{ wavPath: string; uploadId?: string }>>();
 
 export const unifiedEngineClient = {
@@ -232,7 +264,7 @@ export const unifiedEngineClient = {
     const cached = uploadedWavPathCache.get(audioBuffer);
     if (cached) return (await cached).wavPath;
     const uploadPromise = (async () => {
-      const wavAb = encodeAudioBufferToFloat32Wav(audioBuffer);
+      const wavAb = await encodeAudioBufferToFloat32WavBlob(audioBuffer);
       const res = await fetch(`/api/audio/unified/clip-upload?clipKey=${encodeURIComponent(clipKey)}`, {
         method: 'POST',
         headers: { ...H, 'Content-Type': 'audio/wav' },

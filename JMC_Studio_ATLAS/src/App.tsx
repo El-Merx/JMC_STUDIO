@@ -1573,8 +1573,8 @@ export default function App() {
         .setLoop(loopOn && loopEndSec > loopStartSec + 0.1, Math.round(loopStartSec * sr), Math.round(loopEndSec * sr))
         .catch(() => {});
 
-      await Promise.all(
-        candidates.map(async (t) => {
+      // Bounded staging: never encode and upload all eight full PCM tracks concurrently.
+      await mapSequential(candidates, async (t) => {
           const isInst = Boolean(t.mix.vstiInstrument);
           const gain = faderToGain(t.mix.volume);
           // Partial configure_track: NEVER touches monitorEnabled, recArmed, or hardware chL/chR!
@@ -1606,8 +1606,7 @@ export default function App() {
           } else if (!isInst) {
             await unifiedEngineClient.clearAudioClips(t.id);
           }
-        })
-      );
+      });
     },
     [getUnifiedSampleRate, syncMetronomeToGuide, syncNativeMetronome]
   );

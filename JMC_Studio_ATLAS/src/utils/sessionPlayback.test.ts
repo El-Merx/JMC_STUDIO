@@ -163,3 +163,14 @@ test('4.1.6: output streaming waits for sink backpressure and does not retain a 
   assert.equal(result.left.length,0);
   assert.equal(result.right.length,0);
 });
+
+import {encodeAudioBufferToFloat32Wav,encodeAudioBufferToFloat32WavBlob} from '../audio/unifiedEngineClient';
+test('4.1.6 chunked native staging is byte-identical for mono and stereo, including final partial chunk',async()=>{
+ for(const channels of [1,2]){
+  const buffer=new TestAudioBuffer({length:33001,numberOfChannels:channels,sampleRate:44100}) as unknown as AudioBuffer;
+  for(let ch=0;ch<channels;ch++)for(let i=0;i<buffer.length;i++)buffer.getChannelData(ch)[i]=Math.sin(i*.019+ch)*.75;
+  const expected=encodeAudioBufferToFloat32Wav(buffer),blob=await encodeAudioBufferToFloat32WavBlob(buffer);
+  assert.equal(blob.type,'audio/wav');assert.equal(blob.size,expected.byteLength);
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()),new Uint8Array(expected));
+ }
+});
