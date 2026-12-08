@@ -192,8 +192,8 @@ static bool loadHosted(Hosted& h, std::string& err) {
         }
         initialStatePtr = &initialState;
     }
-    if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err, initialStatePtr)) return false;
     if (!arg("output-bus-mask").empty()) h.setOutputBusMask(static_cast<uint32_t>(std::strtoul(arg("output-bus-mask").c_str(), nullptr, 10)));
+    if (!h.load(path, static_cast<int>(argNum("class", 0)), sr, block, arg("mode") == "realtime", err, initialStatePtr)) return false;
     std::string params = arg("params");  // "id=plain,id=plain"
     size_t pos = 0;
     while (pos < params.size()) {
@@ -317,6 +317,13 @@ static int cmdRender() {
     std::stable_sort(evs.begin(), evs.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) { return a.frame < b.frame; });
 
     const bool realtime = arg("mode") == "realtime";
+    TransportContextState renderTransport;
+    renderTransport.playing=true;
+    renderTransport.tempo=argNum("tempo",120.0);
+    renderTransport.timeSigNum=static_cast<int32>(argNum("sig-num",4));
+    renderTransport.timeSigDen=static_cast<int32>(argNum("sig-den",4));
+    h.setTransportContext(renderTransport);
+    const auto projectOffset=static_cast<size_t>(std::llround(std::clamp(argNum("project-start-sec",0.0),0.0,3600.0)*in.sampleRate));
     const auto renderStart = std::chrono::steady_clock::now();
     size_t ei = 0;
     for (size_t pos = 0; pos < totalIn; pos += static_cast<size_t>(block)) {
@@ -332,7 +339,7 @@ static int cmdRender() {
             e.frame = e.frame > pos ? e.frame - pos : 0;
             local.push_back(e);
         }
-        if (!h.processBlock(inL.data() + pos, inR.data() + pos, outL.data() + pos, outR.data() + pos, n, local, pos, err)) return fail(err);
+        if (!h.processBlock(inL.data() + pos, inR.data() + pos, outL.data() + pos, outR.data() + pos, n, local, pos+projectOffset, err)) return fail(err);
     }
     touchDeadline(0);
 

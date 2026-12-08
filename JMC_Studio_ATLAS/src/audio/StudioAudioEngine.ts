@@ -5,7 +5,7 @@ import {buildPairedMetricGrid,midiMeterAt,type MeterBeatGrid} from '../utils/tem
 import {countInPhase} from '../utils/avAlign';
 import { jmcResolveFx, jmcApplyNativeFx, jmcCreatePeak, jmcGateTarget, jmcCreatePeakGuard, jmcApplyPeakGuard, jmcReadFxAnalysis, type NativeFxSettings } from './nativeFx';
 import { renderMixOfflineAsync, type OfflineTrackSource } from './offlineMixRenderer';
-import { processVstChainViaHost, renderVstiTrackViaHost } from './vstGraphBridge';
+import { processVstChainViaHost, renderVstiTrackViaHost,decodeWavToStereoFloat32 } from './vstGraphBridge';
 import type { SignalMeterSnapshot } from './lufsCorrelationMeter';
 import type {
   ChannelMixSettings,
@@ -87,9 +87,13 @@ export class StudioAudioEngine {
   private masterMeterSink:GainNode|null=null;
   private masterSignalStats:{frames:number;peak:number;overs:number;invalid:number}|null=null;
   private lastMasterExport:{peak:number;overs:number}|null=null;
-  private nativeMasterExportCapture:((start:number,duration:number,signal:AbortSignal|undefined,progress:(n:number)=>void)=>Promise<AudioBuffer>)|null=null;
+  private nativeMasterExportCapture:((start:number,duration:number,signal:AbortSignal|undefined,progress:(n:number)=>void)=>Promise<Blob>)|null=null;
   public setNativeMasterExportCapture(capture:typeof this.nativeMasterExportCapture){this.nativeMasterExportCapture=capture;}
   public hasNativeMasterExportCapture(){return this.nativeMasterExportCapture!==null;}
+  public async captureNativeMasterWav(start:number,duration:number,signal:AbortSignal|undefined,progress:(n:number)=>void){
+    if(!this.nativeMasterExportCapture)throw Error('Captura nativa no preparada.');
+    this.lastMasterExport=null;return this.nativeMasterExportCapture(start,duration,signal,progress);
+  }
   private captureStats:{droppedFrames:number;emptyInputFrames:number;suspectZeroRuns:number;flushAcknowledged:boolean}|null=null;
   private lastCaptureEngine:'AudioWorklet'|'ScriptProcessor'|null=null;
   private nativeUnifiedEngineActive = false;
@@ -1280,7 +1284,13 @@ export class StudioAudioEngine {
    */
   public async captureMasterPcm(tracks: import('../types/studio').TrackState[], rangeStart:number, duration:number, signal:AbortSignal|undefined, progress:(n:number)=>void):Promise<AudioBuffer>{
     this.lastMasterExport=null;
-    if(this.nativeMasterExportCapture)return this.nativeMasterExportCapture(rangeStart,duration,signal,progress);
+    if(this.nativeMasterExportCapture){
+      const wav=await this.captureNativeMasterWav(rangeStart,duration,signal,progress);
+      const decoded=decodeWavToStereoFloat32(await wav.arrayBuffer());
+      signal?.throwIfAborted();
+      const ctx=await this.ensureContextAsync(),buffer=ctx.createBuffer(2,decoded.left.length,decoded.sampleRate);
+      buffer.getChannelData(0).set(decoded.left);buffer.getChannelData(1).set(decoded.right);return buffer;
+    }
     return this.renderOfflineSignalMix(tracks, rangeStart, duration, { signal, progress });
   }
 

@@ -782,6 +782,9 @@ export function vstHostApi(opts = {}) {
             let sampleRate = Number(url.searchParams.get('sr')) || 48000;
             const compensate = url.searchParams.get('compensate') !== '0';
             const snapshot = url.searchParams.get('snapshot') === '1';
+            const bounded=(key,min,max,fallback)=>{const v=url.searchParams.get(key);const n=v===null?fallback:Number(v);return Number.isFinite(n)&&n>=min&&n<=max?n:fallback;};
+            const tempo=bounded('tempo',20,300,120),sigNum=Math.round(bounded('sigNum',1,32,4)),rawDen=bounded('sigDen',1,16,4),sigDen=[1,2,4,8,16].includes(rawDen)?rawDen:4;
+            const projectStartSec=bounded('projectStartSec',0,3600,0);
 
             if (contentType.includes('application/json')) {
               const body = JSON.parse((await readBody(req, 32 * 1024 * 1024)).toString('utf8'));
@@ -849,6 +852,7 @@ export function vstHostApi(opts = {}) {
               midiNotes,
               midiControls,
               outputBusMask,
+              tempo,sigNum,sigDen,projectStartSec,
               params,
               stateIn,
               stateOut: snapshot ? undefined : stateOutPath,

@@ -19,6 +19,7 @@ import {
   renderVst3Midi,
   updateVst3Instance,
   type VstRenderMidiControl,
+  type VstRenderTransport,
 } from '../utils/vstHostClient';
 
 export function encodeStereoFloat32Wav(left: Float32Array, right: Float32Array, sampleRate: number): Uint8Array {
@@ -289,7 +290,8 @@ export async function processVstChainViaHost(
   right: Float32Array,
   sampleRate: number,
   signal?: AbortSignal,
-  isolate = true
+  isolate = true,
+  transport?:VstRenderTransport
 ): Promise<VstChainProcessResult> {
   let curL = left;
   let curR = right;
@@ -307,8 +309,8 @@ export async function processVstChainViaHost(
     const wavBytes = encodeStereoFloat32Wav(curL, curR, sampleRate);
     // compensate = false: preserve exact plugin delay so offlineMixRenderer aligns parallel paths once
     const rendered = isolate
-      ? await withVstRenderInstance(slot, sampleRate, (id) => renderVst3Audio(id, wavBytes, sampleRate, false, signal, true))
-      : await renderVst3Audio(await ensureVstSlotInstance(slot, sampleRate, scopeKey), wavBytes, sampleRate, false, signal);
+      ? await withVstRenderInstance(slot, sampleRate, (id) => renderVst3Audio(id, wavBytes, sampleRate, false, signal, true,transport))
+      : await renderVst3Audio(await ensureVstSlotInstance(slot, sampleRate, scopeKey), wavBytes, sampleRate, false, signal,false,transport);
     if (rendered.bypassed) continue;
 
     const decoded = decodeWavToStereoFloat32(rendered.wav);
@@ -349,7 +351,8 @@ export async function renderVstiTrackViaHost(
   sampleRate: number,
   signal?: AbortSignal,
   rangeStartSec = 0,
-  isolate = true
+  isolate = true,
+  transport?:VstRenderTransport
 ): Promise<{ left: Float32Array; right: Float32Array } | null> {
   if (!track.midiClip?.notes?.length) return null;
   const vsti = activeVstiSlot(track);
@@ -368,9 +371,9 @@ export async function renderVstiTrackViaHost(
 
   const rendered = isolate
     ? await withVstRenderInstance(vsti, sampleRate, (id) =>
-        renderVst3Midi(id, notes, durationSec, sampleRate, signal, true, controls, track.vstiOutputBusMask ?? 1)
+        renderVst3Midi(id, notes, durationSec, sampleRate, signal, true, controls, track.vstiOutputBusMask ?? 1,transport)
       )
-    : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal, false, controls, track.vstiOutputBusMask ?? 1);
+    : await renderVst3Midi(await ensureVstSlotInstance(vsti, sampleRate, track.id), notes, durationSec, sampleRate, signal, false, controls, track.vstiOutputBusMask ?? 1,transport);
   const decoded = decodeWavToStereoFloat32(rendered.wav);
   if(decoded.sampleRate!==sampleRate||decoded.left.length<totalFrames||decoded.right.length<totalFrames)
     throw Error('PCM VSTi incompleto o frecuencia incorrecta en '+track.name+' ('+vsti.pluginName+').');

@@ -26,7 +26,7 @@ import { snapshotTrack, restorePcm } from './utils/recovery';
 import { cameras, sessionChannels, masterGuide, chooseTempoTrack, migrateBacking, prepareBacking } from './utils/backingTracks';
 import { musicRequest, scaleGrid } from './utils/musicClient';
 import { exportMasterWav } from './utils/wavExport';
-import {decodeWavToStereoFloat32} from './audio/vstGraphBridge';
+import {readNativeMasterHeader} from './utils/nativeMasterWav';
 import { VisualInspector } from './components/VisualInspector';
 import { ReferencePanel, type NativeMidiTrackSelection } from './components/ReferencePanel';
 import { MidiPianoRollModal } from './components/MidiPianoRollModal';
@@ -141,6 +141,20 @@ import {
 } from './utils/waveformMath';
 import { analyzeReferenceTempo, type ReferenceTempoAnalysis } from './utils/tempoAnalysis';
 
+// Wait for the decoder's first frame, not for an arbitrary fixed pre-roll.
+// A defective/missing video must not block the audio transport indefinitely.
+function prepareVideoFrame(video:HTMLVideoElement):Promise<boolean>{
+  if(!video.seeking&&video.readyState>=2)return Promise.resolve(true);
+  return new Promise(resolve=>{
+    const clean=()=>{clearTimeout(timer);video.removeEventListener('loadeddata',check);video.removeEventListener('canplay',check);video.removeEventListener('seeked',check);video.removeEventListener('error',fail);};
+    const done=(ready:boolean)=>{clean();resolve(ready);};
+    const check=()=>{if(!video.seeking&&video.readyState>=2)done(true);};
+    const fail=()=>done(false);
+    const timer=setTimeout(fail,2500);
+    video.addEventListener('loadeddata',check);video.addEventListener('canplay',check);video.addEventListener('seeked',check);video.addEventListener('error',fail);
+    video.preload='auto';check();
+  });
+}
 const EMPTY_COUNT_IN: CountInState = {
   active: false,
   currentBar: 0,
@@ -1629,7 +1643,7 @@ export default function App() {
    * AudioBuffers are uploaded once and cached in WeakMap for instant subsequent Play/Seek.
    */
   const syncSessionToUnifiedEngine = useCallback(
-    async (tracksToSync: TrackState[], excludeTrackId: number | null) => {
+    async (tracksToSync: TrackState[], excludeTrackId: number | null,strict=false) => {
       const sr = getUnifiedSampleRate();
       const candidates = tracksToSync.filter((t) => t.id !== excludeTrackId);
 
@@ -1646,7 +1660,7 @@ export default function App() {
       const loopEndSec = lr.enabled && lr.endSec > lr.startSec + 0.2 ? Math.min(dur, lr.endSec) : dur;
       await unifiedEngineClient
         .setLoop(loopOn && loopEndSec > loopStartSec + 0.1, Math.round(loopStartSec * sr), Math.round(loopEndSec * sr))
-        .catch(() => {});
+        .catch(e => {if(strict)throw e;});
 
       // Bounded staging: never encode and upload all eight full PCM tracks concurrently.
       await mapSequential(candidates, async (t) => {
@@ -1663,7 +1677,7 @@ export default function App() {
               gain,
               pan: t.mix.pan,
             })
-            .catch(() => {});
+            .catch(e => {if(strict)throw e;});
 
           if (!isInst && t.audioBuffer) {
             // activeTracks already contains timeline PCM, including region moves, gaps and fades.
@@ -2129,6 +2143,10 @@ export default function App() {
           const staged = await scheduleAllTrackAudio(startFrom, 0, null);
           if (staged?.failedTracks.length) throw new Error(`Falló la carga MIDI: ${staged.failedTracks.join(', ')}`);
           await unifiedEngineClient.transportSeek(Math.round(startFrom * sr));
+          const ready=await Promise.all(activeTracksRef.current.filter(t=>t.videoUrl&&!t.audioOnly&&visualPlan(startFrom,t).shouldPlay).map(t=>{
+            const el=videoElementsRef.current.get(t.id);return el?prepareVideoFrame(el):Promise.resolve(true);
+          }));
+          if(ready.some(r=>!r))setBannerNotice('Un video no confirmó el primer fotograma; el audio mantiene su reloj nativo.');
           await countIn();
           if (generation !== playGenerationRef.current) return;
           await unifiedEngineClient.transportPlay();
@@ -3390,7 +3408,7 @@ export default function App() {
             if(!decoded)throw Error('Audio no preparado para captura nativa: '+t.name);
             t.audioBuffer=decoded;
           }
-          await syncSessionToUnifiedEngine(snapshot,null);
+          await syncSessionToUnifiedEngine(snapshot,null,true);
           const sig=String(metronomeRef.current.timeSignature||'4/4').split('/').map(Number);
           await unifiedEngineClient.setTempo(metronomeRef.current.bpm||120,sig[0]||4,sig[1]||4);
           const staged=await midiLiveService.startRealtimeMidiPlayback(snapshot,0);
@@ -3407,18 +3425,16 @@ export default function App() {
             const tick=window.setInterval(()=>{void fetch(url,{headers}).then(r=>r.json()).then(s=>{
               if(signal?.aborted)abort();else if(s.busy)progress(Math.min(98,Math.floor(100*(Number(s.frames)||0)/Math.max(1,duration*sr))));
             }).catch(()=>{});},500);
-            let decoded:ReturnType<typeof decodeWavToStereoFloat32>;
+            let blob:Blob;
             try{
               if(signal?.aborted)abort();
               const resp=await pending;
               if(!resp.ok){const failure=await resp.json().catch(()=>null);throw Error(failure?.error||'Error capturando el máster nativo.');}
-              decoded=decodeWavToStereoFloat32(await resp.arrayBuffer());
+              blob=await resp.blob();
               signal?.throwIfAborted();
             }finally{window.clearInterval(tick);signal?.removeEventListener('abort',abort);}
-            if(decoded.left.length!==Math.round(duration*decoded.sampleRate)||decoded.right.length!==decoded.left.length)throw Error('Longitud de captura nativa incorrecta.');
-            const ctx=await studioAudioEngine.ensureContextAsync(),buffer=ctx.createBuffer(2,decoded.left.length,decoded.sampleRate);
-            buffer.getChannelData(0).set(decoded.left);buffer.getChannelData(1).set(decoded.right);
-            progress(100);return buffer;
+            await readNativeMasterHeader(blob,duration);
+            progress(100);return blob;
           });
         }
         if(config==='wav'){

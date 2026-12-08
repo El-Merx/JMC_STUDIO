@@ -194,17 +194,20 @@ export function deleteVst3Instance(instanceId: string) {
   });
 }
 
+export interface VstRenderTransport {tempo:number;sigNum:number;sigDen:number;startSec:number}
+function transportQuery(t?:VstRenderTransport){return t?`&tempo=${encodeURIComponent(t.tempo)}&sigNum=${encodeURIComponent(t.sigNum)}&sigDen=${encodeURIComponent(t.sigDen)}&projectStartSec=${encodeURIComponent(t.startSec)}`:'';}
 export async function renderVst3Audio(
   instanceId: string,
   wavBytes: ArrayBuffer | Uint8Array,
   sampleRate = 48000,
   compensate = true,
   signal?: AbortSignal,
-  snapshot = false
+  snapshot = false,
+  transport?:VstRenderTransport
 ): Promise<{ wav: ArrayBuffer; latencySamples: number; bypassed: boolean; peak: number }> {
   const body = wavBytes instanceof Uint8Array ? wavBytes.slice().buffer : wavBytes;
   const res = await fetch(
-    `/api/vst3/instances/${encodeURIComponent(instanceId)}/render?sr=${sampleRate}&compensate=${compensate ? '1' : '0'}&snapshot=${snapshot ? '1' : '0'}`,
+    `/api/vst3/instances/${encodeURIComponent(instanceId)}/render?sr=${sampleRate}&compensate=${compensate ? '1' : '0'}&snapshot=${snapshot ? '1' : '0'}${transportQuery(transport)}`,
     { method: 'POST', headers: { ...H, 'Content-Type': 'audio/wav' }, body, signal }
   );
   if (!res.ok) {
@@ -234,9 +237,10 @@ export async function renderVst3Midi(
   signal?: AbortSignal,
   snapshot = false,
   midiControls?: VstRenderMidiControl[],
-  outputBusMask = 1
+  outputBusMask = 1,
+  transport?:VstRenderTransport
 ): Promise<{ wav: ArrayBuffer; peak: number }> {
-  const res = await fetch(`/api/vst3/instances/${encodeURIComponent(instanceId)}/render?snapshot=${snapshot ? '1' : '0'}`, {
+  const res = await fetch(`/api/vst3/instances/${encodeURIComponent(instanceId)}/render?snapshot=${snapshot ? '1' : '0'}${transportQuery(transport)}`, {
     method: 'POST',
     headers: { ...H, 'Content-Type': 'application/json' },
     body: JSON.stringify({ midiNotes, midiControls, durationSec, sampleRate, outputBusMask }),

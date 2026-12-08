@@ -823,7 +823,7 @@ public:
         }
         for (int32 i = 0; i < nOut; ++i) {
             const BusInfo& bi = outInfos[static_cast<size_t>(i)];
-            bool shouldActivate = (i == 0) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0);
+            bool shouldActivate = (i == 0) || bi.busType == kMain || ((bi.flags & BusInfo::kDefaultActive) != 0) || (i < 32 && (outputBusMask_ & (1u << i)) != 0);
             tresult ar = comp->activateBus(kAudio, kOutput, i, shouldActivate);
             bool isActive = shouldActivate;
             if (shouldActivate && ar != kResultOk && ar != kNotImplemented) {
