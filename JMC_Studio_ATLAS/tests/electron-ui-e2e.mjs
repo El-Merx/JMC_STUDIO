@@ -109,20 +109,32 @@ async function waitForMainTarget(port, timeoutMs = 45000) {
   throw new Error('Timed out waiting for Electron main renderer window via CDP');
 }
 
-async function waitUntil(cdp, jsCheck, label, timeoutMs = 20000) {
+// Only retry read-only startup probes if Blink is replacing its initial document.
+// Never replay clicks, writes, or a completed test after an unexpected navigation.
+function isStartupContextTransition(error) {
+  return /Execution context was destroyed|Cannot find context with specified id|Cannot find default execution context|Inspected target navigated/i.test(String(error?.message || error));
+}
+
+async function waitUntil(cdp, jsCheck, label, timeoutMs = 20000, allowStartupContextTransition = false) {
   const deadline = Date.now() + timeoutMs;
+  let transientError = '';
   while (Date.now() < deadline) {
-    const ok = await cdp.eval(jsCheck);
-    if (ok) return ok;
+    try {
+      const ok = await cdp.eval(jsCheck);
+      if (ok) return ok;
+    } catch (error) {
+      if (!allowStartupContextTransition || !isStartupContextTransition(error)) throw error;
+      transientError = String(error.message || error);
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error(`Timeout waiting for: ${label}`);
+  throw new Error(`Timeout waiting for: ${label}${transientError ? ' (last startup transition: ' + transientError + ')' : ''}`);
 }
 
 // CDP can acknowledge a viewport override before Blink has committed its media
 // queries and layout. Require three stable animation frames at the requested
 // viewport; do not relax any subsequent geometry assertions.
-async function setViewport(cdp, width, height) {
+async function setViewport(cdp, width, height, startup = false) {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   await waitUntil(cdp, `(async () => {
     const frames = [];
@@ -139,7 +151,7 @@ async function setViewport(cdp, width, height) {
     return frames.every(f=>JSON.stringify(f)===JSON.stringify(last)) &&
       last.w===${width} && last.h===${height} && last.cw===${width} && last.ch===${height} &&
       last.compact===(${width}<=1060||${height}<=650) ? last : false;
-  })()`, 'Viewport and CSS media queries settled at '+width+'x'+height);
+  })()`, 'Viewport and CSS media queries settled at '+width+'x'+height, 20000, startup);
 }
 
 const report = {
@@ -176,17 +188,42 @@ const child = spawn(
   }
 );
 
-let stderrTail = '';
-child.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-4000); });
+let stderrTail = '', stdoutTail = '';
+let cdp = null;
+let childExit = null;
+child.stderr.on('data', (d) => { stderrTail = (stderrTail + d.toString()).slice(-12000); });
+child.stdout.on('data', (d) => { stdoutTail = (stdoutTail + d.toString()).slice(-12000); });
+child.on('exit', (code, signal) => { childExit = { code, signal }; });
 
 try {
   const target = await waitForMainTarget(cdpPort);
-  const cdp = new CdpClient(target.webSocketDebuggerUrl);
+  cdp = new CdpClient(target.webSocketDebuggerUrl);
+  console.log('[ELECTRON-E2E] CDP attached:', target.url);
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
 
-  // Set realistic desktop viewport 1366x768 (Section 13) for visual verification
-  await setViewport(cdp, 1366, 768);
+  // A localhost DevTools target is exposed before the initial load commits.
+  // Wait for the real workspace in a complete document and three stable paint
+  // frames before any viewport override or UI interaction.
+  const startupInfo = await waitUntil(cdp, `(async () => {
+    const ready = () => document.readyState === 'complete' &&
+      Boolean(document.querySelector('.canvas-v5')) &&
+      Boolean(document.querySelector('#atlas-home-title')) &&
+      Boolean(document.querySelector('[data-testid="atlas-top-nav"]'));
+    if (!ready()) return false;
+    const initialRoot = document.querySelector('.canvas-v5');
+    const initialHref = location.href;
+    for (let i = 0; i < 3; i++) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (!ready() || location.href !== initialHref || document.querySelector('.canvas-v5') !== initialRoot) return false;
+    }
+    return { url: location.href, readyState: document.readyState, title: document.title };
+  })()`, 'Installed Electron workspace document committed', 45000, true);
+  recordStep('startup_document_ready', startupInfo);
+
+  // Set realistic desktop viewport 1366x768 (Section 13) for visual verification.
+  // The initial read-only geometry probe alone may tolerate a startup transition.
+  await setViewport(cdp, 1366, 768, true);
 
   // 1. Verify Home screen + ATLAS 3.5.3 Flagship Glass Shell (Unified 56px Topbar, 7-workspace pill nav, full-width workspace, 28px Status Bar)
   const homeInfo = await waitUntil(
@@ -936,16 +973,27 @@ try {
   report.ok = true;
   report.finishedAt = new Date().toISOString();
   fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.json'), JSON.stringify(report, null, 2));
-  cdp.close();
 } catch (err) {
   report.error = err instanceof Error ? err.message : String(err);
   report.stderrTail = stderrTail;
+  report.stdoutTail = stdoutTail;
+  report.childExit = childExit;
+  report.errorStack = err instanceof Error ? err.stack : undefined;
   report.finishedAt = new Date().toISOString();
   fs.writeFileSync(path.join(evidenceDir, 'electron-ui-e2e.json'), JSON.stringify(report, null, 2));
   console.error('[ELECTRON-E2E] FAILED:', report.error);
   process.exitCode = 1;
 } finally {
+  cdp?.close();
   try { child.kill('SIGTERM'); } catch {}
   await new Promise((r) => setTimeout(r, 500));
+  // The isolated profile is removed after each run; keep actual engine/renderer
+  // diagnostics before cleanup so startup failures are diagnosable from CI.
+  try {
+    const logs = path.join(qaProfile, 'JMCStudioAtlas', 'logs');
+    if (fs.existsSync(logs)) fs.cpSync(logs, path.join(evidenceDir, 'electron-e2e-profile-logs'), { recursive: true });
+  } catch (error) {
+    console.warn('[ELECTRON-E2E] Could not preserve profile logs:', String(error));
+  }
   try { fs.rmSync(qaProfile, { recursive: true, force: true }); } catch {}
 }
