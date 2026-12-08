@@ -7,6 +7,7 @@ import { resolveCanonicalMonitorEnabled } from './types/canonicalStudio';
 import { nativeMasterClock } from './audio/nativeMasterClock';
 import { unifiedEngineClient } from './audio/unifiedEngineClient';
 import {mapSequential,recordingAnchor,uiInterval} from "./utils/atlas";
+import {AudioPriorityGovernor} from "./utils/audioPriorityGovernor";
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
 import { origin } from './utils/originRuntime';
@@ -439,6 +440,7 @@ export default function App() {
   const preparingRecordingRef=useRef(false);
   const lastDriftFixMsRef = useRef<Map<number, number>>(new Map());
   const [audioSessionKey, setAudioSessionKey] = useState('initial');
+  const governorRef=useRef(new AudioPriorityGovernor());
 
   // ATLAS 4.1.2 P0: Feed authoritative C++ sample clock telemetry into nativeMasterClock.
   // NEVER hard-seek <video> elements from this 100ms HTTP poll — `startPlaybackLoop` is the
@@ -460,6 +462,7 @@ export default function App() {
           ? `unified:${data.ownerPid}:${data.sessionEpoch}:${data.telemetry.sampleRate}:${data.telemetry.blockSize}`
           : `${data?.owner || 'none'}:${data?.sessionEpoch || 0}:${data?.effectiveSampleRate || 0}:${data?.effectiveBuffer || 0}`;
         nativeMasterClock.updateFromTelemetry(data?.telemetry ?? null, active);
+        governorRef.current.update(key,active,data?.telemetry??null,performance.now());
         studioAudioEngine.setNativeUnifiedEngineActive(active);
         midiLiveService.setAudioSession(key, active ? {
           sampleRate: Number(data.telemetry.sampleRate),
@@ -477,6 +480,7 @@ export default function App() {
     return () => {
       alive = false;
       window.clearInterval(timer);
+      governorRef.current.reset();
     };
   }, []);
 
@@ -1861,7 +1865,7 @@ export default function App() {
             }catch{}
           });
         }
-        if(nowPerfMs-lastUi>=uiInterval()){lastUi=nowPerfMs;setCurrentTimeSec(visualElapsed);}
+        if(nowPerfMs-lastUi>=governorRef.current.uiInterval(uiInterval(),nowPerfMs)){lastUi=nowPerfMs;setCurrentTimeSec(visualElapsed);}
         playbackRafRef.current = requestAnimationFrame(tick);
       };
 
@@ -2427,7 +2431,7 @@ export default function App() {
             0,
             studioAudioEngine.getAudioCurrentTime() - actualStartAudio
           );
-          const now=performance.now();if(now-lastRecVisual>=80){lastRecVisual=now;for(const t of activeTracksRef.current)if(t.id!==armedTrackId)syncMovedVideo(t,recordFromRef.current+elapsed);}if(now-lastRecUi>=uiInterval()){lastRecUi=now;setCurrentTimeSec(recordFromRef.current+elapsed);}
+          const now=performance.now();if(now-lastRecVisual>=80){lastRecVisual=now;for(const t of activeTracksRef.current)if(t.id!==armedTrackId)syncMovedVideo(t,recordFromRef.current+elapsed);}if(now-lastRecUi>=governorRef.current.uiInterval(uiInterval(),now)){lastRecUi=now;setCurrentTimeSec(recordFromRef.current+elapsed);}
           playbackRafRef.current = requestAnimationFrame(recTick);
         };
         playbackRafRef.current = requestAnimationFrame(recTick);

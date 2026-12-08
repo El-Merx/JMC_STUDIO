@@ -20,6 +20,7 @@ import { midiLiveService } from '../audio/midiLiveService';
 import { nativeMasterClock } from '../audio/nativeMasterClock';
 import { studioAudioEngine } from '../audio/StudioAudioEngine';
 import { unifiedEngineClient, type UnifiedEngineTelemetry } from '../audio/unifiedEngineClient';
+import {deadlineLoad} from '../utils/audioPriorityGovernor';
 
 interface NativeSignalDevicesPanelProps {
   settings: HardwareSettings;
@@ -482,7 +483,7 @@ export function NativeSignalDevicesPanel({
                 className="px-2 py-1 rounded border border-cyan-400/40">
                 Multinúcleo experimental: {parallel.parallelTracksEnabled?'ON':'OFF'}
               </button>
-              <span>Bloques paralelos: {parallel.parallelBlocks??0} · p99: {Number(parallel.p99BlockMs||0).toFixed(2)} ms</span>
+              <span>Bloques paralelos: {parallel.parallelBlocks??0} · p99: {Number(parallel.p99BlockMs||0).toFixed(2)} ms · Presión del callback: {deadlineLoad(parallel)===null?'N/D':Math.round(deadlineLoad(parallel)!*100)+'%'} · Recargas WAV evitadas: {parallel.clipReloadsAvoided??0}</span>
               <span className="basis-full opacity-60">Optativo; usa dos hilos para pistas independientes. Grabación y perfiles diagnósticos siguen en serie. Desactívalo si un plugin presenta problemas.</span>
             </div>
           )}

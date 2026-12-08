@@ -16,3 +16,26 @@ test('warmup timeout stops encoder and rejects before count-in',async()=>{const 
 test('warmup error cleans up',async()=>{const {rec,stops}=mockRecorder('error');await assert.rejects(warmRecorder(rec,100),/codificador/);assert.equal(stops(),1);});
 import {assertProjectSchema,PROJECT_SCHEMA_VERSION} from './projectStorage';
 test('legacy unversioned and current schema readable, future schema rejected',()=>{assert.equal(PROJECT_SCHEMA_VERSION,1);assert.doesNotThrow(()=>assertProjectSchema({}));assert.doesNotThrow(()=>assertProjectSchema({schemaVersion:1}));assert.throws(()=>assertProjectSchema({schemaVersion:2}),/incompatible/);assert.throws(()=>assertProjectSchema({schemaVersion:0}));});
+
+import {AudioPriorityGovernor,deadlineLoad} from './audioPriorityGovernor';
+test('4.1.6 audio priority: callback pressure throttles UI only; hysteresis, stale telemetry and new driver reset',()=>{
+ const g=new AudioPriorityGovernor();
+ const t={sampleRate:48000,blockSize:480,callbacksProcessed:0,xruns:20,lastBlockMs:8,p99BlockMs:8};
+ assert.equal(deadlineLoad(t),.8);
+ const sample=(now:number,patch:Partial<typeof t>={})=>{Object.assign(t,patch);t.callbacksProcessed++;g.update('driver-a',true,t,now);};
+ sample(0);sample(100);
+ assert.equal(g.uiInterval(33,100),33);
+ // Duplicate telemetry must not count as another callback.
+ g.update('driver-a',true,t,150);assert.equal(g.uiInterval(33,150),33);
+ sample(200);assert.equal(g.uiInterval(33,200),100);
+ assert.equal(g.uiInterval(150,200),150);
+ assert.equal(g.uiInterval(33,1801),33,'stale status cannot throttle indefinitely');
+ for(let ms=300;ms<5300;ms+=100)sample(ms,{lastBlockMs:4,p99BlockMs:5});
+ assert.equal(g.uiInterval(33,5200),100);
+ sample(5300);assert.equal(g.uiInterval(33,5300),33);
+ sample(5400,{xruns:21});assert.equal(g.uiInterval(33,5400),100);
+ g.update('driver-b',true,{...t,callbacksProcessed:1,xruns:0},5500);
+ assert.equal(g.uiInterval(33,5500),33,'old xruns do not transfer across driver owners');
+ g.update('driver-b',false,null,5600);assert.equal(g.uiInterval(33,5600),33);
+ assert.equal(deadlineLoad({sampleRate:0}),null);
+});

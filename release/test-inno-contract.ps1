@@ -28,9 +28,7 @@ func main(){
 $fixture=Join-Path $dir 'fixture.exe'
 & go build -trimpath -o $fixture $src
 if($LASTEXITCODE -ne 0){throw 'Inno fixture compile failed'}
-$iss=Join-Path $root 'release\inno\Atlas.iss'
-& $compiler "/DAtlasCore=$fixture" "/DAtlasOutput=$dir" '/DAtlasVersion=4.1.6' '/DAtlasName=atlas-inno-fixture' $iss
-if($LASTEXITCODE -ne 0){throw 'Inno wizard compile failed'}
+& (Join-Path $root 'release\build-inno-setup.ps1') -Core $fixture -OutputDir $dir -Version '4.1.6' -Name 'atlas-inno-fixture'
 $setup=Join-Path $dir 'atlas-inno-fixture.exe'
 $marker=Join-Path $dir 'atlas-inno-fixture.txt'
 $target=Join-Path $dir 'ATLAS fixture path with spaces'
