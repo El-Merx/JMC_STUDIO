@@ -1,12 +1,12 @@
 {
-  "version": "4.1.5",
-  "codename": "UNIFIED AUDIO ARCHITECTURE",
-  "releaseDate": "2026-12-02",
+  "version": "4.1.6",
+  "codename": "HYBRID NATIVE CORE",
+  "releaseDate": "2026-12-08",
   "highlights": [
-    "Motor de audio C++ unificado (jmc-audio-engine) con ASIO / WASAPI Exclusive y WinMM MIDI",
-    "Host VST3 SDK 3.8.1 (MIT) instancia única (IComponent + IAudioProcessor + IEditController) con multi-out",
-    "Buses de grupo persistentes, PDC automático, relojes formales separados y bounce WAV offline",
-    "Estado canónico estilo Studio One, sincronía A/V por clip y telemetría honesta SIGNAL TRACE",
-    "Instalador comercial Windows x64 compilado con MSVC x64 y suite de certificación física incluida"
+    "Motor C++ ASIO / WASAPI y VST3 unificado; procesamiento paralelo de dos hilos optativo",
+    "PCM por bloques para WAV y MP4, staging secuencial y caché de clips",
+    "Freeze reversible de pistas de audio compatibles (sesión, MON OFF)",
+    "Proxies 480p a 30 FPS, gobernador de presión del callback y telemetría",
+    "Asistente Inno Setup 6 con despliegue transaccional, SHA-256 y rollback"
   ]
 }

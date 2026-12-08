@@ -25,7 +25,7 @@ import { cleanAtlasJobs, createAtlasJobDirectory } from './atlas-jobs.mjs';
 import { selectStemHardwarePolicy } from './model-manager.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url)), root=path.resolve(here,'../dist');
-let appVersion='4.1.5';try{appVersion=JSON.parse(fs.readFileSync(path.resolve(here,'../version.json'),'utf8')).version||appVersion;}catch{}
+let appVersion='4.1.6';try{appVersion=JSON.parse(fs.readFileSync(path.resolve(here,'../version.json'),'utf8')).version||appVersion;}catch{}
 const windows=process.platform==='win32';
 const cache=path.resolve(process.env.JMC_STEMS_DIR || path.join(process.env.LOCALAPPDATA || homedir(),'JMCStudio','stems-2')); 
 const jobsRoot=path.join(cache,'atlas-jobs-v1');
