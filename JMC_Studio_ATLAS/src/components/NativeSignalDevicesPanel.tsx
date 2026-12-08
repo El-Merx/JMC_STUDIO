@@ -19,6 +19,7 @@ import {
 import { midiLiveService } from '../audio/midiLiveService';
 import { nativeMasterClock } from '../audio/nativeMasterClock';
 import { studioAudioEngine } from '../audio/StudioAudioEngine';
+import { unifiedEngineClient, type UnifiedEngineTelemetry } from '../audio/unifiedEngineClient';
 
 interface NativeSignalDevicesPanelProps {
   settings: HardwareSettings;
@@ -45,6 +46,33 @@ export function NativeSignalDevicesPanel({
   const [loopbackMsg, setLoopbackMsg] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [parallel, setParallel] = useState<UnifiedEngineTelemetry | null>(null);
+  const [parallelBusy,setParallelBusy] = useState(false);
+  const nativeOpen=Boolean(devStatus?.nativeActive&&devStatus.owner==='unified'&&devStatus.driverOpened);
+  useEffect(()=>{
+    if(!nativeOpen){setParallel(null);return;}
+    let cancelled=false, pending=false;
+    const refresh=async()=>{
+      if(pending)return;
+      pending=true;
+      try{const r=await unifiedEngineClient.getTelemetry();if(!cancelled)setParallel(r.running?r.telemetry:null);}
+      catch{if(!cancelled)setParallel(null);}
+      finally{pending=false;}
+    };
+    void refresh();
+    const timer=window.setInterval(refresh,1000);
+    return()=>{cancelled=true;window.clearInterval(timer);};
+  },[nativeOpen]);
+  async function toggleParallel(){
+    if(recordingActive||parallelBusy||!parallel||parallel.recording)return;
+    setParallelBusy(true);setError('');
+    try{
+      await unifiedEngineClient.setParallelTracks(!parallel.parallelTracksEnabled);
+      const r=await unifiedEngineClient.getTelemetry();
+      setParallel(r.telemetry);
+    }catch(e){setError(e instanceof Error?e.message:String(e));}
+    finally{setParallelBusy(false);}
+  }
 
   const backend = settings.audioDriverBackend ?? 'webaudio';
   const sampleRate = settings.sampleRatePreferred ?? 48000;
@@ -445,6 +473,19 @@ export function NativeSignalDevicesPanel({
               </button>
             )}
           </div>
+          {nativeOpen && parallel && (
+            <div className="md:col-span-3 flex flex-wrap gap-2 items-center">
+              <button type="button" data-testid="parallel-track-processing"
+                aria-pressed={Boolean(parallel.parallelTracksEnabled)}
+                disabled={parallelBusy||recordingActive||parallel.recording}
+                onClick={()=>void toggleParallel()}
+                className="px-2 py-1 rounded border border-cyan-400/40">
+                Multinúcleo experimental: {parallel.parallelTracksEnabled?'ON':'OFF'}
+              </button>
+              <span>Bloques paralelos: {parallel.parallelBlocks??0} · p99: {Number(parallel.p99BlockMs||0).toFixed(2)} ms</span>
+              <span className="basis-full opacity-60">Optativo; usa dos hilos para pistas independientes. Grabación y perfiles diagnósticos siguen en serie. Desactívalo si un plugin presenta problemas.</span>
+            </div>
+          )}
           {(devStatus.active.resetRequested || devStatus.active.bufferSizeChanged) && (
             <div className="md:col-span-3 text-cyan-300">
               ℹ️ Evento ASIO del driver: {devStatus.active.resetRequested ? 'kResetRequest ' : ''}{devStatus.active.bufferSizeChanged ? 'kBufferSizeChange' : ''} (selector {devStatus.active.lastAsioSelector})

@@ -87,6 +87,8 @@ export interface UnifiedEngineTelemetry {
   masterPeakR: number;
   callbacksProcessed: number;
   callbacksSkipped?: number;
+  parallelBlocks?: number;
+  parallelTracksEnabled?: boolean;
   truncatedFrames?: number;
   xruns: number;
   overruns: number;
@@ -165,6 +167,9 @@ export const unifiedEngineClient = {
   },
   sendCommand(cmd: string, payload: Record<string, unknown> = {}) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd, ...payload });
+  },
+  setParallelTracks(enabled: boolean) {
+    return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_parallel_tracks', enabled });
   },
   configureTrack(cfg: Record<string, unknown>) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'configure_track', ...cfg });

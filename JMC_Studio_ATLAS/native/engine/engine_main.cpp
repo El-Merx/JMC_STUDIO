@@ -103,6 +103,8 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
        << ",\"masterPeakR\":" << s.masterPeakR
        << ",\"callbacksProcessed\":" << s.callbacksProcessed
        << ",\"callbacksSkipped\":" << s.callbacksSkipped
+       << ",\"parallelBlocks\":" << s.parallelBlocks
+       << ",\"parallelTracksEnabled\":" << (s.parallelTracksEnabled ? "true" : "false")
        << ",\"truncatedFrames\":" << s.truncatedFrames
        << ",\"xruns\":" << (s.xruns + drv.deviceXruns)
        << ",\"profiledXruns\":" << s.profiledXruns
@@ -935,6 +937,9 @@ int main(int argc, char** argv) {
             std::string err;
             bool ok = graph.renderOfflineWav(outPath, startSec, endSec, pcm24, err);
             ack(ok, ok ? ("\"outPath\":\"" + jsonEsc(outPath) + "\"") : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "set_parallel_tracks") {
+            const bool ok = graph.setParallelTracks(jBool(msg, "enabled", false));
+            ack(ok, ok ? "" : "\"error\":\"No se pudo iniciar el trabajador de audio.\"");
         } else if (cmd == "set_telemetry") {
             telemetryEnabled.store(jBool(msg, "enabled", true), std::memory_order_release);
             ack(true);

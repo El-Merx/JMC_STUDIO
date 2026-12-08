@@ -1,6 +1,7 @@
 #pragma once
 #include "callback_profile.h"
 #include "native_dsp_slot.h"
+#include "track_parallel_worker.h"
 /**
  * JMC Studio ATLAS 4.0 — Unified C++ Audio Graph Engine.
  *
@@ -191,6 +192,8 @@ struct EngineTelemetrySnapshot {
     float masterPeakR = 0.0f;
     uint64_t callbacksProcessed = 0;
     uint64_t callbacksSkipped = 0;
+    uint64_t parallelBlocks = 0;
+    bool parallelTracksEnabled = false;
     uint64_t truncatedFrames = 0;
     uint64_t xruns = 0;
     uint64_t profiledXruns = 0;
@@ -318,6 +321,7 @@ public:
     ~AudioGraphEngine();
 
     void configureAudioFormat(double sampleRate, int32_t maxBlockSize);
+    bool setParallelTracks(bool enabled);
     void setHardwareLatencies(int32_t inputSamples, int32_t outputSamples);
     void bumpClockEpoch();
 
@@ -436,6 +440,9 @@ private:
     mutable std::mutex graphMtx_;
     std::atomic<bool> structuralEditInProgress_{false};
     std::atomic<bool> rtCallbackActive_{false};
+    TrackParallelWorker parallelWorker_;
+    std::atomic<bool> parallelTracksEnabled_{false};
+    std::atomic<uint64_t> parallelBlocks_{0};
 
     std::vector<std::unique_ptr<EngineTrack>> tracks_;
     std::vector<std::unique_ptr<EngineBus>> buses_;

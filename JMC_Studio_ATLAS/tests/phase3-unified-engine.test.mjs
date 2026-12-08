@@ -483,3 +483,32 @@ test('4.1.6: native WAV loader reads across block boundaries and rejects truncat
     assert.ok(Math.abs(result[8300]/result[100]-3)<.01);
   }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
 });
+
+test('4.1.6: opt-in parallel native VST tracks preserve deterministic offline PCM', async () => {
+  const bridge=createUnifiedEngineBridge();
+  const dir=await fsp.mkdtemp(path.join(os.tmpdir(),'atlas-parallel-'));
+  const serial=path.join(dir,'serial.wav'),parallel=path.join(dir,'parallel.wav');
+  const ok=async p=>{const r=await p;assert.equal(r.ok,true,r.error);return r;};
+  try {
+    await bridge.start();
+    await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:512,inputChannels:2}));
+    for(const trackId of [1,2]) {
+      await ok(bridge.configureTrack({trackId,kind:'audio',gain:.5,pan:trackId===1?-.2:.2,monitorEnabled:false}));
+      await ok(bridge.loadPlugin({trackId,isInstrument:false,slot:0,path:FX_BUNDLE,classIndex:0}));
+      await ok(bridge.setClipImpulse({trackId,startSample:0,lengthSamples:24000,impulseAt:2000,amplitude:.5}));
+    }
+    await ok(bridge.renderOfflineWav({outPath:serial,startSec:0,endSec:.5}));
+    const before=await bridge.getStatus();
+    await ok(bridge.sendCommand({cmd:'set_parallel_tracks',enabled:true}));
+    await ok(bridge.renderOfflineWav({outPath:parallel,startSec:0,endSec:.5}));
+    await ok(bridge.sendCommand({cmd:'set_parallel_tracks',enabled:false}));
+    const after=await bridge.getStatus();
+    assert.ok(after.parallelBlocks>before.parallelBlocks,'helper must actually process blocks');
+    assert.equal(after.parallelTracksEnabled,false);
+    const a=readMonoFloat32Wav(serial).samples,b=readMonoFloat32Wav(parallel).samples;
+    assert.ok(a.some(v=>Math.abs(v)>.01),'non-silent reference');
+    assert.equal(a.length,b.length);
+    let max=0;for(let i=0;i<a.length;i++)max=Math.max(max,Math.abs(a[i]-b[i]));
+    assert.ok(max<1e-6,'parallel PCM mismatch: '+max);
+  }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
+});

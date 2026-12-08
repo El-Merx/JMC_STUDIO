@@ -35,6 +35,14 @@ AudioGraphEngine::~AudioGraphEngine() {
     busEvalOrder_.clear();
 }
 
+bool AudioGraphEngine::setParallelTracks(bool enabled) {
+    // Control plane only. Keep the helper alive across toggles; no joining
+    // or starting threads in the realtime callback.
+    if (enabled && !parallelWorker_.start()) return false;
+    parallelTracksEnabled_.store(enabled, std::memory_order_release);
+    return true;
+}
+
 void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockSize) {
     structuralEditInProgress_.store(true, std::memory_order_seq_cst);
     while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
@@ -1439,8 +1447,9 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     }
 
     const auto trackMixStart = profile ? callbackCpuNs() : 0;
-    // 1. Evaluate all tracks -> sum into target Group Bus OR Master (NEVER both!)
-    for (auto& t : tracks_) {
+    // Each track owns its scratch, plugin instances, meters and PDC.
+    // Recording and profiling remain serial to preserve their shared state.
+    const auto processTrack = [&](EngineTrack* t) noexcept {
         float* liveL = t->scratchLiveL.data();
         float* liveR = t->scratchLiveR.data();
         float* chL = t->scratchChL.data();
@@ -1679,6 +1688,46 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             t->rms.store(static_cast<float>(std::sqrt(sumSq / std::max<int32_t>(1, numFrames))), std::memory_order_relaxed);
         }
 
+    };
+
+    // Offload at most one heavy track to one persistent helper. The callback
+    // processes all other tracks; the final sum is always in the same order.
+    // This also preserves serial processing within every VST/DSP chain.
+    EngineTrack* helperTrack = nullptr;
+    if (!isRec && !captureVsti && !profile && parallelTracksEnabled_.load(std::memory_order_acquire)) {
+        size_t heavy = 0;
+        for (const auto& t : tracks_) {
+            bool hasFx = t->instrument && t->instrument->isLoaded();
+            for (size_t i = 0; !hasFx && i < t->inserts.size(); ++i) {
+                const bool bypassed = i < t->insertBypassed.size() && t->insertBypassed[i] != 0;
+                hasFx = !bypassed && t->inserts[i] && t->inserts[i]->isLoaded();
+            }
+            if (hasFx) {
+                if (!helperTrack) helperTrack = t.get();
+                ++heavy;
+            }
+        }
+        if (heavy < 2) helperTrack = nullptr;
+    }
+    struct ParallelJob {
+        const decltype(processTrack)* fn;
+        EngineTrack* track;
+    } job{&processTrack, helperTrack};
+    const bool dispatched = helperTrack && parallelWorker_.dispatch([](void* p) noexcept {
+        const auto& j = *static_cast<ParallelJob*>(p);
+        (*j.fn)(j.track);
+    }, &job);
+    for (auto& t : tracks_) {
+        if (!dispatched || t.get() != helperTrack) processTrack(t.get());
+    }
+    if (dispatched) {
+        parallelWorker_.wait();
+        parallelBlocks_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    for (auto& t : tracks_) {
+        const float* chL = t->scratchChL.data();
+        const float* chR = t->scratchChR.data();
         // Route EXCLUSIVELY to target Group Bus OR Master (zero double-summing!)
         EngineBus* targetBus = t->outputBusId.empty() ? nullptr : findBusLocked(t->outputBusId);
         float* dstL = targetBus ? targetBus->bufL.data() : outMasterL;
@@ -2127,6 +2176,8 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
     snap.masterPeakR = masterPeakR_.load(std::memory_order_relaxed);
     snap.callbacksProcessed = callbacksProcessed_.load(std::memory_order_acquire);
     snap.callbacksSkipped = callbacksSkipped_.load(std::memory_order_relaxed);
+    snap.parallelBlocks = parallelBlocks_.load(std::memory_order_relaxed);
+    snap.parallelTracksEnabled = parallelTracksEnabled_.load(std::memory_order_acquire);
     snap.truncatedFrames = truncatedFrames_.load(std::memory_order_relaxed);
     snap.xruns = xruns_.load(std::memory_order_relaxed);
     snap.profiledXruns = profiledXruns_.load(std::memory_order_relaxed);
