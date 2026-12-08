@@ -3244,7 +3244,7 @@ export default function App() {
           audioEngine: studioAudioEngine,
           onProgress: setExportProgress,
           onTiming:report,
-          onMasterPcm:config.includeMixWav?pcm=>setExportMixWav(wavBlob(pcm)):undefined,
+          onMasterWav:config.includeMixWav?setExportMixWav:undefined,
           signal: controller.signal,
         });
         const filename = `jmcstudio_mezcla_${outputAspect(aspectRatio, config.visual).replace(':', 'x')}_${config.resolution}_${config.quality}_${config.fps}fps.${extension}`;

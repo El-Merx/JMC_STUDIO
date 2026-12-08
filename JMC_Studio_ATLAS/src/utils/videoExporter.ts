@@ -20,6 +20,7 @@ export interface ExportOptions {
   onProgress: (percent: number) => void;
   onTiming?: (phase:import('./sessionPlayback').RenderPhase,completed:number,total:number)=>void;
   onMasterPcm?: (pcm:AudioBuffer)=>void;
+  onMasterWav?: (wav:Blob)=>void;
   signal?: AbortSignal;
 }
 

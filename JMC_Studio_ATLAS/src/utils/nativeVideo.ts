@@ -1,5 +1,6 @@
 import type {ExportOptions,ExportCompositeResult} from './videoExporter';
 import type {TrackState} from '../types/studio';
+import {captureMasterWavBlocks} from './wavExport';
 import {compositionTiles,outputAspect,paintComposition,loadCompositionLogo} from './exportComposition';
 import {getExportDimensions,computeExportBitrates} from './gridLayout';
 import {sessionChannels} from './backingTracks';
@@ -72,7 +73,19 @@ export async function exportNativeVideo(o:ExportOptions,route:'auto'|'canvas'='a
  const tracks=sessionChannels(o.tracks,o.template).map(playbackClipTrack),{width,height}=getExportDimensions(outputAspect(o.aspectRatio,config.visual),config.resolution),rates=computeExportBitrates(config.resolution,config.quality,fps),tiles=compositionTiles(tracks,o.template,outputAspect(o.aspectRatio,config.visual),width,height,config.visual);
  timing('prepare',0,count);const selected=await (await request('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({width,height,fps,count,videoRate:rates.videoBitsPerSecond,audioRate:rates.audioBitsPerSecond,encoder:config.renderEngine==='precise'?'cpu':config.renderEngine??'auto'})},signal)).json() as {id:string;encoder:string;attempts:string[];version:string;compatibility?:boolean};const base='/'+selected.id;const sources:Source[]=[];const profile={sources:0,paint:0,upload:0,prepare:0};
  try{const prep=performance.now();for(const tile of tiles){const tr=tile.track;if(!tr?.videoUrl||tr.audioOnly||sources.some(s=>s.trackId===tr.id))continue;const plans=sourceFramePlans(tr,scope,fps,count).filter(p=>p.end>p.first);if(!plans.length)continue;signal?.throwIfAborted();const original=await dimensions(tr.videoUrl,signal),fx=effectiveVisualFx(tr.visualFx),fit=config.visual.fit&&config.visual.fit!=='track'?config.visual.fit:tr.fitMode;const {width:w,height:h}=decodeDimensions(original.width,original.height,tile.width,tile.height,tr.zoom??1,fx.enabled?fx.scale/100:1,fit);const blob=tr.blob??await (await fetch(tr.videoUrl,{signal})).blob();for(const [index,plan] of plans.entries()){const id=index===0?tr.id:8+tr.id*128+index;const query=`w=${w}&h=${h}&count=${plan.end-plan.first}&offset=${plan.offset}`;if(index===0)await request(`${base}/source/${id}?${query}`,{method:'PUT',body:blob},signal);else await request(`${base}/source/${id}?${query}&reuse=${tr.id}`,{method:'POST'},signal);sources.push({id,trackId:tr.id,first:plan.first,end:plan.end,width:w,height:h,next:0,batch:null,batchStart:0,batchCount:0});}}profile.prepare=performance.now()-prep;
- timing('audio',0,duration);const pcm=await audioEngine.captureMasterPcm(tracks,scope,duration,signal,n=>{onProgress(Math.round(n*.25));timing('audio',n/100*duration,duration);});signal?.throwIfAborted();o.onMasterPcm?.(pcm);timing('encodeAudio',0,1);await request(base+'/audio',{method:'PUT',body:floatMasterWav(pcm)},signal);onProgress(27);
+ timing('audio',0,duration);
+ const audioProgress=(n:number)=>{onProgress(Math.round(n*.25));timing('audio',n/100*duration,duration);};
+ let masterWav:Blob;
+ if(o.onMasterPcm){
+  const pcm=await audioEngine.captureMasterPcm(tracks,scope,duration,signal,audioProgress);
+  o.onMasterPcm(pcm);masterWav=floatMasterWav(pcm);
+ }else{
+  const master=await captureMasterWavBlocks(audioEngine,tracks,duration,signal,audioProgress,scope,{float32:true,pcm16:Boolean(o.onMasterWav)});
+  if(!master.float32)throw Error('No se generó el máster de video.');
+  if(master.pcm16)o.onMasterWav?.(master.pcm16);
+  masterWav=master.float32;
+ }
+ signal?.throwIfAborted();timing('encodeAudio',0,1);await request(base+'/audio',{method:'PUT',body:masterWav},signal);onProgress(27);
  let velocityFallback:string|undefined;
  const direct=route==='auto'&&['nvenc','qsv','amf','cpu'].includes(selected.encoder)?velocityPlan(tiles,config.visual,width,height,scope,fps,count,true):null;
  if(direct){

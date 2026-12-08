@@ -28,3 +28,22 @@ test('VELOCITY falls back for missing frames, edits, effects, labels and decorat
  assert.equal(plan(track,{...visual,showTrackNames:true}),null);assert.equal(plan(track,{...visual,watermarkTitle:'title'}),null);
  assert.equal(plan(track,{...visual,frameStyle:'outline'}),null);assert.equal(plan({...track,videoUrl:null}),null);
 });
+
+import {MasterWavWriter} from './masterWavWriter';
+test('4.1.6 chunked master WAV preserves PCM across chunk boundaries in both formats',async()=>{
+ const length=33001,l=new Float32Array(length),r=new Float32Array(length);
+ for(let i=0;i<length;i++){l[i]=Math.sin(i*.03)*1.1;r[i]=Math.cos(i*.05)*.8;}
+ const float=new MasterWavWriter(48000,length,true),pcm=new MasterWavWriter(48000,length,false);
+ for(let pos=0;pos<length;pos+=777){const a=l.subarray(pos,pos+777),b=r.subarray(pos,pos+777);float.write(a,b,pos);pcm.write(a,b,pos);}
+ const expected=floatMasterWav({length,sampleRate:48000,numberOfChannels:2,getChannelData:(c:number)=>c?r:l} as AudioBuffer);
+ assert.deepEqual(new Uint8Array(await float.finish().arrayBuffer()),new Uint8Array(await expected.arrayBuffer()));
+ const v=new DataView(await pcm.finish().arrayBuffer());
+ assert.equal(v.getUint32(40,true),length*4);
+ for(const i of [0,777,16383,16384,32768,length-1]){
+  const sample=Math.min(1,Math.max(-1,l[i]));
+  assert.equal(v.getInt16(44+i*4,true),Math.round(sample*(sample<0?32768:32767)));
+ }
+ const bad=new MasterWavWriter(48000,4,true);
+ assert.throws(()=>bad.write(l.subarray(0,1),r.subarray(0,1),1),/fuera de orden/);
+ assert.throws(()=>bad.finish(),/incompleta/);
+});

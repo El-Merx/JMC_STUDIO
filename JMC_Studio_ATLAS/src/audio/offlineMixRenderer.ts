@@ -929,20 +929,22 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     'master', nodeBufL.get('master')!, nodeBufR.get('master')!, opts.masterInserts, masterDsp, masterVst,
   );
 
-  const outL = new Float32Array(totalFrames);
-  const outR = new Float32Array(totalFrames);
+  const allocateOut = !(opts.skipOutputBuffer && opts.onOutputBlock);
+  const outL = new Float32Array(allocateOut ? totalFrames : 0);
+  const outR = new Float32Array(allocateOut ? totalFrames : 0);
+  const scratchL=new Float32Array(blockSize),scratchR=new Float32Array(blockSize);
   const meters = new SignalMeterSuite(fs);
-  for (let i = 0; i < totalFrames; i++) {
-    const srcIdx = i + skip;
-    const l = srcIdx < mL.length ? mL[srcIdx] * masterGain : 0;
-    const r = srcIdx < mR.length ? mR[srcIdx] * masterGain : 0;
-    outL[i] = Number.isFinite(l) ? l : 0;
-    outR[i] = Number.isFinite(r) ? r : 0;
-  }
   for (let pos = 0; pos < totalFrames; pos += blockSize) {
+    opts.signal?.throwIfAborted();
     const n = Math.min(blockSize, totalFrames - pos);
-    const sL = outL.subarray(pos, pos + n);
-    const sR = outR.subarray(pos, pos + n);
+    const sL=scratchL.subarray(0,n),sR=scratchR.subarray(0,n);
+    for(let i=0;i<n;i++){
+      const srcIdx=pos+i+skip;
+      const l=srcIdx<mL.length?mL[srcIdx]*masterGain:0;
+      const r=srcIdx<mR.length?mR[srcIdx]*masterGain:0;
+      sL[i]=Number.isFinite(l)?l:0;sR[i]=Number.isFinite(r)?r:0;
+    }
+    if(allocateOut){outL.set(sL,pos);outR.set(sR,pos);}
     if (opts.onOutputBlock) await opts.onOutputBlock(sL, sR, pos);
     meters.analyzeBlock(sL, sR);
   }
