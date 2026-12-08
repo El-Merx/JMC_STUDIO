@@ -174,3 +174,21 @@ test('4.1.6 chunked native staging is byte-identical for mono and stereo, includ
   assert.deepEqual(new Uint8Array(await blob.arrayBuffer()),new Uint8Array(expected));
  }
 });
+
+import {freezeEligible,freezeKey,freezeRenderTrack,matchesFreeze} from './smartFreeze';
+test('4.1.6 freeze eligibility and neutral pre-fader render do not modify original source or settings',()=>withAudio(b=>{
+ const t=createInitialTracks()[0];t.audioBuffer=b;t.startSec=.4;t.mix={...t.mix,volume:55,pan:.7,muted:true,solo:true,syncOffsetMs:80,busId:'group',
+ vstInserts:[{instanceId:'fx',pluginUid:'fx#0',pluginName:'Reference',pluginPath:'reference.vst3',enabled:true,bypassed:false,latencySamples:64,parameters:{},dryWet:100}]};
+ const c={room:'hall',bpm:120,timeSignature:'4/4',followReferenceTempo:false};
+ assert.equal(freezeEligible(t),true);
+ const render=freezeRenderTrack(t);
+ assert.equal(render.audioBuffer,b);assert.equal(render.startSec,0);assert.equal(render.mix.syncOffsetMs,0);
+ assert.equal(render.mix.volume,80);assert.equal(render.mix.pan,0);assert.equal(render.mix.muted,false);assert.equal(render.mix.busId,'master');
+ assert.equal(t.mix.volume,55);assert.equal(t.startSec,.4);assert.equal(t.mix.muted,true);
+ const f={source:b,key:freezeKey(t,c),states:'state',pcm:b};
+ assert.ok(matchesFreeze({...t,mix:{...t.mix,volume:67,pan:-.5,muted:false}},c,f));
+ assert.equal(matchesFreeze({...t,mix:{...t.mix,eqLow:2}},c,f),false);
+ assert.equal(matchesFreeze(t,{...c,bpm:90},f),false);
+ assert.equal(freezeEligible({...t,mix:{...t.mix,sidechainSourceTrackId:4}}),false);
+ assert.equal(freezeEligible({...t,mix:{...t.mix,vstInserts:t.mix.vstInserts!.map(v=>({...v,dryWet:50}))}}),false);
+}));

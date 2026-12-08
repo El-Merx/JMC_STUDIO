@@ -33,6 +33,7 @@ export interface UnifiedTrackTelemetry {
   insertCount?: number;
   clipSamplesRead?: number;
   midiEventsDelivered?: number;
+  frozenActive?: boolean;
   recArmed: boolean;
   monitorEnabled: boolean;
   muted: boolean;
@@ -200,6 +201,12 @@ export const unifiedEngineClient = {
   },
   sendCommand(cmd: string, payload: Record<string, unknown> = {}) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd, ...payload });
+  },
+  setFrozenClip(trackId:number,wavPath:string,startSample:number,trimStartSample:number){
+    return postJson<Record<string,unknown>>('/api/audio/unified/command',{cmd:'set_frozen_clip',trackId,wavPath,startSample,trimStartSample});
+  },
+  clearFrozenClip(trackId:number){
+    return postJson<Record<string,unknown>>('/api/audio/unified/command',{cmd:'clear_frozen_clip',trackId});
   },
   setParallelTracks(enabled: boolean) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'set_parallel_tracks', enabled });

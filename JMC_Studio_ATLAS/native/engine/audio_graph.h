@@ -147,6 +147,7 @@ struct TrackMeterSnapshot {
     bool solo = false;
     bool invalidInput = false;
     Vst3ProcessDiagnostics vstDiag{};
+    bool frozenActive = false;
 };
 
 struct BusMeterSnapshot {
@@ -292,6 +293,8 @@ struct EngineTrack {
 
     // Preloaded clips (swapped under structural edit barrier)
     std::vector<AudioClipData> audioClips;
+    std::vector<AudioClipData> frozenClips;
+    std::atomic<bool> frozenRequested{false}, frozenActive{false};
     std::vector<MidiClipControl> midiTimeline;
     std::vector<MidiClipControl> midiControls;
 
@@ -373,6 +376,9 @@ public:
                                   bool clearExisting,
                                   std::string& errOut);
     bool clearTrackAudioClips(int32_t trackId);
+    bool setTrackFrozenClip(int32_t trackId, const std::string& wavPath, int64_t startSample,
+                            int64_t trimStartSample, std::string& errOut);
+    bool clearTrackFrozenClip(int32_t trackId);
     bool setTrackMidiNotes(int32_t trackId, std::vector<MidiClipNote> notes);
     bool setTrackMidiClip(int32_t trackId, std::vector<MidiClipNote> notes, std::vector<MidiClipControl> controls);
 

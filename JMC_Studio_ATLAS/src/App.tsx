@@ -8,6 +8,7 @@ import { nativeMasterClock } from './audio/nativeMasterClock';
 import { unifiedEngineClient } from './audio/unifiedEngineClient';
 import {mapSequential,recordingAnchor,uiInterval} from "./utils/atlas";
 import {AudioPriorityGovernor} from "./utils/audioPriorityGovernor";
+import {freezeEligible,freezeSlots,freezeKey,matchesFreeze,freezeRenderTrack,type PreparedFreeze,type FreezeContext} from './utils/smartFreeze';
 import { SystemCenter } from './components/SystemCenter';
 import { OriginPanel } from './components/OriginPanel';
 import { origin } from './utils/originRuntime';
@@ -653,6 +654,74 @@ export default function App() {
   },[]);
   const metronomeRef = useRef(metronome);
   metronomeRef.current = metronome;
+  const freezeContextRef=useRef<FreezeContext>({room:master.reverbRoom,bpm:metronome.bpm,timeSignature:metronome.timeSignature,followReferenceTempo:metronome.followReferenceTempo??false});
+  freezeContextRef.current={room:master.reverbRoom,bpm:metronome.bpm,timeSignature:metronome.timeSignature,followReferenceTempo:metronome.followReferenceTempo??false};
+  const freezeCache=useRef(new Map<number,PreparedFreeze>());
+  const [frozenIds,setFrozenIds]=useState<ReadonlySet<number>>(new Set());
+  const [freezingId,setFreezingId]=useState<number|null>(null);
+  const freezeRenderAbort=useRef<AbortController|null>(null);
+  const readFreezeStates=useCallback(async(t:TrackState)=>{
+    const states=[];
+    for(const slot of freezeSlots(t)){
+      const response=await getVst3RackState(slot.instanceId);
+      if(!response.ok||!response.stateBase64)throw Error('No se pudo capturar estado VST3 de '+slot.pluginName+'.');
+      states.push([slot.instanceId,response.stateBase64]);
+    }
+    return JSON.stringify(states);
+  },[]);
+  const discardFreeze=useCallback(async(id:number)=>{
+    const old=freezeCache.current.get(id);
+    if(!old)return;
+    freezeCache.current.delete(id);setFrozenIds(new Set(freezeCache.current.keys()));
+    if(studioAudioEngine.isNativeUnifiedEngineActive())await unifiedEngineClient.clearFrozenClip(id).catch(()=>{});
+    await unifiedEngineClient.releaseStagedAudioBuffer(old.pcm).catch(()=>{});
+  },[]);
+  useEffect(()=>{
+    for(const [id,f] of freezeCache.current){
+      const t=activeTracks.find(x=>x.id===id);
+      if(!matchesFreeze(t,freezeContextRef.current,f))void discardFreeze(id);
+    }
+  },[activeTracks,master.reverbRoom,metronome.bpm,metronome.timeSignature,metronome.followReferenceTempo,discardFreeze]);
+  useEffect(()=>()=>{freezeRenderAbort.current?.abort();},[]);
+  const toggleAudioFreeze=useCallback(async(id:number)=>{
+    if(!['stopped','paused'].includes(statusRef.current)||playPreparingRef.current||preparingRecordingRef.current||deletingTakeRef.current)return;
+    if(freezeCache.current.has(id)){
+      await discardFreeze(id);setBannerNotice('Freeze retirado. La pista conserva su audio DRY y sus efectos.');return;
+    }
+    const t=activeTracksRef.current.find(x=>x.id===id);
+    if(!t||!freezeEligible(t)||!t.audioBuffer)return;
+    if(!studioAudioEngine.isNativeUnifiedEngineActive()){
+      setBannerNotice('Freeze requiere el motor nativo activo. Selecciona ASIO o WASAPI en Dispositivos.');return;
+    }
+    if(t.mix.monitorMode==='on'||(t.mix.monitorMode==null&&t.mix.inputMonitorEnabled)){
+      setBannerNotice('Desactiva MON y cierra las ventanas VST de esta pista antes de congelarla.');return;
+    }
+    const key=freezeKey(t,freezeContextRef.current),source=t.audioBuffer;
+    // Limit the extra retained PCM per session; the original stays untouched.
+    const held=[...freezeCache.current.values()].reduce((sum,f)=>sum+f.pcm.length*8,0);
+    if(held+Math.ceil(source.duration*48000)*8>256*1024*1024){
+      setBannerNotice('Freeze supera el presupuesto de 256 MiB de PCM de sesión. Descongela otra pista.');return;
+    }
+    const controller=new AbortController();freezeRenderAbort.current=controller;
+    playPreparingRef.current=true;setFreezingId(id);
+    try{
+      const states=await readFreezeStates(t);
+      setBannerNotice('Preparando Freeze de '+t.name+' (el original DRY se conserva)…');
+      const pcm=await studioAudioEngine.renderOfflineSignalMix([freezeRenderTrack(t)],0,source.duration,
+        {buses:[],masterDsp:[],masterVst:[],masterVolume:1,signal:controller.signal});
+      const current=activeTracksRef.current.find(x=>x.id===id);
+      if(!current||current.audioBuffer!==source||freezeKey(current,freezeContextRef.current)!==key||await readFreezeStates(current)!==states)
+        throw Error('La toma o su cadena de efectos cambió durante Freeze. Vuelve a intentarlo.');
+      let peak=0;for(let ch=0;ch<pcm.numberOfChannels;ch++)for(const value of pcm.getChannelData(ch)){if(!Number.isFinite(value))throw Error('Freeze produjo PCM no finito.');peak=Math.max(peak,Math.abs(value));}
+      if(peak<=1e-8)throw Error('Freeze produjo silencio. Se conserva el original y no se activa el caché.');
+      if(held+pcm.length*8>256*1024*1024)throw Error('Freeze supera el presupuesto PCM de sesión.');
+      controller.signal.throwIfAborted();
+      freezeCache.current.set(id,{source,key,states,pcm});
+      setFrozenIds(new Set(freezeCache.current.keys()));
+      setBannerNotice('Freeze preparado: '+t.name+'. Se activa al reproducir con la pista desarmada y MON OFF. Exportación usa los originales y los efectos.');
+    }catch(e){if(!controller.signal.aborted)setBannerNotice(e instanceof Error?e.message:String(e));}
+    finally{playPreparingRef.current=false;setFreezingId(null);if(freezeRenderAbort.current===controller)freezeRenderAbort.current=null;}
+  },[discardFreeze,readFreezeStates]);
 
   /**
    * In overdub mode the first recorded layer is the musical master. Detect its
@@ -1603,12 +1672,28 @@ export default function App() {
               trimStartSample: Math.round(Math.max(0, -baseStartSec) * sr),
               clearExisting: true,
             });
+            const cached=freezeCache.current.get(t.id);
+            if(cached){
+              try{
+                if(!matchesFreeze(t,freezeContextRef.current,cached)||await readFreezeStates(t)!==cached.states){
+                  await discardFreeze(t.id);
+                  setBannerNotice('Freeze invalidado: cambió la toma o el estado VST de '+t.name+'.');
+                }else{
+                  const frozenPath=await unifiedEngineClient.ensureAudioBufferStaged(clipKey+'-freeze',cached.pcm);
+                  await unifiedEngineClient.setFrozenClip(t.id,frozenPath,
+                    Math.round(Math.max(0,baseStartSec)*sr),Math.round(Math.max(0,-baseStartSec)*sr));
+                }
+              }catch(e){
+                await unifiedEngineClient.clearFrozenClip(t.id).catch(()=>{});
+                setBannerNotice('Freeze no activo en '+t.name+': '+(e instanceof Error?e.message:String(e))+' Reproduciendo la toma original con efectos.');
+              }
+            }
           } else if (!isInst) {
             await unifiedEngineClient.clearAudioClips(t.id);
           }
       });
     },
-    [getUnifiedSampleRate, syncMetronomeToGuide, syncNativeMetronome]
+    [getUnifiedSampleRate, syncMetronomeToGuide, syncNativeMetronome,readFreezeStates,discardFreeze]
   );
 
   const scheduleAllTrackAudio = useCallback(
@@ -4264,7 +4349,7 @@ export default function App() {
       {workspace==='edit'&&editMode==='sync'&&!fullPreview&&<PanelGrip kind="preview"/>}
       {workspace==='record'&&recordTimelineOpen&&<PanelGrip kind="mixer" scope="capture-timeline"/>}
 
-      {((workspace==='edit' && editMode!=='video')||(workspace==='record'&&recordTimelineOpen)) && <div className={workspace==='record'?'jmc-editor-workspace canvas-capture-timeline':'jmc-editor-workspace'}><TrackTimeline clipInspector={workspace==='edit'?clipInspectorHost:null} selectedTrackId={selectedTrackId} syncMode={workspace==='record'||editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} onRemoveTrack={handleDeleteTrackUnified} onOpenRack={openContextRack} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={workspace==='edit'&&editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
+      {((workspace==='edit' && editMode!=='video')||(workspace==='record'&&recordTimelineOpen)) && <div className={workspace==='record'?'jmc-editor-workspace canvas-capture-timeline':'jmc-editor-workspace'}><TrackTimeline clipInspector={workspace==='edit'?clipInspectorHost:null} selectedTrackId={selectedTrackId} syncMode={workspace==='record'||editMode==='sync'} onInspect={setSelectedTrackId} onOpenPianoRoll={(tid)=>openPianoRoll(tid)} onBounceMidiToWav={(tid)=>void handleBounceMidiTrackToWav(tid)} frozenIds={frozenIds} freezingId={freezingId} onToggleAudioFreeze={id=>void toggleAudioFreeze(id)} onRemoveTrack={handleDeleteTrackUnified} onOpenRack={openContextRack} onDropPluginOnTrack={handleDropPluginOnTrack} onToggleBrowser={()=>toggleWorkspacePanel('browser')} browserOpen={activePanels.browser} tracks={workspace==='edit'&&editMode==='audio' ? activeTracks.filter(track => Boolean(track.audioBuffer) && !track.isInstrumentTrack) : activeTracks} duration={totalDurationSec} time={currentTimeSec} armed={armedTrackId}
         disabled={status==='recording'||status==='counting_in'||status==='exporting'} onSeek={handleSeek} onSelect={setSelectedTrackId}
         clipLocked={status!=='stopped'&&status!=='paused'} onClips={(id,regions)=>{if(statusRef.current!=='stopped'&&statusRef.current!=='paused')return false;const t=tracks.find(t=>t.id===id);if(!t?.audioBuffer)return false;try{const next=regions===undefined?undefined:clipRegions(originalClipAudio(t.audioBuffer).duration,regions);renderClipAudio(t.audioBuffer,next);setTracks(prev=>prev.map(p=>p.id===id?{...p,clipRegions:next}:p));const el=videoElementsRef.current.get(id);if(el&&t.videoUrl){const p=visualPlan(playbackBaseOffsetRef.current,{...t,clipRegions:next});try{el.currentTime=Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec);}catch{}}return true;}catch(e){setBannerNotice(e instanceof Error?e.message:'No se pudo aplicar el clip.');return false;}}} onOffset={(id,ms)=>handleUpdateTrackMix(id,{syncOffsetMs:ms})} onUpdateMix={handleUpdateTrackMix} onAlign={async id=>{if(!['stopped','paused'].includes(statusRef.current))return;const t=activeTracksRef.current.find(x=>x.id===id);if(!t?.blob||!t.audioBuffer||t.audioOnly)return;const encoded=await studioAudioEngine.decodeAudioBlob(t.blob);const m=encoded?plausibleAvMatch(matchRecordedAudio(originalClipAudio(t.audioBuffer),encoded),t.trimStartSec||0):null;if(!m){setBannerNotice('No hay coincidencia clara o el desplazamiento difiere demasiado de la estimación. Conservé el ajuste anterior.');return;}if(!['stopped','paused'].includes(statusRef.current))return;setTracks(prev=>prev.map(x=>x.id===id&&x.blob===t.blob?{...x,trimStartSec:m.offsetSec,mix:{...x.mix,videoAdvanceMs:0}}:x));const el=videoElementsRef.current.get(id);if(el){const plan=visualPlan(playbackBaseOffsetRef.current,{...t,trimStartSec:m.offsetSec,mix:{...t.mix,videoAdvanceMs:0}});try{el.currentTime=Math.max(0,Math.min(plan.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):plan.mediaTimeSec));}catch{}}setBannerNotice(`Imagen recalibrada: ${Math.round(m.offsetSec*1000)} ms. Comprueba la sincronía.`);}} mixDisabled={status==='exporting'} markers={markers} onMarkers={setMarkers} loopRange={loopRange} onLoop={setLoopRange}/></div>}
 

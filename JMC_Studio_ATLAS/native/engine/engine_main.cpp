@@ -151,6 +151,7 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
            << ",\"insertCount\":" << t.insertCount
            << ",\"clipSamplesRead\":" << t.clipSamplesRead
            << ",\"midiEventsDelivered\":" << t.midiEventsDelivered
+           << ",\"frozenActive\":" << (t.frozenActive ? "true" : "false")
            << ",\"recArmed\":" << (t.recArmed ? "true" : "false")
            << ",\"monitorEnabled\":" << (t.monitorEnabled ? "true" : "false")
            << ",\"muted\":" << (t.muted ? "true" : "false")
@@ -768,6 +769,15 @@ int main(int argc, char** argv) {
             std::string err;
             bool ok = graph.addTrackAudioClipFromWav(tid, clipId, wavPath, startSample, trimStart, lengthSamples, gain, clearExisting, err);
             ack(ok, ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "set_frozen_clip") {
+            std::string err;
+            const bool ok = graph.setTrackFrozenClip(static_cast<int32_t>(jNum(msg,"trackId",1)),
+                jStr(msg,"wavPath",""),static_cast<int64_t>(jNum(msg,"startSample",0)),
+                static_cast<int64_t>(jNum(msg,"trimStartSample",0)),err);
+            ack(ok,ok ? "" : ("\"error\":\"" + jsonEsc(err) + "\""));
+        } else if (cmd == "clear_frozen_clip") {
+            graph.clearTrackFrozenClip(static_cast<int32_t>(jNum(msg,"trackId",1)));
+            ack(true);
         } else if (cmd == "clear_audio_clips") {
             graph.clearTrackAudioClips(static_cast<int32_t>(jNum(msg, "trackId", 1)));
             ack(true);

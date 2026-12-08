@@ -517,3 +517,35 @@ test('4.1.6: opt-in parallel native VST tracks preserve deterministic offline PC
     assert.ok(max<1e-6,'parallel PCM mismatch: '+max);
   }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
 });
+
+test('4.1.6: frozen PCM bypasses inserts without replacing DRY and returns to normal when armed',async()=>{
+ const bridge=createUnifiedEngineBridge();
+ const dir=await fsp.mkdtemp(path.join(os.tmpdir(),'atlas-freeze-'));
+ const frozen=path.join(dir,'frozen.wav'),dryOut=path.join(dir,'dry.wav'),wetOut=path.join(dir,'wet.wav'),again=path.join(dir,'again.wav');
+ const frames=4800,wav=Buffer.alloc(44+frames*8);
+ wav.write('RIFF',0);wav.writeUInt32LE(wav.length-8,4);wav.write('WAVEfmt ',8);
+ wav.writeUInt32LE(16,16);wav.writeUInt16LE(3,20);wav.writeUInt16LE(2,22);
+ wav.writeUInt32LE(48000,24);wav.writeUInt32LE(384000,28);wav.writeUInt16LE(8,32);wav.writeUInt16LE(32,34);
+ wav.write('data',36);wav.writeUInt32LE(frames*8,40);
+ for(let i=1000;i<1004;i++){wav.writeFloatLE(.25,44+i*8);wav.writeFloatLE(.25,48+i*8);}
+ await fsp.writeFile(frozen,wav);
+ const ok=async p=>{const r=await p;assert.equal(r.ok,true,r.error);return r;};
+ try{
+  await bridge.start();await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:256,inputChannels:2}));
+  await ok(bridge.configureTrack({trackId:1,kind:'audio',gain:1,pan:0,monitorEnabled:false,recArmed:false}));
+  await ok(bridge.loadPlugin({trackId:1,isInstrument:false,slot:0,path:FX_BUNDLE,classIndex:0}));
+  await ok(bridge.setClipImpulse({trackId:1,startSample:0,lengthSamples:frames,impulseAt:1000,amplitude:.5}));
+  await ok(bridge.renderOfflineWav({outPath:dryOut,startSec:0,endSec:.1}));
+  await ok(bridge.sendCommand({cmd:'set_frozen_clip',trackId:1,wavPath:frozen,startSample:0}));
+  await ok(bridge.renderOfflineWav({outPath:wetOut,startSec:0,endSec:.1}));
+  const rendered=readMonoFloat32Wav(wetOut).samples;
+  assert.ok(Math.abs(rendered[1000]-.25*Math.SQRT1_2)<1e-6,'frozen PCM must not receive reference VST latency or gain');
+  assert.equal((await bridge.getStatus()).tracks.find(t=>t.trackId===1).frozenActive,true);
+  await ok(bridge.configureTrack({trackId:1,recArmed:true}));
+  await ok(bridge.renderOfflineWav({outPath:again,startSec:0,endSec:.1}));
+  assert.equal((await bridge.getStatus()).tracks.find(t=>t.trackId===1).frozenActive,false);
+  const original=readMonoFloat32Wav(dryOut).samples,restored=readMonoFloat32Wav(again).samples;
+  assert.ok(Math.abs(original[1064])>.01,'reference VST must introduce latency');
+  assert.ok(Math.abs(restored[1064]-original[1064])<1e-6,'original source and insert restored');
+ }finally{await bridge.stop();await fsp.rm(dir,{recursive:true,force:true});}
+});

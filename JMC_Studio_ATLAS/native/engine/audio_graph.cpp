@@ -58,6 +58,10 @@ void AudioGraphEngine::configureAudioFormat(double sampleRate, int32_t maxBlockS
     vstiRecordL_.resize(static_cast<size_t>(bs));
     vstiRecordR_.resize(static_cast<size_t>(bs));
     for (auto& t : tracks_) {
+        t->frozenRequested.store(false, std::memory_order_release);
+        t->frozenActive.store(false, std::memory_order_release);
+        t->frozenClips.clear();
+        trackDspPdcDirty_.store(true, std::memory_order_release);
         t->scratchLiveL.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchLiveR.assign(static_cast<size_t>(bs), 0.0f);
         t->scratchChL.assign(static_cast<size_t>(bs), 0.0f);
@@ -223,6 +227,7 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
     int32_t maxLat = 0;
     for (auto& t : tracks_) {
         int32_t lat = 0;
+        if (!t->frozenActive.load(std::memory_order_acquire)) {
         if (t->instrument && t->instrument->isLoaded()) {
             lat += std::max<int32_t>(0, t->instrument->latencySamples());
         }
@@ -237,6 +242,7 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
             if (!bypassed && ins && ins->isLoaded()) {
                 lat += std::max<int32_t>(0, ins->latencySamples());
             }
+        }
         }
         lat += busPathLatency(t->outputBusId);
         t->chainLatencySamples.store(lat, std::memory_order_release);
@@ -524,6 +530,7 @@ bool AudioGraphEngine::loadInsert(int32_t trackId, int slotIndex, const std::str
                 t->inserts.resize(static_cast<size_t>(slotIndex) + 1);
                 t->insertBypassed.resize(static_cast<size_t>(slotIndex) + 1, 0);
             }
+            t->frozenRequested.store(false, std::memory_order_release);
             oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
             t->inserts[static_cast<size_t>(slotIndex)] = std::move(inst);
             t->insertBypassed[static_cast<size_t>(slotIndex)] = 0;
@@ -549,6 +556,7 @@ bool AudioGraphEngine::unloadInsert(int32_t trackId, int slotIndex) {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
             if (slotIndex >= 0 && slotIndex < static_cast<int>(t->inserts.size())) {
+                t->frozenRequested.store(false, std::memory_order_release);
                 oldInst = std::move(t->inserts[static_cast<size_t>(slotIndex)]);
                 if (static_cast<size_t>(slotIndex) < t->insertBypassed.size()) {
                     t->insertBypassed[static_cast<size_t>(slotIndex)] = 0;
@@ -579,6 +587,7 @@ bool AudioGraphEngine::setInsertBypass(int32_t trackId, int slotIndex, bool bypa
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
             if (slotIndex >= 0 && slotIndex < static_cast<int>(t->insertBypassed.size())) {
+                t->frozenRequested.store(false, std::memory_order_release);
                 t->insertBypassed[static_cast<size_t>(slotIndex)] = desired;
                 recomputePdcLocked();
                 ok = true;
@@ -826,6 +835,9 @@ bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
                     const bool latencyChanged =
                         current[i].spec.bypassed != specs[i].bypassed ||
                         ((current[i].spec.wet > 0) != (specs[i].wet > 0));
+                    if (current[i].spec.bypassed != specs[i].bypassed || current[i].spec.wet != specs[i].wet ||
+                        current[i].spec.dspParams != specs[i].dspParams)
+                        track->frozenRequested.store(false, std::memory_order_release);
                     current[i].spec.bypassed = specs[i].bypassed;
                     current[i].spec.wet = specs[i].wet;
                     current[i].spec.dspParams = specs[i].dspParams;
@@ -879,6 +891,7 @@ bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
             errOut = "Track no encontrado: " + std::to_string(trackId);
             return false;
         }
+        track->frozenRequested.store(false, std::memory_order_release);
         auto& current = track->dspRack;
         for (size_t i = 0; i < reuse.size(); ++i) {
             if (reuse[i] >= current.size()) continue;
@@ -918,6 +931,7 @@ bool AudioGraphEngine::openPluginEditor(int32_t trackId, bool isInstrument, int 
         errOut = "Plugin no encontrado en pista/slot.";
         return false;
     }
+    clearTrackFrozenClip(trackId);
     return plug->openEditor(title, errOut);
 }
 
@@ -936,6 +950,7 @@ bool AudioGraphEngine::setPluginParam(int32_t trackId, bool isInstrument, int sl
     std::lock_guard<std::mutex> lk(graphMtx_);
     auto* plug = findPluginLocked(trackId, isInstrument, slotIndex);
     if (!plug) return false;
+    if (auto* t = findTrackLocked(trackId)) t->frozenRequested.store(false, std::memory_order_release);
     return plug->enqueueParamNormalized(paramId, normVal, 0);
 }
 
@@ -949,6 +964,7 @@ bool AudioGraphEngine::applyPluginStateBase64(int32_t trackId, bool isInstrument
         errOut = "Plugin no encontrado.";
         return false;
     }
+    clearTrackFrozenClip(trackId);
     return plug->applyStateBase64(b64, errOut);
 }
 
@@ -1004,6 +1020,8 @@ bool AudioGraphEngine::setTrackAudioClip(int32_t trackId, int64_t startSample, s
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
+            t->frozenRequested.store(false, std::memory_order_release);
+            t->frozenClips.clear();
             t->audioClips.clear();
             if (!L.empty()) {
                 if (R.empty()) R = L;
@@ -1073,6 +1091,8 @@ bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
+            t->frozenRequested.store(false, std::memory_order_release);
+            t->frozenClips.clear();
             if (clearExisting) t->audioClips.clear();
             AudioClipData c;
             c.clipId = clipName;
@@ -1098,6 +1118,56 @@ bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
     return ok;
 }
 
+bool AudioGraphEngine::setTrackFrozenClip(int32_t trackId, const std::string& wavPath,
+                                           int64_t startSample, int64_t trimStartSample, std::string& errOut) {
+    const double sr = sampleRate_.load(std::memory_order_acquire);
+    LoadedWavClip loaded;
+    if (!loadWavFileToStereoFloat(wavPath, sr, loaded, errOut)) return false;
+    if (loaded.left.empty() || loaded.left.size() != loaded.right.size()) {
+        errOut = "PCM congelado invalido.";
+        return false;
+    }
+    AudioClipData clip;
+    clip.clipId = "frozen";
+    clip.startSample = std::max<int64_t>(0, startSample);
+    clip.trimStartSample = std::max<int64_t>(0, trimStartSample);
+    clip.lengthSamples = static_cast<int64_t>(loaded.left.size());
+    clip.left = std::move(loaded.left);
+    clip.right = std::move(loaded.right);
+    std::vector<AudioClipData> next;
+    next.push_back(std::move(clip));
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        auto* t = findTrackLocked(trackId);
+        if (t && t->kind == TrackKind::Audio && !t->audioClips.empty() &&
+            !t->recArmed.load(std::memory_order_relaxed) && !t->monitorEnabled.load(std::memory_order_relaxed) &&
+            sr == sampleRate_.load(std::memory_order_acquire)) {
+            bool editorOpen = false;
+            for (const auto& ins : t->inserts) if (ins && ins->isEditorOpen()) editorOpen = true;
+            if (!editorOpen) {
+                t->frozenClips.swap(next);
+                t->frozenRequested.store(true, std::memory_order_release);
+                ok = true;
+            }
+        }
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
+    if (!ok) errOut = "Freeze requiere toma DRY, MON OFF, pista desarmada y ventanas VST cerradas.";
+    return ok;
+}
+
+bool AudioGraphEngine::clearTrackFrozenClip(int32_t trackId) {
+    std::lock_guard<std::mutex> lk(graphMtx_);
+    if (auto* t = findTrackLocked(trackId)) {
+        t->frozenRequested.store(false, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
 bool AudioGraphEngine::clearTrackAudioClips(int32_t trackId) {
     structuralEditInProgress_.store(true, std::memory_order_seq_cst);
     while (rtCallbackActive_.load(std::memory_order_seq_cst)) {
@@ -1107,6 +1177,8 @@ bool AudioGraphEngine::clearTrackAudioClips(int32_t trackId) {
     {
         std::lock_guard<std::mutex> lk(graphMtx_);
         if (auto* t = findTrackLocked(trackId)) {
+            t->frozenRequested.store(false, std::memory_order_release);
+            t->frozenClips.clear();
             t->audioClips.clear();
             ok = true;
         }
@@ -1416,9 +1488,21 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                                             float* outMasterR,
                                             int32_t numFrames,
                                             bool isOffline, CallbackProfile* profile) noexcept {
+    // Freeze is post-insert, pre-fader PCM, independent from original DRY audio.
+    // Arming, monitoring or opening an editor invalidates it permanently until restaged.
+    bool freezeChanged = false;
+    for (auto& t : tracks_) {
+        bool requested = t->frozenRequested.load(std::memory_order_acquire);
+        if (requested && (t->kind != TrackKind::Audio || t->recArmed.load(std::memory_order_relaxed) ||
+                          t->monitorEnabled.load(std::memory_order_relaxed))) requested = false;
+        if (requested) for (const auto& ins : t->inserts) if (ins && ins->isEditorOpen()) { requested = false; break; }
+        if (!requested) t->frozenRequested.store(false, std::memory_order_release);
+        const bool active = requested && !t->frozenClips.empty();
+        if (t->frozenActive.exchange(active, std::memory_order_acq_rel) != active) freezeChanged = true;
+    }
     // Consume kLatencyChanged before routing this block, without a control-plane
     // lock or plugin UI call. Offline rendering uses the same compensation.
-    if (trackDspPdcDirty_.exchange(false, std::memory_order_acq_rel) ||
+    if (freezeChanged || trackDspPdcDirty_.exchange(false, std::memory_order_acq_rel) ||
         lastPdcLatencyRevision_ != Vst3UnifiedInstance::latencyRevision())
         recomputePdcLocked();
     const int64_t devPos = deviceSamplePos_.load(std::memory_order_relaxed);
@@ -1491,6 +1575,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
 
         const bool monOn = t->monitorEnabled.load(std::memory_order_relaxed);
         const bool armed = t->recArmed.load(std::memory_order_relaxed);
+        const bool frozen = t->frozenActive.load(std::memory_order_relaxed);
 
         if (t->kind == TrackKind::Audio) {
             bool inputInvalid = false;
@@ -1550,9 +1635,10 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
 
             // Recorded Audio Clip playback (NEVER silenced by monitorEnabled == false!)
-            if (isPlaying && t->trackId != excludedPlaybackTrack && !t->audioClips.empty()) {
+            const auto& playbackClips = frozen ? t->frozenClips : t->audioClips;
+            if (isPlaying && t->trackId != excludedPlaybackTrack && !playbackClips.empty()) {
                 uint64_t readThisBlock = 0;
-                for (const auto& clip : t->audioClips) {
+                for (const auto& clip : playbackClips) {
                     const int64_t bufLen = static_cast<int64_t>(clip.left.size());
                     const int64_t avail = std::max<int64_t>(0, bufLen - clip.trimStartSample);
                     const int64_t clipLen = (clip.lengthSamples > 0) ? std::min(clip.lengthSamples, avail) : avail;
@@ -1583,7 +1669,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                     for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
                         auto& ins = t->inserts[idx];
                         const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
-                        if (!bypassed && ins && ins->isLoaded() && ins->meta().hasEventInput) {
+                        if (!frozen && !bypassed && ins && ins->isLoaded() && ins->meta().hasEventInput) {
                             ins->enqueueMidiEvent(ev);
                             if (!isOffline) t->midiEventsDelivered.fetch_add(1, std::memory_order_relaxed);
                         }
@@ -1657,6 +1743,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 slot.dsp->process(chL, chR, numFrames, -1.0);
             }
         };
+        if (!frozen) {
         // Serial VST3 Insert FX chain (respecting per-slot bypass without losing plugin state/GUI)
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             if (!t->dspRack.empty()) processDspAt(idx);
@@ -1668,6 +1755,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
         }
         if (!t->dspRack.empty()) processDspAt(t->inserts.size());
+        }
 
         // Post-FX / Pre-fader peak meter
         float prePkL = 0.0f;
@@ -1729,6 +1817,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
     if (!isRec && !captureVsti && !profile && parallelTracksEnabled_.load(std::memory_order_acquire)) {
         size_t heavy = 0;
         for (const auto& t : tracks_) {
+            if (t->frozenActive.load(std::memory_order_relaxed)) continue;
             bool hasFx = t->instrument && t->instrument->isLoaded();
             for (size_t i = 0; !hasFx && i < t->inserts.size(); ++i) {
                 const bool bypassed = i < t->insertBypassed.size() && t->insertBypassed[i] != 0;
@@ -2295,7 +2384,8 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
                 t->muted.load(std::memory_order_relaxed),
                 t->solo.load(std::memory_order_relaxed),
                 t->invalidInputError.load(std::memory_order_relaxed),
-                diag
+                diag,
+                t->frozenActive.load(std::memory_order_acquire)
             });
         }
         snap.buses.reserve(buses_.size());
