@@ -169,6 +169,13 @@ export const unifiedEngineClient = {
   configureTrack(cfg: Record<string, unknown>) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'configure_track', ...cfg });
   },
+  configureTrackDspRack(trackId: number, inserts: Array<Record<string, unknown>>) {
+    return postJson<{ ok?: boolean; error?: string }>('/api/audio/unified/command', {
+      cmd: 'configure_track_dsp_rack',
+      trackId,
+      inserts,
+    });
+  },
   configureBus(cfg: Record<string, unknown>) {
     return postJson<Record<string, unknown>>('/api/audio/unified/command', { cmd: 'configure_bus', ...cfg });
   },

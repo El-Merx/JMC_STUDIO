@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -112,9 +114,34 @@ class NativeDspSlot {
     std::array<DelayStage, 2> apsL{}, apsR{};
     std::vector<float> delayL, delayR, lookL, lookR, dryL, dryR, dryLookL, dryLookR;
     int delayIdx = 0, lookIdx = 0;
-    std::vector<std::pair<std::string, double>> params_;
+    static constexpr std::array<const char*, 48> kParamKeys{{
+        "lowFreq", "lowGain", "lowGainDb", "midFreq", "midGain", "midGainDb", "midQ",
+        "highFreq", "highGain", "highGainDb", "b63", "b160", "b400", "b1k", "b2k5", "b6k3", "b12k",
+        "cutoffHz", "q", "thresholdDb", "ratio", "attackMs", "releaseMs", "makeupDb", "kneeDb",
+        "ceilingDb", "driveDb", "rangeDb", "amount", "roomSize", "damping", "preDelayMs",
+        "timeMs", "feedback", "pingPong", "toneHz", "rateHz", "depthMs", "minHz", "maxHz",
+        "drive", "bias", "outputDb", "attack", "sustain", "width", "monoBassHz",
+        "gainDb"
+    }};
+    static int paramIndex(const char* name) noexcept {
+        for (size_t i = 0; i < kParamKeys.size(); ++i) {
+            const char* a = kParamKeys[i];
+            const char* b = name;
+            while (*a && *a == *b) { ++a; ++b; }
+            if (*a == '\0' && *b == '\0') return static_cast<int>(i);
+        }
+        return -1;
+    }
+    // Race-free fixed atomic parameter table: zero std::vector access or allocation on RT thread.
+    std::array<std::atomic<double>, 48> paramValues_{};
+    std::array<std::atomic<uint8_t>, 48> paramPresent_{};
+    std::atomic<bool> bypassed_{false};
+    std::atomic<double> wet_{1.0};
     double param(const char* name, double fallback) const noexcept {
-        for (const auto& p : params_) if (p.first == name) return p.second;
+        const int idx = paramIndex(name);
+        if (idx >= 0 && paramPresent_[static_cast<size_t>(idx)].load(std::memory_order_acquire) != 0) {
+            return paramValues_[static_cast<size_t>(idx)].load(std::memory_order_relaxed);
+        }
         return fallback;
     }
 
@@ -147,7 +174,12 @@ public:
 
     NativeDspSlot(const std::string& type, double sampleRate, int blockSize,
                   const std::vector<std::pair<std::string, double>>& params)
-        : type_(parseKind(type)), fs(sampleRate), dryL(blockSize), dryR(blockSize), params_(params) {
+        : type_(parseKind(type)), fs(sampleRate), dryL(blockSize), dryR(blockSize) {
+        for (size_t i = 0; i < paramValues_.size(); ++i) {
+            paramValues_[i].store(0.0, std::memory_order_relaxed);
+            paramPresent_[i].store(0, std::memory_order_relaxed);
+        }
+        setParamsCopy(params);
         if (type_ == Kind::delay || type_ == Kind::chorus || type_ == Kind::flanger) {
             delayL.resize(static_cast<size_t>(std::ceil(fs * 2)) + 16);
             delayR.resize(delayL.size());
@@ -159,6 +191,8 @@ public:
             dryLookR.resize(lookR.size());
         }
         if (type_ == Kind::reverb) {
+            delayL.resize(static_cast<size_t>(std::ceil(fs * 0.16)) + 16, 0.0f);
+            delayR.resize(delayL.size(), 0.0f);
             constexpr int combTunings[] = {1116, 1188, 1277, 1356};
             constexpr int allPassTunings[] = {556, 441};
             auto prepare = [sampleRate](auto& stages, const auto& tunings, int offset, int minimum) {
@@ -172,10 +206,30 @@ public:
         }
     }
 
-    void setParams(std::vector<std::pair<std::string, double>>& params) noexcept { params_.swap(params); }
+    void setParams(std::vector<std::pair<std::string, double>>& params) noexcept { setParamsCopy(params); }
+    void setParamsCopy(const std::vector<std::pair<std::string, double>>& params) noexcept {
+        std::array<uint8_t, 48> seen{};
+        for (const auto& p : params) {
+            const int idx = paramIndex(p.first.c_str());
+            if (idx >= 0) {
+                paramValues_[static_cast<size_t>(idx)].store(p.second, std::memory_order_relaxed);
+                paramPresent_[static_cast<size_t>(idx)].store(1, std::memory_order_release);
+                seen[static_cast<size_t>(idx)] = 1;
+            }
+        }
+        for (size_t i = 0; i < paramPresent_.size(); ++i) {
+            if (!seen[i]) paramPresent_[i].store(0, std::memory_order_release);
+        }
+    }
+    void setBypassed(bool b) noexcept { bypassed_.store(b, std::memory_order_release); }
+    bool isBypassed() const noexcept { return bypassed_.load(std::memory_order_acquire); }
+    void setWet(double w) noexcept { wet_.store(std::max(0.0, std::min(1.0, w)), std::memory_order_release); }
+    double wet() const noexcept { return wet_.load(std::memory_order_acquire); }
     int latencySamples() const noexcept { return type_ == Kind::limiter ? 64 : 0; }
 
-    void process(float* left, float* right, int n, double wet) noexcept {
+    void process(float* left, float* right, int n, double wetOverride) noexcept {
+        if (bypassed_.load(std::memory_order_acquire)) return;
+        const double wet = wetOverride >= 0.0 ? wetOverride : wet_.load(std::memory_order_acquire);
         if (wet <= 0.0 || static_cast<size_t>(n) > dryL.size()) return;
         if (!dryLookL.empty()) {
             auto index = lookIdx;
@@ -193,8 +247,8 @@ public:
         processSlot(left, right, n);
         if (wet < 0.9999) {
             for (int i = 0; i < n; ++i) {
-                left[i] = dryL[i] * (1.0 - wet) + left[i] * wet;
-                right[i] = dryR[i] * (1.0 - wet) + right[i] * wet;
+                left[i] = static_cast<float>(dryL[i] * (1.0 - wet) + left[i] * wet);
+                right[i] = static_cast<float>(dryR[i] * (1.0 - wet) + right[i] * wet);
             }
         }
     }
@@ -203,9 +257,13 @@ private:
     void processSlot(float* L, float* R, int n) noexcept {
     switch (type_) {
       case Kind::parametric_eq: {
-        const double lf = param("lowFreq", 100), lg = param("lowGain", 0);
-        const double mf = param("midFreq", 1200), mg = param("midGain", 0), mq = param("midQ", 1.2);
-        const double hf = param("highFreq", 8000), hg = param("highGain", 0);
+        const double lf = param("lowFreq", 100);
+        const double lg = param("lowGain", param("lowGainDb", 0));
+        const double mf = param("midFreq", 1200);
+        const double mg = param("midGain", param("midGainDb", 0));
+        const double mq = param("midQ", 1.2);
+        const double hf = param("highFreq", 8000);
+        const double hg = param("highGain", param("highGainDb", 0));
         biquadsL[0].setLowShelf(fs, lf, lg); biquadsR[0].setLowShelf(fs, lf, lg);
         biquadsL[1].setPeaking(fs, mf, mq, mg); biquadsR[1].setPeaking(fs, mf, mq, mg);
         biquadsL[2].setHighShelf(fs, hf, hg); biquadsR[2].setHighShelf(fs, hf, hg);

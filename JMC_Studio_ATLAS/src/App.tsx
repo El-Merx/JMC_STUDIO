@@ -1051,6 +1051,105 @@ export default function App() {
     return () => { active = false; };
   }, [master, audioSessionKey]);
 
+  const confirmedTrackDspSigRef = useRef<Map<number, string>>(new Map());
+  const trackDspSeqRef = useRef<Map<number, number>>(new Map());
+
+  useEffect(() => {
+    confirmedTrackDspSigRef.current.clear();
+  }, [nativeDuplexActive, audioSessionKey]);
+
+  useEffect(() => {
+    if (!nativeDuplexActive) return;
+    let cancelled = false;
+    const room = master.reverbRoom ?? 'hall';
+
+    for (const track of activeTracks) {
+      const inserts: Array<Record<string, unknown>> = [];
+      const mix = track.mix;
+      if (mix.eqLow || mix.eqMid || mix.eqHigh) {
+        inserts.push({
+          id: `__legacy_eq_${track.id}`,
+          dspType: 'parametric_eq',
+          bypassed: false,
+          wet: 1,
+          params: {
+            lowFreq: 160,
+            lowGain: mix.eqLow,
+            midFreq: 1000,
+            midGain: mix.eqMid,
+            midQ: 1.1,
+            highFreq: 4200,
+            highGain: mix.eqHigh,
+          },
+        });
+      }
+      if (mix.compEnabled) {
+        inserts.push({
+          id: `__legacy_comp_${track.id}`,
+          dspType: 'compressor',
+          bypassed: false,
+          wet: 1,
+          params: { thresholdDb: -18, ratio: 3.5, attackMs: 10, releaseMs: 120, makeupDb: 2 },
+        });
+      }
+      for (const slot of mix.dspChain ?? []) {
+        if (!slot.enabled) continue;
+        inserts.push({
+          id: slot.id,
+          dspType: slot.type,
+          bypassed: false,
+          wet: Math.max(0, Math.min(1, (slot.dryWet ?? 100) / 100)),
+          params: slot.params ?? {},
+        });
+      }
+      if ((mix.reverbSend ?? 0) > 0) {
+        const roomSize = room === 'hall' ? 0.84 : room === 'plate' ? 0.72 : 0.45;
+        const damping = room === 'hall' ? 0.35 : room === 'plate' ? 0.25 : 0.55;
+        const preDelayMs = room === 'hall' ? 22 : room === 'plate' ? 10 : 6;
+        inserts.push({
+          id: `__legacy_rev_${track.id}`,
+          dspType: 'reverb',
+          bypassed: false,
+          wet: Math.max(0, Math.min(1, mix.reverbSend / 100)),
+          params: { roomSize, damping, preDelayMs },
+        });
+      }
+
+      const sig = JSON.stringify(inserts);
+      if (confirmedTrackDspSigRef.current.get(track.id) === sig) continue;
+      const nextSeq = (trackDspSeqRef.current.get(track.id) ?? 0) + 1;
+      trackDspSeqRef.current.set(track.id, nextSeq);
+
+      void (async () => {
+        const maxAttempts = 3;
+        let lastErr = '';
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          if (cancelled || trackDspSeqRef.current.get(track.id) !== nextSeq) return;
+          try {
+            const ack = await unifiedEngineClient.configureTrackDspRack(track.id, inserts);
+            if (cancelled || trackDspSeqRef.current.get(track.id) !== nextSeq) return;
+            if (ack && ack.ok !== false) {
+              confirmedTrackDspSigRef.current.set(track.id, sig);
+              return;
+            }
+            lastErr = ack?.error || 'ACK negativo del motor DSP';
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
+          }
+          if (attempt < maxAttempts) {
+            await new Promise((r) => window.setTimeout(r, attempt === 1 ? 150 : 400));
+          }
+        }
+        if (!cancelled && trackDspSeqRef.current.get(track.id) === nextSeq) {
+          console.error(`[ATLAS DSP] Error sincronizando rack DSP pista ${track.id}:`, lastErr);
+          setBannerNotice(`No se pudo aplicar DSP nativo en ${track.name}: ${lastErr}`);
+        }
+      })();
+    }
+
+    return () => { cancelled = true; };
+  }, [activeTracks, master.reverbRoom, nativeDuplexActive, audioSessionKey]);
+
   useEffect(() => {
     const [numStr, denStr] = String(metronome.timeSignature || '4/4').split('/');
     midiLiveService.syncTransportToEngine({

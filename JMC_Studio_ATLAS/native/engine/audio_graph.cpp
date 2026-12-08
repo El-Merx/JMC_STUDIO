@@ -218,6 +218,7 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
         if (t->instrument && t->instrument->isLoaded()) {
             lat += std::max<int32_t>(0, t->instrument->latencySamples());
         }
+        lat += rackLatency(t->dspRack);
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const auto& ins = t->inserts[idx];
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
@@ -765,6 +766,114 @@ bool AudioGraphEngine::configureBusVstRack(const std::string& busId,
     }
     structuralEditInProgress_.store(false, std::memory_order_release);
     // Destruction of the retired instances may call the plug-in UI thread.
+    return true;
+}
+
+bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
+                                             const std::vector<BusVstInsertSpec>& specs,
+                                             std::string& errOut) {
+    const double rate = sampleRate_.load(std::memory_order_acquire);
+    const int32_t size = maxBlockSize_.load(std::memory_order_acquire);
+
+    for (const auto& spec : specs) {
+        if (spec.dspType.empty() || !NativeDspSlot::supports(spec.dspType)) {
+            errOut = "Procesador JMC DSP desconocido: " + spec.dspType;
+            return false;
+        }
+    }
+
+    // Fast path: if slot IDs, types, sampleRate, and blockSize match, update atomics in-place without stopping RT!
+    {
+        std::lock_guard<std::mutex> lock(graphMtx_);
+        auto* track = findTrackLocked(trackId);
+        if (!track) {
+            errOut = "Track no encontrado: " + std::to_string(trackId);
+            return false;
+        }
+        auto& current = track->dspRack;
+        if (current.size() == specs.size()) {
+            bool sameLayout = true;
+            for (size_t i = 0; i < specs.size(); ++i) {
+                if (!current[i].dsp ||
+                    current[i].spec.id != specs[i].id ||
+                    current[i].spec.dspType != specs[i].dspType ||
+                    current[i].sampleRate != rate ||
+                    current[i].blockSize != size) {
+                    sameLayout = false;
+                    break;
+                }
+            }
+            if (sameLayout) {
+                for (size_t i = 0; i < specs.size(); ++i) {
+                    const bool bypassChanged = current[i].spec.bypassed != specs[i].bypassed;
+                    current[i].spec.bypassed = specs[i].bypassed;
+                    current[i].spec.wet = specs[i].wet;
+                    current[i].spec.dspParams = specs[i].dspParams;
+                    current[i].dsp->setParamsCopy(specs[i].dspParams);
+                    current[i].dsp->setBypassed(specs[i].bypassed);
+                    current[i].dsp->setWet(specs[i].wet);
+                    if (bypassChanged) recomputePdcLocked();
+                }
+                return true;
+            }
+        }
+    }
+
+    // Structural path: build new slots outside the RT barrier, reuse matching instances
+    std::vector<BusVstInsert> next;
+    std::vector<size_t> reuse;
+    next.reserve(specs.size());
+    reuse.reserve(specs.size());
+
+    {
+        std::lock_guard<std::mutex> lock(graphMtx_);
+        auto* track = findTrackLocked(trackId);
+        if (!track) {
+            errOut = "Track no encontrado: " + std::to_string(trackId);
+            return false;
+        }
+        auto& current = track->dspRack;
+        for (const auto& spec : specs) {
+            auto match = std::find_if(current.begin(), current.end(), [&](const BusVstInsert& insert) {
+                return insert.dsp && insert.spec.id == spec.id && insert.spec.dspType == spec.dspType &&
+                       insert.sampleRate == rate && insert.blockSize == size;
+            });
+            reuse.push_back(static_cast<size_t>(match - current.begin()));
+            std::unique_ptr<NativeDspSlot> dsp;
+            if (match == current.end()) {
+                dsp = std::make_unique<NativeDspSlot>(spec.dspType, rate, size, spec.dspParams);
+                dsp->setBypassed(spec.bypassed);
+                dsp->setWet(spec.wet);
+            }
+            next.push_back({spec, nullptr, std::move(dsp), nullptr, rate, size});
+        }
+    }
+
+    structuralEditInProgress_.store(true, std::memory_order_seq_cst);
+    while (rtCallbackActive_.load(std::memory_order_seq_cst)) std::this_thread::yield();
+    {
+        std::lock_guard<std::mutex> lock(graphMtx_);
+        auto* track = findTrackLocked(trackId);
+        if (!track) {
+            structuralEditInProgress_.store(false, std::memory_order_release);
+            errOut = "Track no encontrado: " + std::to_string(trackId);
+            return false;
+        }
+        auto& current = track->dspRack;
+        for (size_t i = 0; i < reuse.size(); ++i) {
+            if (reuse[i] >= current.size()) continue;
+            auto& old = current[reuse[i]];
+            next[i].dsp = std::move(old.dsp);
+            if (next[i].dsp) {
+                next[i].dsp->setParamsCopy(next[i].spec.dspParams);
+                next[i].dsp->setBypassed(next[i].spec.bypassed);
+                next[i].dsp->setWet(next[i].spec.wet);
+            }
+        }
+        current.swap(next);
+        recomputePdcLocked();
+    }
+    structuralEditInProgress_.store(false, std::memory_order_release);
     return true;
 }
 
@@ -1482,6 +1591,12 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             }
             t->preFxPeakL.store(preFxL, std::memory_order_relaxed);
             t->preFxPeakR.store(preFxR, std::memory_order_relaxed);
+        }
+
+        // Serial JMC native DSP chain (per-track EQ, Reverb, Comp, Gate, Delay, etc.)
+        if (!t->dspRack.empty()) {
+            const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, -1);
+            processBusRack(t->dspRack, chL, chR, numFrames, tr);
         }
 
         // Serial VST3 Insert FX chain (respecting per-slot bypass without losing plugin state/GUI)
