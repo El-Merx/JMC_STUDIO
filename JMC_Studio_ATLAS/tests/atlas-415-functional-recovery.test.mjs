@@ -1,0 +1,306 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createSignalLiveEngine } from '../server/signal-live-engine.mjs';
+import { createUnifiedEngineBridge } from '../server/unified-engine-bridge.mjs';
+import { renderMixOfflineAsync } from '../src/audio/offlineMixRenderer.ts';
+import { renderVstiTrackViaHost } from '../src/audio/vstGraphBridge.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..');
+
+function findRefVst3(name) {
+  const candidates = [
+    path.join(ROOT, 'native', 'vst3', 'bundles', `JMC_Reference_${name}.vst3`),
+    path.join(ROOT, 'native', 'vst3', 'bundles', `${name}.vst3`),
+    path.join(ROOT, 'native', 'vst3', 'build', 'VST3', 'Release', `${name}.vst3`),
+    path.join(ROOT, 'native', 'bin', `${name}.vst3`),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function writeTestWav(filePath, samplesL, samplesR, sampleRate = 48000) {
+  const frames = samplesL.length;
+  const dataBytes = frames * 8;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(3, 20); // IEEE float32
+  buf.writeUInt16LE(2, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 8, 28);
+  buf.writeUInt16LE(8, 32);
+  buf.writeUInt16LE(32, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataBytes, 40);
+  let off = 44;
+  for (let i = 0; i < frames; i++) {
+    buf.writeFloatLE(samplesL[i], off);
+    buf.writeFloatLE(samplesR[i], off + 4);
+    off += 8;
+  }
+  fs.writeFileSync(filePath, buf);
+}
+
+function readWavPeakRms(filePath) {
+  const buf = fs.readFileSync(filePath);
+  let off = 12;
+  let audioFmt = 3;
+  let channels = 2;
+  let bits = 32;
+  let dataOff = 44;
+  let dataLen = 0;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const sz = buf.readUInt32LE(off + 4);
+    if (id === 'fmt ') {
+      audioFmt = buf.readUInt16LE(off + 8);
+      channels = buf.readUInt16LE(off + 10);
+      bits = buf.readUInt16LE(off + 22);
+    } else if (id === 'data') {
+      dataOff = off + 8;
+      dataLen = sz;
+      break;
+    }
+    off += 8 + sz + (sz & 1);
+  }
+  const bytesPerSample = bits / 8;
+  const totalSamples = Math.floor(dataLen / bytesPerSample);
+  let peak = 0;
+  let sumSq = 0;
+  const samples = [];
+  for (let i = 0; i < totalSamples; i++) {
+    const pos = dataOff + i * bytesPerSample;
+    let v = 0;
+    if (audioFmt === 3 && bits === 32) v = buf.readFloatLE(pos);
+    else if (audioFmt === 1 && bits === 16) v = buf.readInt16LE(pos) / 32768;
+    const a = Math.abs(v);
+    if (a > peak) peak = a;
+    sumSq += v * v;
+    samples.push(v);
+  }
+  return { peak, rms: Math.sqrt(sumSq / Math.max(1, totalSamples)), frames: Math.floor(totalSamples / channels), samples };
+}
+
+test('ATLAS 4.1.5 P0: MIDI -> VSTi route delivers events, processes blocks, produces non-silent PCM, and reconciles mode', async () => {
+  const polySynth = findRefVst3('PolySynth');
+  assert.ok(polySynth, 'PolySynth.vst3 reference plugin must be built');
+
+  const engine = createSignalLiveEngine();
+  try {
+    engine.registerMidiPort({ id: 'kb-1', name: 'Test Controller' });
+    const cfg = await engine.configureMidiRoute({
+      trackId: 1,
+      deviceId: 'kb-1',
+      channel: 0,
+      vstiPluginPath: polySynth,
+      sampleRate: 48000,
+      blockSize: 512,
+      armed: true,
+      monitorMode: 'on',
+    });
+    assert.equal(cfg.ok, true);
+    assert.equal(cfg.hasVstiStream, true);
+
+    engine.ingestMidiEvent({ deviceId: 'kb-1', type: 'noteOn', channel: 0, pitch: 60, velocity: 110 });
+    engine.ingestMidiEvent({ deviceId: 'kb-1', type: 'noteOn', channel: 0, pitch: 64, velocity: 105 });
+
+    let maxPeak = 0;
+    for (let i = 0; i < 6; i++) {
+      const blk = await engine.renderRealtimeMasterBlock(512);
+      if (blk.masterPeak > maxPeak) maxPeak = blk.masterPeak;
+    }
+    const trace = engine.getSignalTrace();
+    const r = trace.routes.find((x) => x.trackId === 1);
+    assert.ok(r, 'Route 1 must appear in signal trace');
+    assert.ok(r.eventsDelivered >= 2, `Expected eventsDelivered >= 2, got ${r.eventsDelivered}`);
+    assert.ok(r.eventsSentToVsti >= 2, `Expected eventsSentToVsti >= 2, got ${r.eventsSentToVsti}`);
+    assert.ok(maxPeak > 0.01, `Expected audible VSTi PCM peak > 0.01, got ${maxPeak}`);
+
+    // Reconcile stays idempotent when already in compatibility mode
+    const rec = await engine.reconcileMidiRoutesForEngineMode();
+    assert.equal(rec.ok, true);
+  } finally {
+    await engine.deleteMidiRoute(1).catch(() => {});
+    engine.stopRealtimeOutput();
+  }
+});
+
+test('ATLAS 4.1.5 P1: Native C++ per-track DSP rack processes Reverb + EQ on recorded vocal (MON OFF) and updates atomically', async () => {
+  const bridge = createUnifiedEngineBridge();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-415-dsp-'));
+  try {
+    await bridge.start();
+    const openRes = await bridge.openDevice({ backend: 'synthetic', sampleRate: 48000, blockSize: 256 });
+    assert.equal(openRes.ok, true);
+
+    await bridge.configureTrack({
+      trackId: 1,
+      kind: 'audio',
+      inputEnabled: false,
+      monitorEnabled: false,
+      recArmed: false,
+      muted: false,
+      solo: false,
+      gain: 1.0,
+      pan: 0.0,
+    });
+
+    // Create a short recorded vocal burst (0.2s tone followed by 0.8s silence so reverb tail is measurable!)
+    const sr = 48000;
+    const totalFrames = sr;
+    const L = new Float32Array(totalFrames);
+    const R = new Float32Array(totalFrames);
+    for (let i = 0; i < Math.floor(sr * 0.2); i++) {
+      const v = Math.sin((2 * Math.PI * 440 * i) / sr) * 0.5;
+      L[i] = v;
+      R[i] = v;
+    }
+    const clipWav = path.join(tmpDir, 'vocal.wav');
+    writeTestWav(clipWav, L, R, sr);
+
+    const loadRes = await bridge.loadAudioClip({ trackId: 1, wavPath: clipWav, startSample: 0 });
+    assert.equal(loadRes.ok, true);
+
+    // 1. Dry bounce (no DSP)
+    const dryOut = path.join(tmpDir, 'dry.wav');
+    const dryRes = await bridge.renderOfflineWav({ outPath: dryOut, startSec: 0, endSec: 0.8 });
+    assert.equal(dryRes.ok, true);
+    const dryStat = readWavPeakRms(dryOut);
+    // Tail region [0.35s .. 0.75s] should be silent in dry bounce
+    const tailStart = Math.floor(0.35 * sr) * 2;
+    const tailEnd = Math.floor(0.75 * sr) * 2;
+    let dryTailPeak = 0;
+    for (let i = tailStart; i < Math.min(tailEnd, dryStat.samples.length); i++) {
+      dryTailPeak = Math.max(dryTailPeak, Math.abs(dryStat.samples[i]));
+    }
+    assert.ok(dryTailPeak < 1e-4, `Expected silent dry tail, got ${dryTailPeak}`);
+
+    // 2. Apply per-track EQ + Reverb via configureTrackDspRack
+    const dspAck = await bridge.configureTrackDspRack(1, [
+      { id: '__legacy_eq_1', dspType: 'parametric_eq', bypassed: false, wet: 1, params: { lowFreq: 160, lowGain: 3, midFreq: 1000, midGain: 0, highFreq: 4200, highGain: 4 } },
+      { id: '__legacy_rev_1', dspType: 'reverb', bypassed: false, wet: 0.45, params: { roomSize: 0.84, damping: 0.35, preDelayMs: 12 } },
+    ]);
+    assert.equal(dspAck.ok, true);
+
+    // 3. In-place atomic parameter update (knob turn without rebuilding rack)
+    const knobAck = await bridge.configureTrackDspRack(1, [
+      { id: '__legacy_eq_1', dspType: 'parametric_eq', bypassed: false, wet: 1, params: { lowFreq: 160, lowGain: 2, midFreq: 1000, midGain: 1, highFreq: 4200, highGain: 5 } },
+      { id: '__legacy_rev_1', dspType: 'reverb', bypassed: false, wet: 0.5, params: { roomSize: 0.84, damping: 0.35, preDelayMs: 12 } },
+    ]);
+    assert.equal(knobAck.ok, true);
+
+    const wetOut = path.join(tmpDir, 'wet.wav');
+    const wetRes = await bridge.renderOfflineWav({ outPath: wetOut, startSec: 0, endSec: 0.8 });
+    assert.equal(wetRes.ok, true);
+    const wetStat = readWavPeakRms(wetOut);
+    let wetTailPeak = 0;
+    for (let i = tailStart; i < Math.min(tailEnd, wetStat.samples.length); i++) {
+      wetTailPeak = Math.max(wetTailPeak, Math.abs(wetStat.samples[i]));
+    }
+    assert.ok(wetTailPeak > 0.005, `Expected audible reverb tail > 0.005 on recorded vocal with MON OFF, got ${wetTailPeak}`);
+  } finally {
+    await bridge.stop().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ATLAS 4.1.5 P1: Master export fails fast when an enabled VSTi is missingOnSystem and applies legacy EQ + Reverb', async () => {
+  await assert.rejects(
+    () =>
+      renderVstiTrackViaHost(
+        {
+          id: 1,
+          name: 'Piano',
+          muted: false,
+          solo: false,
+          volume: 1,
+          pan: 0,
+          outputBusId: 'master',
+          auxSends: [],
+          dspSlots: [],
+          vstSlots: [],
+          midiClip: {
+            id: 'c1',
+            name: 'Clip',
+            notes: [{ id: 'n1', pitch: 60, startSec: 0, durationSec: 0.3, velocity: 100, channel: 0 }],
+            controls: [],
+          },
+          vstiInstrument: {
+            instanceId: 'missing-1',
+            pluginPath: '/nonexistent/SRX.vst3',
+            pluginName: 'SRX PIANO',
+            vendor: 'Roland',
+            isInstrument: true,
+            enabled: true,
+            bypassed: false,
+            missingOnSystem: true,
+            dryWet: 100,
+            parameters: {},
+          },
+        },
+        24000,
+        48000,
+        undefined,
+        0,
+        true
+      ),
+    /Instrumento VST3 no disponible para exportar: SRX PIANO/
+  );
+
+  // Verify legacyNativeFx reverb produces audible tail in offlineMixRenderer
+  const sr = 48000;
+  const frames = sr;
+  const burstL = new Float32Array(frames);
+  const burstR = new Float32Array(frames);
+  for (let i = 0; i < Math.floor(sr * 0.15); i++) {
+    const s = Math.sin((2 * Math.PI * 520 * i) / sr) * 0.4;
+    burstL[i] = s;
+    burstR[i] = s;
+  }
+  const mixed = await renderMixOfflineAsync({
+    sampleRate: sr,
+    totalFrames: frames,
+    tracks: [
+      {
+        id: 0,
+        name: 'Voz',
+        muted: false,
+        solo: false,
+        volume: 1,
+        pan: 0,
+        outputBusId: 'master',
+        auxSends: [],
+        dspSlots: [],
+        vstSlots: [],
+        left: burstL,
+        right: burstR,
+        legacyEq: { lowDb: 2, midDb: 0, highDb: 3 },
+        legacyNativeFx: { reverbMix: 45, reverbRoom: 'hall' },
+      },
+    ],
+  });
+  let tailPeak = 0;
+  for (let i = Math.floor(sr * 0.3); i < Math.floor(sr * 0.7); i++) {
+    tailPeak = Math.max(tailPeak, Math.abs(mixed.left[i]), Math.abs(mixed.right[i]));
+  }
+  assert.ok(tailPeak > 0.005, `Expected offline master mix to preserve legacy Reverb tail > 0.005, got ${tailPeak}`);
+});
+
+test('ATLAS 4.1.5 P1: Structural guards — no jmc-channel-signal-fx-bar, collapsible EQ/Reverb knobs, sticky strip names, ACK-safe DSP sync', () => {
+  const mixerSrc = fs.readFileSync(path.join(ROOT, 'src', 'components', 'MixerPanel.tsx'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(ROOT, 'src', 'index.css'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'App.tsx'), 'utf8');
+
+  assert.ok(!mixerSrc.includes('jmc-channel-signal-fx-bar'), 'Rejected horizontal bar jmc-channel-signal-fx-bar must not exist');
+  assert.ok(mixerSrc.includes('CompactRotaryKnob'), 'CompactRotaryKnob must exist inside MixerPanel.tsx');
+  assert.ok(mixerSrc.includes('label="Agudos"') && mixerSrc.includes('label="Medios"') && mixerSrc.includes('label="Graves"') && mixerSrc.includes('label="Reverb"'), 'Per-channel EQ/Reverb knobs must be present');
+  assert.ok(cssSrc.includes('.signal-strip-name{flex:0 0 auto;min-height:19px;') && cssSrc.includes('position:sticky;bottom:0;'), 'signal-strip-name must be structurally reserved and sticky');
+  assert.ok(appSrc.includes('confirmedTrackDspSigRef') && appSrc.includes('trackDspSeqRef') && appSrc.includes('configureTrackDspRack'), 'App.tsx must use ACK-confirmed sequence-guarded track DSP sync');
+});

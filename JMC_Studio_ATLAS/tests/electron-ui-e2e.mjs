@@ -583,6 +583,45 @@ try {
     throw new Error('Redundant mixer tabs still present: ' + tabAudit.forbidden.join(', '));
   }
 
+  // ATLAS 4.1.5: Verify channel names (.signal-strip-name) are geometrically visible,
+  // rejected jmc-channel-signal-fx-bar is absent, and expanding EQ/Rev keeps names visible.
+  const mixerNameAudit = await cdp.eval(`(() => {
+    const forbiddenBar = Boolean(document.querySelector('.jmc-channel-signal-fx-bar'));
+    const checkNames = () => {
+      const names = [...document.querySelectorAll('.signal-strip .signal-strip-name')];
+      return names.map((el) => {
+        const r = el.getBoundingClientRect();
+        const strip = el.closest('.signal-strip');
+        const sr = strip ? strip.getBoundingClientRect() : null;
+        return {
+          text: (el.textContent || '').trim(),
+          height: Math.round(r.height),
+          width: Math.round(r.width),
+          insideStrip: Boolean(sr && r.height >= 14 && r.width >= 20 && r.bottom <= sr.bottom + 2 && r.top >= sr.top - 2),
+        };
+      });
+    };
+    const collapsed = checkNames();
+    const toggle = document.querySelector('[data-testid="mixer-strip-0"] .signal-eqrev-toggle');
+    if (toggle) toggle.click();
+    const expandedKnobs = document.querySelectorAll('[data-testid="mixer-strip-0"] .signal-rotary-knob').length;
+    const expanded = checkNames();
+    if (toggle) toggle.click();
+    return { forbiddenBar, collapsed, expanded, expandedKnobs };
+  })()`);
+  if (mixerNameAudit.forbiddenBar) {
+    throw new Error('Forbidden horizontal bar .jmc-channel-signal-fx-bar detected in mixer');
+  }
+  if (mixerNameAudit.expandedKnobs !== 4) {
+    throw new Error('Expected 4 compact EQ/Reverb rotary knobs when expanded, got ' + mixerNameAudit.expandedKnobs);
+  }
+  if (!mixerNameAudit.collapsed.length || mixerNameAudit.collapsed.some((n) => !n.text || !n.insideStrip)) {
+    throw new Error('Channel names clipped or hidden (collapsed): ' + JSON.stringify(mixerNameAudit.collapsed));
+  }
+  if (!mixerNameAudit.expanded.length || mixerNameAudit.expanded.some((n) => !n.text || !n.insideStrip)) {
+    throw new Error('Channel names clipped or hidden (EQ/Rev expanded): ' + JSON.stringify(mixerNameAudit.expanded));
+  }
+
   // S11: On entering Mezcla, right dock & Inspector MUST start CLOSED by default
   const initialMixInspector = await cdp.eval(`({
     rightDockOpen: Boolean(document.querySelector('[data-testid="console-right-dock"]')),
