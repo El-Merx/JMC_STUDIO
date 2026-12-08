@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-const installerVersion = "4.1.2"
-const hotfixVersion = "4.1.2"
+const installerVersion = "4.1.5"
+const hotfixVersion = "4.1.5"
 
 type setupOptions struct {
 	verifyOnly bool

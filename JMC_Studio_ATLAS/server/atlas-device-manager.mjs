@@ -1441,7 +1441,7 @@ export function createAtlasDeviceManager(opts = {}) {
     return {
       generatedAt: new Date().toISOString(),
       app: 'JMC Studio ATLAS — Unified Core',
-      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.2'; } })(),
+      version: process.env.JMC_DESKTOP_VERSION || (() => { try { return JSON.parse(fs.readFileSync(path.resolve(HERE, '../version.json'), 'utf8')).version; } catch { return '4.1.5'; } })(),
       commit: process.env.JMC_BUILD_COMMIT || 'unverified',
       host: {
         platform: process.platform,
