@@ -246,6 +246,13 @@ export default function App() {
 
   const [monitorScope,setMonitorScope]=useState<'composition'|'take'>('composition');
   const [audioOnlyPreview,setAudioOnlyPreview]=useState(false);const audioOnlyPreviewRef=useRef(false);
+  // Session-only preview cache. Never serialize object URLs or replace source media.
+  const [previewProxies,setPreviewProxies]=useState<Record<number,{source:string;url:string}>>({});
+  const previewProxiesRef=useRef(previewProxies);
+  previewProxiesRef.current=previewProxies;
+  const proxyAbortRef=useRef<AbortController|null>(null);
+  const [proxyBusy,setProxyBusy]=useState<number|null>(null);
+  const [useProxyPreview,setUseProxyPreview]=useState(true);
   const [smartBusy,setSmartBusy]=useState(false);
   const smartBusyRef=useRef(false);
   const onSmartBusy=(busy:boolean)=>{smartBusyRef.current=busy;setSmartBusy(busy);};
@@ -592,6 +599,54 @@ export default function App() {
   loopRangeRef.current = loopRange;
   const statusRef = useRef(status);
   statusRef.current = status;
+  useEffect(()=>{
+    if(status!=='stopped'&&status!=='paused')proxyAbortRef.current?.abort();
+  },[status]);
+  useEffect(()=>{
+    const stale=Object.entries(previewProxiesRef.current).filter(([id,p])=>!tracks.some(t=>t.id===Number(id)&&t.videoUrl===p.source));
+    if(!stale.length)return;
+    for(const [,p] of stale)URL.revokeObjectURL(p.url);
+    setPreviewProxies(prev=>{
+      const next={...prev};
+      for(const [id,p] of stale)if(next[Number(id)]?.url===p.url)delete next[Number(id)];
+      return next;
+    });
+  },[tracks]);
+  useEffect(()=>()=>{proxyAbortRef.current?.abort();for(const p of Object.values(previewProxiesRef.current))URL.revokeObjectURL(p.url);},[]);
+  const preparePreviewProxy=useCallback(async(trackId:number)=>{
+    if(proxyAbortRef.current||!['stopped','paused'].includes(statusRef.current))return;
+    const t=activeTracksRef.current.find(x=>x.id===trackId);
+    if(!t?.blob||!t.videoUrl||!t.audioBuffer||t.audioOnly)return;
+    const controller=new AbortController();proxyAbortRef.current=controller;setProxyBusy(trackId);
+    try{
+      const r=await fetch('/api/native-render/proxy',{
+        method:'POST',headers:{'x-jmc-studio':'1','Content-Type':'application/octet-stream'},
+        body:t.blob,signal:controller.signal
+      });
+      if(!r.ok){const error=await r.json().catch(()=>null);throw Error(error?.message||'No se pudo crear el proxy.');}
+      const blob=await r.blob();controller.signal.throwIfAborted();
+      if(!['stopped','paused'].includes(statusRef.current)||!activeTracksRef.current.some(x=>x.id===trackId&&x.videoUrl===t.videoUrl))return;
+      const url=URL.createObjectURL(blob);
+      const old=previewProxiesRef.current[trackId];if(old)URL.revokeObjectURL(old.url);
+      setPreviewProxies(prev=>({...prev,[trackId]:{source:t.videoUrl!,url}}));
+      setUseProxyPreview(true);
+      setBannerNotice('Proxy 480p preparado. La exportación conserva el video original.');
+    }catch(e){
+      if(!controller.signal.aborted)setBannerNotice(e instanceof Error?e.message:String(e));
+    }finally{
+      if(proxyAbortRef.current===controller){proxyAbortRef.current=null;setProxyBusy(null);}
+    }
+  },[]);
+  const toggleProxyPreview=useCallback(()=>{
+    if(!['stopped','paused'].includes(statusRef.current))return;
+    setUseProxyPreview(v=>!v);
+  },[]);
+  const handlePreviewLoaded=useCallback((id:number,el:HTMLVideoElement)=>{
+    if(!['stopped','paused'].includes(statusRef.current))return;
+    const t=activeTracksRef.current.find(x=>x.id===id);if(!t)return;
+    const p=visualPlan(playbackBaseOffsetRef.current,t);
+    try{el.currentTime=Math.max(0,Math.min(p.mediaTimeSec,Number.isFinite(el.duration)?Math.max(0,el.duration-.03):p.mediaTimeSec));}catch{}
+  },[]);
   const metronomeRef = useRef(metronome);
   metronomeRef.current = metronome;
 
@@ -4165,6 +4220,14 @@ export default function App() {
                   onCycleZoom={handleCycleTrackZoom}
                   onDownloadTake={tileDownload}
                   onVideoElementMount={handleVideoElementMount}
+                  previewUrl={useProxyPreview&&track.audioBuffer&&track.videoUrl&&previewProxies[track.id]?.source===track.videoUrl?previewProxies[track.id].url:undefined}
+                  proxyAvailable={Boolean(track.videoUrl&&previewProxies[track.id]?.source===track.videoUrl)}
+                  proxyBusy={proxyBusy!==null}
+                  proxyPreparing={proxyBusy===track.id}
+                  proxyEditable={status==='stopped'||status==='paused'}
+                  onPrepareProxy={preparePreviewProxy}
+                  onToggleProxy={toggleProxyPreview}
+                  onPreviewLoaded={handlePreviewLoaded}
                 />
               ))}
             </div>

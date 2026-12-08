@@ -104,6 +104,7 @@ static std::string serializeTelemetry(const EngineTelemetrySnapshot& s,
        << ",\"callbacksProcessed\":" << s.callbacksProcessed
        << ",\"callbacksSkipped\":" << s.callbacksSkipped
        << ",\"parallelBlocks\":" << s.parallelBlocks
+       << ",\"clipReloadsAvoided\":" << s.clipReloadsAvoided
        << ",\"parallelTracksEnabled\":" << (s.parallelTracksEnabled ? "true" : "false")
        << ",\"truncatedFrames\":" << s.truncatedFrames
        << ",\"xruns\":" << (s.xruns + drv.deviceXruns)

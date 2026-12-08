@@ -51,6 +51,14 @@ interface VideoTileProps {
   onCycleZoom: (trackId: number) => void;
   onDownloadTake: (trackId: number) => void;
   onVideoElementMount: (trackId: number, el: HTMLVideoElement | null) => void;
+  previewUrl?:string;
+  proxyAvailable?:boolean;
+  proxyBusy?:boolean;
+  proxyPreparing?:boolean;
+  proxyEditable?:boolean;
+  onPrepareProxy?:(id:number)=>void;
+  onToggleProxy?:()=>void;
+  onPreviewLoaded?:(id:number,el:HTMLVideoElement)=>void;
 }
 
 function VideoTileInner({
@@ -82,6 +90,7 @@ function VideoTileInner({
   onCycleZoom,
   onDownloadTake,
   onVideoElementMount,
+  previewUrl,proxyAvailable,proxyBusy,proxyPreparing,proxyEditable,onPrepareProxy,onToggleProxy,onPreviewLoaded,
 }: VideoTileProps) {
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const recordedVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -198,11 +207,12 @@ function VideoTileInner({
       {track.videoUrl && !track.audioOnly && (
         <video
           ref={recordedVideoRef}
-          src={track.videoUrl ?? undefined}
+          src={previewUrl ?? track.videoUrl ?? undefined}
+          onLoadedMetadata={e=>onPreviewLoaded?.(track.id,e.currentTarget)}
           muted={Boolean(track.audioBuffer)}
           playsInline
           disableRemotePlayback
-          preload="auto"
+          preload={previewUrl||showLivePreview?"metadata":"auto"}
           className={`absolute inset-0 w-full h-full transition-opacity duration-150 ${
             fitMode === 'contain' ? 'object-contain bg-black' : 'object-cover'
           } ${showLivePreview || !clipIsVisible ? 'opacity-0 pointer-events-none' : 'opacity-100'} ${
@@ -292,6 +302,15 @@ function VideoTileInner({
       <div className="editor-preview-chrome absolute top-0 inset-x-0 z-20 flex items-center justify-between gap-1.5 px-2.5 pt-2 pb-2 bg-gradient-to-b from-black/88 via-black/55 to-transparent">
         {/* Left: Track Number + Editable Name */}
         <div className="flex items-center gap-1.5 min-w-0">
+          {track.blob&&track.videoUrl&&track.audioBuffer&&!track.audioOnly&&proxyEditable&&(
+            <button type="button" data-testid={`preview-proxy-${track.id}`}
+              title={proxyAvailable?'Alternar originales y proxies en la previsualización':'Crear proxy 480p sin alterar el original'}
+              disabled={proxyBusy}
+              onClick={e=>{e.stopPropagation();if(proxyAvailable)onToggleProxy?.();else onPrepareProxy?.(track.id);}}
+              className="shrink-0 rounded px-1 text-[10px] bg-black/60 border border-white/20 text-cyan-200">
+              {proxyPreparing?'…':previewUrl?'480p':proxyAvailable?'HD':'Proxy'}
+            </button>
+          )}
           {onSelectTake && <button type="button" className="canvas-select-take" aria-pressed={!!isVisualSelected}
             aria-label={`Seleccionar ${track.name}`} title={`Seleccionar ${track.name}`} onClick={() => onSelectTake(track.id)}>
             <CircleDot size={13} aria-hidden="true"/>

@@ -65,6 +65,35 @@ export function nativeRenderApi(root,{unifiedEngine=null}={}){let current=null;l
  const timer=setInterval(expire,60000);timer.unref();void cleanAtlasJobs(root).catch(()=>{});
  const run=async(req,res,url)=>{
   if(url.pathname==='/api/native-render/status'&&req.method==='GET'){const bin=await binaries();return send(res,200,{available:!!bin,version:bin?.version||''});}
+  if(url.pathname==='/api/native-render/proxy'&&req.method==='POST'){
+   if(current||busyRequest)return send(res,409,{message:'Hay otro proceso de video activo.'});
+   busyRequest=true;let j=null;let disconnected=false;
+   res.once('close',()=>{if(!res.writableEnded){disconnected=true;if(j){j.cancelled=true;for(const c of j.children)c.kill('SIGKILL');}}});
+   try{
+    const bin=await binaries();if(disconnected)return;
+    if(!bin)return send(res,503,{message:'FFmpeg/FFprobe no disponibles para generar proxy.'});
+    j={id:randomUUID(),children:new Set(),pending:new Set(),cancelled:false,dir:await createAtlasJobDirectory(root,'job-')};
+    if(disconnected)return;
+    const source=path.join(j.dir,'source.media'),output=path.join(j.dir,'proxy.mp4');
+    await upload(req,source,MAX_SOURCE);if(disconnected)return;
+    const probe=async file=>JSON.parse(await execute(bin.fp,['-v','error','-protocol_whitelist','file,pipe','-show_entries','stream=codec_type,width,height,start_time,duration,avg_frame_rate:format=duration,start_time','-of','json',file],{job:j,timeout:20000}));
+    const before=await probe(source),v=before.streams.find(s=>s.codec_type==='video');
+    const duration=Number(v?.duration||before.format?.duration);
+    const start=Number(v?.start_time??before.format?.start_time??0);
+    requireValue(v&&duration>0&&duration<=3600&&Number.isFinite(start)&&Math.abs(start)<=.04,'Video sin duración válida o con origen temporal no compatible con proxy.');
+    await execute(bin.ff,[...prefix,'-threads','2','-protocol_whitelist','file,pipe','-format_whitelist','matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,flv,ogg','-i',source,
+     '-map','0:v:0','-an','-sn','-dn','-filter_threads','1',
+     '-vf',"scale=w='min(iw,854)':h='min(ih,480)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear,fps=30",
+     '-c:v','libx264','-preset','veryfast','-crf','25','-threads','2','-g','15','-bf','0','-pix_fmt','yuv420p','-movflags','+faststart',output],{job:j,timeout:900000});
+    const after=await probe(output),pv=after.streams.find(s=>s.codec_type==='video');
+    const pd=Number(pv?.duration||after.format?.duration),ps=Number(pv?.start_time??0);
+    requireValue(pv&&pv.height<=480&&pv.width<=854&&Math.abs(pd-duration)<=.12&&Math.abs(ps)<=.04&&!after.streams.some(s=>s.codec_type==='audio'),'Proxy no conserva la duración o el origen temporal del video.');
+    if(disconnected)return;
+    const st=await stat(output);
+    res.writeHead(200,{'Content-Type':'video/mp4','Content-Length':st.size,'Cache-Control':'no-store'});
+    await pipeline(createReadStream(output),res);return;
+   }finally{if(j?.dir)await rm(j.dir,{recursive:true,force:true,maxRetries:4,retryDelay:150}).catch(()=>{});busyRequest=false;}
+  }
   if(url.pathname==='/api/native-render/flac'&&req.method==='POST'){
    const bin=await binaries();if(!bin)return send(res,503,{message:'FFmpeg no disponible para codificar FLAC.'});
    const dir=await createAtlasJobDirectory(root,'flac-');

@@ -54,3 +54,30 @@ test('VELOCITY API: direct CPU MP4, malformed request rejection, download and cl
   await assert.rejects(call(base+'/frames/0?start=0&count=1'));await call(base,'DELETE');id=null;assert.equal(api.active(),false);
  }finally{if(id)await call('/'+id,'DELETE').catch(()=>{});await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
 });
+
+test('4.1.6: preview proxy preserves original duration, removes audio and bounds decoded dimensions',{skip:!available,timeout:120000},async()=>{
+ const root=await mkdtemp(path.join(tmpdir(),'atlas-proxy-test-')),api=nativeRenderApi(path.join(root,'jobs'));
+ const server=http.createServer((req,res)=>api.handle(req,res,new URL(req.url,'http://localhost')).catch(e=>{if(!res.headersSent)res.writeHead(e.statusCode||500,{'Content-Type':'application/json'});res.end(JSON.stringify({message:e.message}));}));
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ try{
+  const source=path.join(root,'source.mp4'),output=path.join(root,'proxy.mp4');
+  const made=spawnSync(process.env.JMC_FFMPEG||'ffmpeg',['-v','error','-y','-f','lavfi','-i','testsrc2=size=1280x720:rate=60','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','2','-c:v','libx264','-threads','2','-c:a','aac',source],{encoding:'utf8',timeout:30000});
+  assert.equal(made.status,0,made.stderr);
+  const original=await readFile(source);
+  const url='http://127.0.0.1:'+server.address().port+'/api/native-render/proxy';
+  const r=await fetch(url,{method:'POST',body:original});
+  assert.equal(r.ok,true,r.ok?'':await r.text());
+  const bytes=Buffer.from(await r.arrayBuffer());
+  await import('node:fs/promises').then(fs=>fs.writeFile(output,bytes));
+  const probe=spawnSync(process.env.JMC_FFPROBE||'ffprobe',['-v','error','-show_streams','-of','json',output],{encoding:'utf8',timeout:30000});
+  assert.equal(probe.status,0,probe.stderr);
+  const streams=JSON.parse(probe.stdout).streams;
+  assert.equal(streams.length,1);assert.equal(streams[0].codec_type,'video');
+  assert.ok(streams[0].width<=854&&streams[0].height<=480);
+  assert.ok(Math.abs(Number(streams[0].duration)-2)<=.12);
+  assert.deepEqual(await readFile(source),original);
+  assert.equal(api.active(),false);
+  const invalid=await fetch(url,{method:'POST',body:Buffer.from('not a video')});
+  assert.equal(invalid.ok,false);await invalid.arrayBuffer();
+ }finally{await api.close();server.closeAllConnections();await new Promise(r=>server.close(r));await rm(root,{recursive:true,force:true});}
+});

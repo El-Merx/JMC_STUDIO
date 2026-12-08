@@ -88,6 +88,7 @@ export interface UnifiedEngineTelemetry {
   callbacksProcessed: number;
   callbacksSkipped?: number;
   parallelBlocks?: number;
+  clipReloadsAvoided?: number;
   parallelTracksEnabled?: boolean;
   truncatedFrames?: number;
   xruns: number;

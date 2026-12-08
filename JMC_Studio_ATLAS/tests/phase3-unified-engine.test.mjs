@@ -472,7 +472,12 @@ test('4.1.6: native WAV loader reads across block boundaries and rejects truncat
     await bridge.start();
     await ok(bridge.openDevice({backend:'synthetic',sampleRate:48000,blockSize:256,inputChannels:2}));
     await ok(bridge.configureTrack({trackId:1,kind:'audio',gain:1,pan:0,monitorEnabled:false}));
-    await ok(bridge.loadAudioClip({trackId:1,clipId:'fixture',wavPath:good,startSample:0,clearExisting:true}));
+    const clip={trackId:1,clipId:'fixture',wavPath:good,startSample:0,clearExisting:true};
+    await ok(bridge.loadAudioClip(clip));
+    const before=await bridge.getStatus();
+    await ok(bridge.loadAudioClip(clip));
+    const repeated=await bridge.getStatus();
+    assert.equal(repeated.clipReloadsAvoided,before.clipReloadsAvoided+1);
     const rejected=await bridge.loadAudioClip({trackId:1,clipId:'bad',wavPath:bad,startSample:0,clearExisting:true});
     assert.equal(rejected.ok,false);
     await ok(bridge.renderOfflineWav({outPath:output,startSec:0,endSec:frames/48000}));

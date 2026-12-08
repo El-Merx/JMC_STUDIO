@@ -27,6 +27,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,6 +72,10 @@ struct RecordedMidiEvent {
 
 struct AudioClipData {
     std::string clipId;
+    std::string sourceWavPath;
+    uintmax_t sourceFileBytes = 0;
+    std::filesystem::file_time_type sourceWriteTime{};
+    double decodedSampleRate = 0;
     int64_t startSample = 0;
     int64_t trimStartSample = 0;
     int64_t lengthSamples = 0; // 0 = full buffer from trimStartSample
@@ -193,6 +198,7 @@ struct EngineTelemetrySnapshot {
     uint64_t callbacksProcessed = 0;
     uint64_t callbacksSkipped = 0;
     uint64_t parallelBlocks = 0;
+    uint64_t clipReloadsAvoided = 0;
     bool parallelTracksEnabled = false;
     uint64_t truncatedFrames = 0;
     uint64_t xruns = 0;
@@ -443,6 +449,7 @@ private:
     TrackParallelWorker parallelWorker_;
     std::atomic<bool> parallelTracksEnabled_{false};
     std::atomic<uint64_t> parallelBlocks_{0};
+    std::atomic<uint64_t> clipReloadsAvoided_{0};
 
     std::vector<std::unique_ptr<EngineTrack>> tracks_;
     std::vector<std::unique_ptr<EngineBus>> buses_;

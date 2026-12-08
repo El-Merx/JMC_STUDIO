@@ -41,7 +41,7 @@ const vstApi=vstHostApi({
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);
     if (m) {
       const tid = Number(m[1]);
-      try { liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, params: { [paramId]: plainVal } }); } catch { /* not active */ }
+      try { void Promise.resolve(liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, params: { [paramId]: plainVal } })).catch(() => {}); } catch { /* not active */ }
       try { liveApi.engine.updateVstiRouteParams(tid, { [paramId]: plainVal }); } catch { /* not active */ }
     }
   },
@@ -50,7 +50,7 @@ const vstApi=vstHostApi({
     const m = String(inst.trackId || '').match(/^track:(\d+)$/);
     if (m) {
       const tid = Number(m[1]);
-      try { liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, stateBase64 }); } catch { /* not active */ }
+      try { void Promise.resolve(liveApi.engine.updateMonitorParams(tid, { instanceId: inst.instanceId, stateBase64 })).catch(() => {}); } catch { /* not active */ }
       try { void Promise.resolve(liveApi.engine.updateVstiRouteState(tid, stateBase64)).catch(() => {}); } catch { /* not active */ }
     }
   },
@@ -282,7 +282,7 @@ async function handle(req,res){
  }
  if(url.pathname==='/api/native-render'||url.pathname.startsWith('/api/native-render/')){
   if(req.headers['x-jmc-studio']!=='1'||(req.headers.origin&&req.headers.origin!=='http://'+host))return json(res,403,{message:'Solicitud no autorizada.'});
-  if((active||systemBusy)&&req.method==='POST'&&url.pathname==='/api/native-render')return json(res,409,{message:'Hay un proceso musical activo.'});
+  if((active||systemBusy)&&req.method==='POST'&&['/api/native-render','/api/native-render/proxy'].includes(url.pathname))return json(res,409,{message:'Hay un proceso musical activo.'});
   return nativeRender.handle(req,res,url);
  }
  if(url.pathname.startsWith('/api/music')){

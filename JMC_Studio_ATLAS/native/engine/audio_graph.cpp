@@ -1034,6 +1034,32 @@ bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
                                                 bool clearExisting,
                                                 std::string& errOut) {
     const double sr = sampleRate_.load(std::memory_order_acquire);
+    const auto sourcePath = std::filesystem::u8path(wavPath);
+    std::error_code sourceError;
+    const auto sourceSize = std::filesystem::file_size(sourcePath, sourceError);
+    const bool sizeValid = !sourceError;
+    const auto sourceTime = std::filesystem::last_write_time(sourcePath, sourceError);
+    const bool sourceValid = sizeValid && !sourceError;
+    const auto clipName = clipId.empty() ? wavPath : clipId;
+    const auto start = std::max<int64_t>(0, startSample);
+    const auto trim = std::max<int64_t>(0, trimStartSample);
+    const auto level = std::max(0.0f, std::min(4.0f, gain));
+    // The staged path is unique for each uploaded buffer. Repeated transport
+    // preparation must not decode it again or interrupt the audio callback.
+    if (clearExisting && sourceValid) {
+        std::lock_guard<std::mutex> lk(graphMtx_);
+        if (auto* t = findTrackLocked(trackId); t && t->audioClips.size() == 1) {
+            const auto& c = t->audioClips.front();
+            const auto len = lengthSamples > 0 ? lengthSamples : static_cast<int64_t>(c.left.size());
+            if (c.clipId == clipName && c.sourceWavPath == wavPath &&
+                c.sourceFileBytes == sourceSize && c.sourceWriteTime == sourceTime &&
+                c.decodedSampleRate == sr && c.startSample == start &&
+                c.trimStartSample == trim && c.lengthSamples == len && c.gain == level) {
+                clipReloadsAvoided_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
     LoadedWavClip loaded;
     if (!loadWavFileToStereoFloat(wavPath, sr, loaded, errOut)) {
         return false;
@@ -1049,8 +1075,14 @@ bool AudioGraphEngine::addTrackAudioClipFromWav(int32_t trackId,
         if (auto* t = findTrackLocked(trackId)) {
             if (clearExisting) t->audioClips.clear();
             AudioClipData c;
-            c.clipId = clipId.empty() ? wavPath : clipId;
-            c.startSample = std::max<int64_t>(0, startSample);
+            c.clipId = clipName;
+            if (sourceValid) {
+                c.sourceWavPath = wavPath;
+                c.sourceFileBytes = sourceSize;
+                c.sourceWriteTime = sourceTime;
+                c.decodedSampleRate = sr;
+            }
+            c.startSample = start;
             c.trimStartSample = std::max<int64_t>(0, trimStartSample);
             c.lengthSamples = lengthSamples > 0 ? lengthSamples : static_cast<int64_t>(loaded.left.size());
             c.gain = std::max(0.0f, std::min(4.0f, gain));
@@ -2177,6 +2209,7 @@ EngineTelemetrySnapshot AudioGraphEngine::getTelemetry() const {
     snap.callbacksProcessed = callbacksProcessed_.load(std::memory_order_acquire);
     snap.callbacksSkipped = callbacksSkipped_.load(std::memory_order_relaxed);
     snap.parallelBlocks = parallelBlocks_.load(std::memory_order_relaxed);
+    snap.clipReloadsAvoided = clipReloadsAvoided_.load(std::memory_order_relaxed);
     snap.parallelTracksEnabled = parallelTracksEnabled_.load(std::memory_order_acquire);
     snap.truncatedFrames = truncatedFrames_.load(std::memory_order_relaxed);
     snap.xruns = xruns_.load(std::memory_order_relaxed);
