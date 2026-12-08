@@ -1097,6 +1097,15 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
         startupTimeoutMs: 45000,
         ...transportContext,
       });
+      // Warm the new stream before exposing it to the scheduled master callback.
+      // A slow sampler must not extend the deadline of unrelated live routes.
+      try {
+        const silence = new Float32Array(effBlock);
+        await nextStream.process(silence, silence, { events: [] });
+      } catch (error) {
+        await nextStream.close().catch(() => {});
+        throw error;
+      }
       if (stream) {
         try { await stream.close(); } catch { /* ignore */ }
       }
@@ -1155,9 +1164,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       preFaderPeak: prev?.preFaderPeak ?? 0,
       lastPeak: prev?.lastPeak ?? 0,
       lastRms: prev?.lastRms ?? 0,
-      blockInFlight: false,
-      firstBlockCompleted: needsNewStream ? false : Boolean(prev?.firstBlockCompleted),
-      lateCompletedBlock: null,
+      blockInFlight: !needsNewStream && stream === prev?.stream ? Boolean(prev?.blockInFlight) : false,
       tailActive: prev?.tailActive ?? false,
       tailSilentBlocks: prev?.tailSilentBlocks ?? 0,
       outputChannel: effOutputChannel, // 0 = preserve source channel (0..15), 1..16 = explicit remap
@@ -1180,7 +1187,14 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       loopEndSec: prev?.loopEndSec ?? null,
       playbackActivePitches: prev?.playbackActivePitches ?? new Map(), // `${ch}:${pitch}` -> { pitch, channel, endSec }
     };
-    midiRoutes.set(key, route);
+    // Keep the same route object while an existing stream is processing a block.
+    // Otherwise its finally handler clears the obsolete object's in-flight flag.
+    if (prev && !needsNewStream && stream === prev.stream && isUnifiedRoute === prev.unifiedEngine) {
+      Object.assign(prev, route);
+      midiRoutes.set(key, prev);
+    } else {
+      midiRoutes.set(key, route);
+    }
     const realStateAccepted = isUnifiedRoute ? unifiedStateAccepted : Boolean(route.stream?.stateAccepted);
     return {
       ok: true,
@@ -1972,14 +1986,9 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
 
     // S02/BUG-015: Execute independent VSTi routes CONCURRENTLY with per-route fault & slow-route timeout isolation
     const activeMidiRoutes = [];
-    const readyLateBlocks = new Map();
     for (const route of midiRoutes.values()) {
       const isSelected = selectedTrackId != null && String(route.trackId) === String(selectedTrackId);
       const monitoring = route.monitorMode === 'on' || (route.monitorMode === 'auto' && (route.armed || isSelected));
-      if (route.lateCompletedBlock && !route.blockInFlight) {
-        readyLateBlocks.set(route.trackId, route.lateCompletedBlock);
-        route.lateCompletedBlock = null;
-      }
       const shouldRun =
         Boolean(route.stream) &&
         !route.stream.faulted &&
@@ -1993,7 +2002,7 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
           route.pendingEvents.length > 0);
       if (!shouldRun) {
         if (route.blockInFlight) lateRouteBlocks++;
-        else if (!readyLateBlocks.has(route.trackId)) {
+        else {
           route.preFaderPeak = (route.preFaderPeak || 0) * 0.85;
           route.lastPeak *= 0.85;
           route.lastRms *= 0.85;
@@ -2003,45 +2012,26 @@ export function createSignalLiveEngine({ resolveVstInstance = null, deviceManage
       activeMidiRoutes.push(route);
     }
 
-    if (activeMidiRoutes.length > 0 || readyLateBlocks.size > 0) {
+    if (activeMidiRoutes.length > 0) {
       const blockPeriodMs = (frames / Math.max(8000, sr)) * 1000;
       const routeBudgetMs = Math.max(4, Math.min(24, Math.ceil(blockPeriodMs * 1.5)));
       const LATE_SENTINEL = Symbol('route_late');
 
       const results = await Promise.allSettled(
         activeMidiRoutes.map((route) => {
-          if (readyLateBlocks.has(route.trackId)) {
-            const cached = readyLateBlocks.get(route.trackId);
-            readyLateBlocks.delete(route.trackId);
-            return Promise.resolve(cached);
-          }
           route.blockInFlight = true;
-          let timedOutLate = false;
           const work = (route.playbackPlaying
             ? advanceMidiPlaybackBlock(route.trackId, frames)
             : renderMidiRouteBlock(route.trackId, frames)
-          ).then((blk) => {
-            route.firstBlockCompleted = true;
-            if (timedOutLate && blk && blk.left && blk.right) {
-              route.lateCompletedBlock = blk;
-            }
-            return blk;
-          }).finally(() => {
+          ).finally(() => {
             route.blockInFlight = false;
           });
-          // A manually requested block has no hardware deadline; the plugin stream still
-          // enforces its own timeout. Scheduled playback keeps the realtime route budget,
-          // with a one-time warm-up grace window for the first block of heavy samplers.
+          // Manual rendering has no device deadline. Scheduled blocks must not
+          // replay expired PCM at a later timeline position.
           if (!realtimeRunning) return work;
-          const effectiveBudgetMs = route.firstBlockCompleted
-            ? routeBudgetMs
-            : Math.max(routeBudgetMs, Math.min(250, routeBudgetMs * 8));
           let timer = null;
           const timeoutPromise = new Promise((resolve) => {
-            timer = setTimeout(() => {
-              timedOutLate = true;
-              resolve(LATE_SENTINEL);
-            }, effectiveBudgetMs);
+            timer = setTimeout(() => resolve(LATE_SENTINEL), routeBudgetMs);
             timer.unref?.();
           });
           return Promise.race([

@@ -1,3 +1,4 @@
+import { resolveTrackInsertOrder } from './audio/trackInsertOrder';
 import { planRehearsalCountIn } from './utils/rehearsalCountIn';
 import { clearTakeMedia } from './utils/takeMedia';
 import {warmRecorder} from './utils/recorderPreflight';
@@ -1092,7 +1093,16 @@ export default function App() {
           params: { thresholdDb: -18, ratio: 3.5, attackMs: 10, releaseMs: 120, makeupDb: 2 },
         });
       }
-      for (const slot of mix.dspChain ?? []) {
+      const vstSlots = (mix.vstInserts ?? []).filter(v => !v.isInstrument && v.enabled && v.pluginPath);
+      const order = resolveTrackInsertOrder(mix.dspChain ?? [], mix.vstInserts ?? [], mix.inserts);
+      let beforeVstSlot = 0;
+      for (const item of order) {
+        if (item.kind === 'vst3') {
+          const idx = vstSlots.findIndex(v => v.instanceId === item.vst.instanceId);
+          if (idx >= 0) beforeVstSlot = Math.max(beforeVstSlot, idx + 1);
+          continue;
+        }
+        const slot = item.dsp;
         if (!slot.enabled) continue;
         inserts.push({
           id: slot.id,
@@ -1100,6 +1110,7 @@ export default function App() {
           bypassed: false,
           wet: Math.max(0, Math.min(1, (slot.dryWet ?? 100) / 100)),
           params: slot.params ?? {},
+          beforeVstSlot,
         });
       }
       if ((mix.reverbSend ?? 0) > 0) {
@@ -1108,6 +1119,7 @@ export default function App() {
         const preDelayMs = room === 'hall' ? 22 : room === 'plate' ? 10 : 6;
         inserts.push({
           id: `__legacy_rev_${track.id}`,
+          beforeVstSlot: 1024, // after all currently loaded track VST3 slots
           dspType: 'reverb',
           bypassed: false,
           wet: Math.max(0, Math.min(1, mix.reverbSend / 100)),
@@ -1310,6 +1322,7 @@ export default function App() {
           pluginPath,
           classIndex,
           trackId,
+          slotIndex: isInstrument ? 0 : (tr.mix.vstInserts ?? []).filter(v => !v.isInstrument && v.enabled && v.pluginPath).length,
           sampleRate: 48000,
         });
         const inst = res.instance;

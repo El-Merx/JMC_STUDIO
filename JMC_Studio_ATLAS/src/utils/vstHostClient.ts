@@ -165,6 +165,7 @@ export function createVst3Instance(opts: {
   classIndex?: number;
   sampleRate?: number;
   trackId?: number | string | null;
+  slotIndex?: number;
   params?: Record<string, number>;
   stateBase64?: string | null;
   bypassed?: boolean;

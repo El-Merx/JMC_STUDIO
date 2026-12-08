@@ -612,6 +612,7 @@ int main(int argc, char** argv) {
                     for (const auto& param : params->objVal) {
                         if (!spec.dspType.empty()) {
                             if (param.second.isNumber()) spec.dspParams.emplace_back(param.first, param.second.numVal);
+                            else if (param.second.type == JsonValue::Bool) spec.dspParams.emplace_back(param.first, param.second.boolVal ? 1.0 : 0.0);
                             continue;
                         }
                         if (!param.second.isNumber() || param.first.empty() ||
@@ -638,10 +639,12 @@ int main(int argc, char** argv) {
                     jStr(insert, "id"), "", 0, jBool(insert, "bypassed"),
                     "", {}, jStr(insert, "dspType"), {},
                     std::clamp(jNum(insert, "wet", 1.0), 0.0, 1.0),
+                    static_cast<int32_t>(std::clamp(jNum(insert, "beforeVstSlot", 0), 0.0, 1024.0)),
                 };
                 if (const auto* params = jFind(insert, "params"); params && params->isObject()) {
                     for (const auto& param : params->objVal) {
                         if (param.second.isNumber()) spec.dspParams.emplace_back(param.first, param.second.numVal);
+                            else if (param.second.type == JsonValue::Bool) spec.dspParams.emplace_back(param.first, param.second.boolVal ? 1.0 : 0.0);
                     }
                 }
                 specs.push_back(std::move(spec));

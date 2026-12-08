@@ -1,3 +1,4 @@
+import { resolveTrackInsertOrder } from './trackInsertOrder';
 /**
  * JMC OFFLINE MIX RENDERER — Unified blockwise stereo & stem renderer.
  * Supports:
@@ -138,9 +139,10 @@ function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
       enabled: true,
       dryWet: 100,
       params: {
-        lowGainDb: t.legacyEq.lowDb,
-        midGainDb: t.legacyEq.midDb,
-        highGainDb: t.legacyEq.highDb,
+        lowGain: t.legacyEq.lowDb,
+        midGain: t.legacyEq.midDb,
+        highGain: t.legacyEq.highDb,
+        midQ: 1.1,
         lowFreq: 160,
         midFreq: 1000,
         highFreq: 4200,
@@ -155,7 +157,7 @@ function buildEffectiveTrackDsp(t: OfflineTrackSource): SignalDspSlot[] {
       enabled: true,
       dryWet: 100,
       params: {
-        thresholdDb: fx.compressor.thresholdDb,
+        threshold: fx.compressor.thresholdDb,
         ratio: fx.compressor.ratio,
         attackMs: fx.compressor.attackMs,
         releaseMs: fx.compressor.releaseMs,
@@ -301,7 +303,7 @@ export function renderMixOffline(opts: OfflineMixOptions): OfflineMixResult {
       busAccumR.get(key)!.fill(0, 0, n);
     }
 
-    const blockTimeSec = pos / fs;
+    const blockTimeSec = (opts.timelineStartSec ?? 0) + pos / fs;
 
     // 1. Process each active track -> destination bus / master + aux sends
     for (const t of activeTracks) {
@@ -552,7 +554,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
     // 1b. Execute per-track VST3 FX chain (or mixed DSP+VST3 insert order) in strict order
     const fxSlots = activeFxVstSlots(t.vstSlots);
     let updatedVstSlots = t.vstSlots;
-    const orderedTrack = t.inserts?.length ? t.inserts : undefined;
+    const orderedTrack = resolveTrackInsertOrder(t.dspSlots, t.vstSlots, t.inserts);
     if (fxSlots.length > 0 && opts.processVstChain) {
       if (!workL || !workR) {
         workL = new Float32Array(totalFrames);
@@ -560,7 +562,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         if (t.readBlock) t.readBlock(0, totalFrames, workL, workR);
       }
       let chainLatency = 0;
-      if (orderedTrack) {
+      {
         const rack = new SignalDspRack(fs);
         const sidechain = opts.tracks.find((source) => source.id === t.sidechainSourceTrackId);
         const effectiveDsp = buildEffectiveTrackDsp(t);
@@ -607,18 +609,6 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
         }
         if (legacyAfter.length) runDsp(legacyAfter);
         chainLatency += nativeLatency;
-      } else {
-        const processed = await opts.processVstChain(
-          `track:${t.id}`,
-          fxSlots,
-          workL,
-          workR,
-          fs,
-          opts.signal
-        );
-        workL = processed.left;
-        workR = processed.right;
-        chainLatency = processed.appliedLatencySamples;
       }
       // Record exact applied latency (0 if host already compensated, >0 if uncompensated for DAG PDC)
       updatedVstSlots = fxSlots.map((slot, idx) => ({
@@ -633,7 +623,7 @@ export async function renderMixOfflineAsync(opts: AsyncOfflineMixOptions): Promi
       right: workR ?? t.right,
       readBlock: workL ? undefined : t.readBlock,
       vstSlots: updatedVstSlots,
-      ...(orderedTrack && fxSlots.length > 0 ? { dspSlots: [], legacyEq: undefined, legacyNativeFx: undefined } : {}),
+      ...(fxSlots.length > 0 ? { dspSlots: [], legacyEq: undefined, legacyNativeFx: undefined } : {}),
     });
   }
 

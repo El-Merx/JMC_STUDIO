@@ -114,14 +114,14 @@ class NativeDspSlot {
     std::array<DelayStage, 2> apsL{}, apsR{};
     std::vector<float> delayL, delayR, lookL, lookR, dryL, dryR, dryLookL, dryLookR;
     int delayIdx = 0, lookIdx = 0;
-    static constexpr std::array<const char*, 48> kParamKeys{{
+    static constexpr std::array<const char*, 54> kParamKeys{{
         "lowFreq", "lowGain", "lowGainDb", "midFreq", "midGain", "midGainDb", "midQ",
         "highFreq", "highGain", "highGainDb", "b63", "b160", "b400", "b1k", "b2k5", "b6k3", "b12k",
         "cutoffHz", "q", "thresholdDb", "ratio", "attackMs", "releaseMs", "makeupDb", "kneeDb",
         "ceilingDb", "driveDb", "rangeDb", "amount", "roomSize", "damping", "preDelayMs",
         "timeMs", "feedback", "pingPong", "toneHz", "rateHz", "depthMs", "minHz", "maxHz",
         "drive", "bias", "outputDb", "attack", "sustain", "width", "monoBassHz",
-        "gainDb"
+        "gainDb", "freq", "threshold", "invertL", "invertR", "swapLR", "balance"
     }};
     static int paramIndex(const char* name) noexcept {
         for (size_t i = 0; i < kParamKeys.size(); ++i) {
@@ -133,8 +133,8 @@ class NativeDspSlot {
         return -1;
     }
     // Race-free fixed atomic parameter table: zero std::vector access or allocation on RT thread.
-    std::array<std::atomic<double>, 48> paramValues_{};
-    std::array<std::atomic<uint8_t>, 48> paramPresent_{};
+    std::array<std::atomic<double>, kParamKeys.size()> paramValues_{};
+    std::array<std::atomic<uint8_t>, kParamKeys.size()> paramPresent_{};
     std::atomic<bool> bypassed_{false};
     std::atomic<double> wet_{1.0};
     double param(const char* name, double fallback) const noexcept {
@@ -208,7 +208,7 @@ public:
 
     void setParams(std::vector<std::pair<std::string, double>>& params) noexcept { setParamsCopy(params); }
     void setParamsCopy(const std::vector<std::pair<std::string, double>>& params) noexcept {
-        std::array<uint8_t, 48> seen{};
+        std::array<uint8_t, kParamKeys.size()> seen{};
         for (const auto& p : params) {
             const int idx = paramIndex(p.first.c_str());
             if (idx >= 0) {
@@ -303,7 +303,7 @@ private:
         break;
       }
       case Kind::compressor: {
-        const double thr = param("threshold", -18);
+        const double thr = param("threshold", param("thresholdDb", -18));
         const double ratio = max(1, param("ratio", 4));
         const double atk = std::exp(-1 / (max(0.0005, param("attackMs", 10) / 1000) * fs));
         const double rel = std::exp(-1 / (max(0.005, param("releaseMs", 150) / 1000) * fs));
@@ -341,7 +341,7 @@ private:
         break;
       }
       case Kind::noise_gate: {
-        const double thr = param("threshold", -42);
+        const double thr = param("threshold", param("thresholdDb", -42));
         const double floor = dbToLin(param("rangeDb", -60));
         const double atk = std::exp(-1 / (max(0.0005, param("attackMs", 2) / 1000) * fs));
         const double rel = std::exp(-1 / (max(0.005, param("releaseMs", 80) / 1000) * fs));
@@ -356,7 +356,7 @@ private:
         break;
       }
       case Kind::expander: {
-        const double thr = param("threshold", -32);
+        const double thr = param("threshold", param("thresholdDb", -32));
         const double ratio = max(1, param("ratio", 2.5));
         const double rel = std::exp(-1 / (max(0.005, param("releaseMs", 100) / 1000) * fs));
         for (int i = 0; i < n; i++) {
@@ -372,7 +372,7 @@ private:
       }
       case Kind::de_esser: {
         const double freq = param("freq", 6500);
-        const double thr = param("threshold", -20);
+        const double thr = param("threshold", param("thresholdDb", -20));
         const double maxCut = param("amount", 8);
         biquadsL[0].setBandPass(fs, freq, 2.0);
         biquadsR[0].setBandPass(fs, freq, 2.0);

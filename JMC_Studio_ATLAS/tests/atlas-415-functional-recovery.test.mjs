@@ -205,6 +205,36 @@ test('ATLAS 4.1.5 P1: Native C++ per-track DSP rack processes Reverb + EQ on rec
       wetTailPeak = Math.max(wetTailPeak, Math.abs(wetStat.samples[i]));
     }
     assert.ok(wetTailPeak > 0.005, `Expected audible reverb tail > 0.005 on recorded vocal with MON OFF, got ${wetTailPeak}`);
+
+    // Regression: the atomic parameter table must honor boolean phase and balance controls.
+    assert.equal((await bridge.configureTrackDspRack(1, [
+      { id: 'phase', dspType: 'phase_control', bypassed: false, wet: 1, params: { invertL: true } },
+      { id: 'balance', dspType: 'gain', bypassed: false, wet: 1, params: { balance: -1 } },
+    ])).ok, true);
+    const phaseOut = path.join(tmpDir, 'phase.wav');
+    assert.equal((await bridge.renderOfflineWav({ outPath: phaseOut, startSec: 0, endSec: 0.8 })).ok, true);
+    const phase = readWavPeakRms(phaseOut);
+    let corr = 0, leftEnergy = 0, rightEnergy = 0;
+    for (let i = 2; i < Math.min(phase.samples.length, dryStat.samples.length, sr * 0.15 * 2); i += 2) {
+      corr += phase.samples[i] * dryStat.samples[i];
+      leftEnergy += phase.samples[i] ** 2;
+      rightEnergy += phase.samples[i + 1] ** 2;
+    }
+    assert.ok(leftEnergy > 0.01 && corr < -0.01, 'invertL must invert actual PCM');
+    assert.ok(rightEnergy < leftEnergy * 1e-6, 'balance=-1 must silence right channel');
+    assert.equal((await bridge.configureTrackDspRack(1, [
+      { id: 'phase', dspType: 'phase_control', bypassed: false, wet: 1, params: { invertL: false } },
+      { id: 'balance', dspType: 'gain', bypassed: true, wet: 1, params: { balance: -1 } },
+    ])).ok, true);
+    const unbypassedOut = path.join(tmpDir, 'normal.wav');
+    assert.equal((await bridge.renderOfflineWav({ outPath: unbypassedOut, startSec: 0, endSec: 0.8 })).ok, true);
+    const normal = readWavPeakRms(unbypassedOut);
+    let restoredCorr = 0, restoredRight = 0;
+    for (let i = 2; i < Math.min(normal.samples.length, dryStat.samples.length, sr * 0.15 * 2); i += 2) {
+      restoredCorr += normal.samples[i] * dryStat.samples[i];
+      restoredRight += normal.samples[i + 1] ** 2;
+    }
+    assert.ok(restoredCorr > 0.01 && restoredRight > 0.01, 'live atomic bypass/parameter update must restore PCM');
   } finally {
     await bridge.stop().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });

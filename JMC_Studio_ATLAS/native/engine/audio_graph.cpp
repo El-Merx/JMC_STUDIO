@@ -218,7 +218,11 @@ void AudioGraphEngine::recomputePdcLocked() noexcept {
         if (t->instrument && t->instrument->isLoaded()) {
             lat += std::max<int32_t>(0, t->instrument->latencySamples());
         }
-        lat += rackLatency(t->dspRack);
+        // Track DSP control values are atomic; do not read mutable spec metadata on RT.
+        for (const auto& slot : t->dspRack) {
+            if (slot.dsp && !slot.dsp->isBypassed() && slot.dsp->wet() > 0)
+                lat += slot.dsp->latencySamples();
+        }
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
             const auto& ins = t->inserts[idx];
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
@@ -775,7 +779,12 @@ bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
     const double rate = sampleRate_.load(std::memory_order_acquire);
     const int32_t size = maxBlockSize_.load(std::memory_order_acquire);
 
+    std::unordered_set<std::string> ids;
     for (const auto& spec : specs) {
+        if (spec.id.empty() || !ids.insert(spec.id).second) {
+            errOut = "Identificador DSP vacío o duplicado.";
+            return false;
+        }
         if (spec.dspType.empty() || !NativeDspSlot::supports(spec.dspType)) {
             errOut = "Procesador JMC DSP desconocido: " + spec.dspType;
             return false;
@@ -797,6 +806,7 @@ bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
                 if (!current[i].dsp ||
                     current[i].spec.id != specs[i].id ||
                     current[i].spec.dspType != specs[i].dspType ||
+                    current[i].spec.beforeVstSlot != specs[i].beforeVstSlot ||
                     current[i].sampleRate != rate ||
                     current[i].blockSize != size) {
                     sameLayout = false;
@@ -805,14 +815,16 @@ bool AudioGraphEngine::configureTrackDspRack(int32_t trackId,
             }
             if (sameLayout) {
                 for (size_t i = 0; i < specs.size(); ++i) {
-                    const bool bypassChanged = current[i].spec.bypassed != specs[i].bypassed;
+                    const bool latencyChanged =
+                        current[i].spec.bypassed != specs[i].bypassed ||
+                        ((current[i].spec.wet > 0) != (specs[i].wet > 0));
                     current[i].spec.bypassed = specs[i].bypassed;
                     current[i].spec.wet = specs[i].wet;
                     current[i].spec.dspParams = specs[i].dspParams;
                     current[i].dsp->setParamsCopy(specs[i].dspParams);
                     current[i].dsp->setBypassed(specs[i].bypassed);
                     current[i].dsp->setWet(specs[i].wet);
-                    if (bypassChanged) recomputePdcLocked();
+                    if (latencyChanged) trackDspPdcDirty_.store(true, std::memory_order_release);
                 }
                 return true;
             }
@@ -1366,7 +1378,8 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                                             bool isOffline, CallbackProfile* profile) noexcept {
     // Consume kLatencyChanged before routing this block, without a control-plane
     // lock or plugin UI call. Offline rendering uses the same compensation.
-    if (lastPdcLatencyRevision_ != Vst3UnifiedInstance::latencyRevision())
+    if (trackDspPdcDirty_.exchange(false, std::memory_order_acq_rel) ||
+        lastPdcLatencyRevision_ != Vst3UnifiedInstance::latencyRevision())
         recomputePdcLocked();
     const int64_t devPos = deviceSamplePos_.load(std::memory_order_relaxed);
     int32_t scheduledRecIntraOffset = 0;
@@ -1593,14 +1606,19 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
             t->preFxPeakR.store(preFxR, std::memory_order_relaxed);
         }
 
-        // Serial JMC native DSP chain (per-track EQ, Reverb, Comp, Gate, Delay, etc.)
-        if (!t->dspRack.empty()) {
-            const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, -1);
-            processBusRack(t->dspRack, chL, chR, numFrames, tr);
-        }
-
+        // Process DSP at its canonical position among the existing VST3 slots.
+        // The position is structural; bypass/wet/parameters are read only from atomics.
+        const auto processDspAt = [&](size_t position) noexcept {
+            for (const auto& slot : t->dspRack) {
+                const size_t boundary = std::min(t->inserts.size(), static_cast<size_t>(std::max(0, slot.spec.beforeVstSlot)));
+                if (boundary != position || !slot.dsp) continue;
+                const CallbackStageTimer timer(profile, CallbackStage::trackFx, t->trackId, -1);
+                slot.dsp->process(chL, chR, numFrames, -1.0);
+            }
+        };
         // Serial VST3 Insert FX chain (respecting per-slot bypass without losing plugin state/GUI)
         for (size_t idx = 0; idx < t->inserts.size(); ++idx) {
+            if (!t->dspRack.empty()) processDspAt(idx);
             const bool bypassed = idx < t->insertBypassed.size() && t->insertBypassed[idx] != 0;
             auto& ins = t->inserts[idx];
             if (!bypassed && ins && ins->isLoaded()) {
@@ -1608,6 +1626,7 @@ void AudioGraphEngine::processBlockInternal(const float* const* hwInputs,
                 ins->processBlock(chL, chR, chL, chR, numFrames, tr, 0);
             }
         }
+        if (!t->dspRack.empty()) processDspAt(t->inserts.size());
 
         // Post-FX / Pre-fader peak meter
         float prePkL = 0.0f;

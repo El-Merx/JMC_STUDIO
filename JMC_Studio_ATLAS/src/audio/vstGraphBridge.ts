@@ -13,6 +13,7 @@ import {
   createVst3Instance,
   deleteVst3Instance,
   getVst3Instance,
+  VstHostRequestError,
   listVst3Instances,
   renderVst3Audio,
   renderVst3Midi,
@@ -174,14 +175,13 @@ async function withVstRenderInstance<T>(
   run: (instanceId: string) => Promise<T>
 ): Promise<T> {
   if (slot.instanceId) {
-    try {
-      const existing = await getVst3Instance(slot.instanceId);
-      if (existing.ok && existing.instance) {
-        return await run(existing.instance.instanceId);
-      }
-    } catch {
-      // Fall through to temporary isolated instance
-    }
+    // A failed render/state snapshot must not silently retry with a stale preset.
+    // Only a failed lookup is allowed to fall back to a temporary isolated instance.
+    const existing = await getVst3Instance(slot.instanceId).catch((error) => {
+      if (error instanceof VstHostRequestError && error.status === 404) return null;
+      throw error;
+    });
+    if (existing?.ok && existing.instance) return run(existing.instance.instanceId);
   }
   const created = await createVst3Instance({
     pluginPath: slot.pluginPath,

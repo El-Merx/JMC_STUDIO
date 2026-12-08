@@ -216,6 +216,8 @@ struct BusVstInsertSpec {
     std::string dspType;
     std::vector<std::pair<std::string, double>> dspParams;
     double wet = 1.0;
+    // Track DSP placement relative to existing native VST3 slot indices. Bus racks keep their own order.
+    int32_t beforeVstSlot = 0;
 };
 
 struct RackDryMix {
@@ -416,6 +418,7 @@ private:
     // No allocation, locks, or calls into plug-ins.
     void recomputePdcLocked() noexcept;
     uint64_t lastPdcLatencyRevision_ = 0;
+    std::atomic<bool> trackDspPdcDirty_{false};
     bool wouldCreateBusCycleLocked(const std::string& busId, const std::string& targetBusId) const;
     void rebuildBusOrderLocked();
     EngineTrack* findTrackLocked(int32_t trackId);
